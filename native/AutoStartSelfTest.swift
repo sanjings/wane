@@ -152,10 +152,11 @@ private enum AutoStartSelfTest {
                 "firstInstallToken": token,
                 "firstInstallPath": firstInstallPath,
             ],
-            to: stateDir.appendingPathComponent(FileAutoStartEvidenceSource.ledgerFileName))
+            to: stateDir.appendingPathComponent("install-ledger.json"))
     }
 
-    private static func simulateFreshInstall(
+    /// 模拟旧版本安装脚本签发的 fresh 凭据与用户级台账，用于验证其不能证明首装。
+    private static func simulateLegacyFreshInstall(
         installDir: URL,
         stateDir: URL,
         installId: String = UUID().uuidString,
@@ -185,10 +186,6 @@ private enum AutoStartSelfTest {
             installId: UUID().uuidString)
     }
 
-    private static func freshEvidence() -> FakeEvidenceSource {
-        FakeEvidenceSource(proof: .verifiedFirstInstall)
-    }
-
     private static func unknownEvidence() -> FakeEvidenceSource {
         FakeEvidenceSource(proof: .unknown(gaps: [.installReceiptMissing]))
     }
@@ -197,10 +194,8 @@ private enum AutoStartSelfTest {
         try expectStatusAndCopyMapping()
         try expectFileEvidenceSource()
         try expectClassifierAndDecisionMatrix()
-        try expectReliableFirstInstallFileFixture()
-        try expectFreshInstallLaunchFlow()
+        try expectInstallScriptScenariosStayUnknown()
         try expectExistingUpgradeAndUnknownPreserve()
-        try expectFreshLaunchFailureEcho()
         try expectChangePathAndEmptyDirectoryNeverAutoStart()
         try expectAfterRemovalUpdateAndPathChangeNeverAutoStart()
         try expectRefreshReadsSystemTruthWithoutMutation()
@@ -299,7 +294,6 @@ private enum AutoStartSelfTest {
                 installDirectory: installDir,
                 stateDirectory: stateDir)
             let receiptURL = installDir.appendingPathComponent(FileAutoStartEvidenceSource.receiptFileName)
-            let ledgerURL = stateDir.appendingPathComponent(FileAutoStartEvidenceSource.ledgerFileName)
 
             try expect(source.installProof() == .unknown(gaps: [.installReceiptMissing]),
                        "没有凭据文件时应为缺失缺口")
@@ -308,7 +302,7 @@ private enum AutoStartSelfTest {
             try expect(source.installProof() == .unknown(gaps: [.installReceiptInvalid]),
                        "损坏的凭据应为无效")
 
-            // 旧版 v1 fresh 凭据来自按目标目录状态写 fresh 的实现，不能作为首装证据。
+            // 旧版 v1 fresh 凭据不能作为首装证据。
             try write("{\"version\":1,\"kind\":\"fresh\"}\n", to: receiptURL)
             try expect(source.installProof() == .unknown(gaps: [.installReceiptInvalid]),
                        "旧版 v1 fresh 凭据不得通过首装校验")
@@ -329,41 +323,22 @@ private enum AutoStartSelfTest {
             try expect(source.installProof() == .unknown(gaps: [.installReceiptPathMismatch]),
                        "复制到其他路径的凭据应因路径不匹配被拒绝")
 
+            // fresh 凭据只能证明本次安装；即使与旧台账的路径、安装 ID、token 全部匹配，
+            // 也无法证明此前没有安装，必须归为未知。
             try writeReceipt(installDir: installDir, kind: "fresh",
                              installPath: canonical(installDir),
                              installId: "id-1", token: "token-1")
-            try expect(source.installProof() == .unknown(gaps: [.firstInstallLedgerMissing]),
-                       "缺少用户级首装台账时不得认定为可靠首装")
-
-            try write("not json\n", to: ledgerURL)
-            try expect(source.installProof() == .unknown(gaps: [.firstInstallLedgerInvalid]),
-                       "损坏的首装台账应为无效")
-
-            try writeLedger(stateDir: stateDir, installId: "id-1", token: "token-2",
-                            firstInstallPath: canonical(installDir))
-            try expect(source.installProof() == .unknown(gaps: [.firstInstallTokenMismatch]),
-                       "台账 token 不一致时不得认定为可靠首装")
-
-            try writeLedger(stateDir: stateDir, installId: "id-2", token: "token-1",
-                            firstInstallPath: canonical(installDir))
-            try expect(source.installProof() == .unknown(gaps: [.firstInstallTokenMismatch]),
-                       "台账安装 ID 不一致时不得认定为可靠首装")
-
-            try writeLedger(stateDir: stateDir, installId: "id-1", token: "token-1",
-                            firstInstallPath: canonical(root.appendingPathComponent("other")))
-            try expect(source.installProof() == .unknown(gaps: [.firstInstallTokenMismatch]),
-                       "台账首装路径不一致时不得认定为可靠首装")
-
             try writeLedger(stateDir: stateDir, installId: "id-1", token: "token-1",
                             firstInstallPath: canonical(installDir))
-            try expect(source.installProof() == .verifiedFirstInstall,
-                       "凭据路径、安装 ID 与台账 token 全部匹配才识别为可靠首装")
+            try expect(source.installProof() == .unknown(gaps: [.firstInstallNotProvable]),
+                       "fresh 凭据与台账匹配也不得认定为可靠首装")
 
+            try writeReceipt(installDir: installDir, kind: "upgrade", installPath: canonical(installDir))
             let configURL = installDir.appendingPathComponent("config.json")
             let fromConfigPath = FileAutoStartEvidenceSource(configPath: configURL.path, stateDirectory: stateDir)
             try expect(fromConfigPath != nil
-                           && fromConfigPath?.installProof() == .verifiedFirstInstall,
-                       "应从 config.json 路径推导安装目录并读取同目录凭据与台账")
+                           && fromConfigPath?.installProof() == .upgrade,
+                       "应从 config.json 路径推导安装目录并读取同目录凭据")
             try expect(FileAutoStartEvidenceSource(configPath: nil, stateDirectory: stateDir) == nil,
                        "没有安装路径时不能构造文件凭据源")
             try expect(FileAutoStartEvidenceSource(configPath: "config.json", stateDirectory: stateDir) == nil,
@@ -376,16 +351,8 @@ private enum AutoStartSelfTest {
     }
 
     private static func expectClassifierAndDecisionMatrix() throws {
-        let fresh = AutoStartEvidence(
-            hasHistory: false, installProof: .verifiedFirstInstall, systemStatus: .notRegistered)
-        try expect(AutoStartInstallClassifier.classify(fresh) == .freshInstall,
-                   "无历史、通过路径与台账校验的可靠首装且系统未注册才识别为全新安装")
-        try expect(AutoStartLaunchDecision.decide(classification: .freshInstall, status: .notRegistered)
-                       == .registerFreshInstall,
-                   "可靠全新且未注册时应默认注册")
-
         let history = AutoStartEvidence(
-            hasHistory: true, installProof: .verifiedFirstInstall, systemStatus: .notRegistered)
+            hasHistory: true, installProof: .upgrade, systemStatus: .notRegistered)
         try expect(AutoStartInstallClassifier.classify(history) == .existingInstall(.historyMarker),
                    "已有初始化标记应归旧安装并保留现状")
 
@@ -433,109 +400,81 @@ private enum AutoStartSelfTest {
                    "macOS 12 缺凭据时应归未知并记录系统状态不可用缺口")
 
         let classes: [AutoStartInstallClass] = [
-            .freshInstall,
             .existingInstall(.historyMarker),
             .existingInstall(.upgradeReceipt),
             .existingInstall(.existingReceipt),
             .existingInstall(.activeSystemStatus),
             .unknown(gaps: [.installReceiptMissing]),
+            .unknown(gaps: [.firstInstallNotProvable]),
         ]
         for classification in classes {
             for status in AutoStartSystemStatus.allCases {
-                let expected: AutoStartLaunchAction =
-                    classification == .freshInstall && status == .notRegistered
-                    ? .registerFreshInstall
-                    : .preserve
                 try expect(AutoStartLaunchDecision.decide(classification: classification, status: status)
-                               == expected,
-                           "启动判定只允许可靠全新且未注册时注册：\(classification) / \(status)")
+                               == .preserve,
+                           "启动判定没有可靠首装依据，一律保持现状：\(classification) / \(status)")
             }
         }
     }
 
-    private static func expectReliableFirstInstallFileFixture() throws {
+    private static func expectInstallScriptScenariosStayUnknown() throws {
+        // 隔离 HOME 仅旧手动安装位于自定义目录（custom041），无其他痕迹；
+        // install.sh 安装到不存在的新路径后不写凭据和台账，两种配置保留方式都按未知处理。
         try withTempDir { root in
-            let stateDir = try makeStateDir(root)
-            let installDir = try makeInstallDir(root, name: "fresh-install")
-            try simulateFreshInstall(installDir: installDir, stateDir: stateDir)
-            let source = FileAutoStartEvidenceSource(
-                installDirectory: installDir,
-                stateDirectory: stateDir)
-            try expect(source.installProof() == .verifiedFirstInstall,
-                       "干净目标目录 + 包自带 config.json + 匹配台账应识别为可靠首装")
+            let homeDir = root.appendingPathComponent("home", isDirectory: true)
+            _ = try makeInstallDir(
+                homeDir, name: "custom041", config: "{\"profile\":\"custom041\"}\n")
+            let stateDir = homeDir.appendingPathComponent(
+                "Library/Application Support/Wane", isDirectory: true)
+            let scenarios = [
+                ("bundled-config", "{\"display\":{}}\n"),
+                ("copied-old-config", "{\"profile\":\"custom041\"}\n"),
+            ]
+            for (name, config) in scenarios {
+                let installDir = try makeInstallDir(root, name: name, config: config)
+                let source = FileAutoStartEvidenceSource(
+                    installDirectory: installDir, stateDirectory: stateDir)
+                try expect(source.installProof() == .unknown(gaps: [.installReceiptMissing]),
+                           "安装脚本新路径（\(name)）不写凭据，应归未知")
+                try withStore { store, _ in
+                    let service = FakeAutoStartService(status: .notRegistered)
+                    service.statusAfterRegister = .enabled
+                    let outcome = AutoStartController(
+                        service: service, store: store, evidenceSource: source).runLaunchCheck()
+                    try expect(outcome.classification == .unknown(gaps: [
+                        .installReceiptMissing, .initializationMarkerMissing, .systemNotRegistered,
+                    ]), "\(name) 应归未知：\(outcome.classification)")
+                    try expect(!outcome.attemptedRegistration
+                                   && service.registerCalls == 0 && service.unregisterCalls == 0,
+                               "\(name) 不得自动注册")
+                    try expect(outcome.presentation == .statusOnly(.notRegistered),
+                               "\(name) 应保持系统未注册现状")
+                    try expect(store.isInitialized, "\(name) 处理后应写入初始化标记")
+                }
+            }
 
+            // 旧版本安装脚本签发的 fresh 凭据 + 匹配台账也不能证明首装。
+            try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+            let legacyDir = try makeInstallDir(
+                root, name: "legacy-fresh", config: "{\"profile\":\"custom041\"}\n")
+            try simulateLegacyFreshInstall(installDir: legacyDir, stateDir: stateDir)
+            let legacySource = FileAutoStartEvidenceSource(
+                installDirectory: legacyDir, stateDirectory: stateDir)
+            try expect(legacySource.installProof() == .unknown(gaps: [.firstInstallNotProvable]),
+                       "fresh 凭据与匹配台账不能证明此前没有安装")
             try withStore { store, _ in
                 let service = FakeAutoStartService(status: .notRegistered)
                 service.statusAfterRegister = .enabled
                 let outcome = AutoStartController(
-                    service: service,
-                    store: store,
-                    evidenceSource: source).runLaunchCheck()
-                try expect(outcome.classification == .freshInstall && outcome.attemptedRegistration,
-                           "可靠首装首次启动应尝试注册")
-                try expect(service.registerCalls == 1 && service.unregisterCalls == 0,
-                           "可靠首装只调用注册一次")
-                try expect(outcome.presentation.isOn && outcome.presentation.notice == .none,
-                           "注册成功后显示系统真实开启状态")
-                try expect(store.isInitialized, "启动判定处理后写入初始化标记")
+                    service: service, store: store, evidenceSource: legacySource).runLaunchCheck()
+                try expect(outcome.classification == .unknown(gaps: [
+                    .firstInstallNotProvable, .initializationMarkerMissing, .systemNotRegistered,
+                ]), "旧 fresh 凭据应归未知：\(outcome.classification)")
+                try expect(!outcome.attemptedRegistration && service.registerCalls == 0,
+                           "旧 fresh 凭据不得自动注册")
             }
         }
-    }
 
-    private static func expectFreshInstallLaunchFlow() throws {
-        try withStore { store, defaults in
-            let service = FakeAutoStartService(status: .notRegistered)
-            service.statusAfterRegister = .enabled
-            let controller = AutoStartController(
-                service: service,
-                store: store,
-                evidenceSource: freshEvidence())
-
-            let first = controller.runLaunchCheck()
-            try expect(first.classification == .freshInstall && first.attemptedRegistration,
-                       "可靠全新安装首次启动应识别为全新并尝试注册")
-            try expect(service.registerCalls == 1 && service.unregisterCalls == 0,
-                       "全新安装只应调用注册一次，不调用注销")
-            try expect(first.presentation.isOn && first.presentation.notice == .none
-                           && first.presentation.helperText == nil,
-                       "注册成功后应显示系统真实开启状态且无额外提示")
-            try expect(store.isInitialized, "启动判定处理后应写入初始化标记")
-
-            // 用户在系统设置里移除 Wane 后再次启动：不得自动重新注册。
-            service.status = .notRegistered
-            let afterRemoval = AutoStartController(
-                service: service,
-                store: store,
-                evidenceSource: freshEvidence()).runLaunchCheck()
-            try expect(afterRemoval.classification == .existingInstall(.historyMarker),
-                       "写入标记后应归为已有历史安装")
-            try expect(!afterRemoval.attemptedRegistration && service.registerCalls == 1,
-                       "系统移除后再次启动不得自动重新注册")
-            try expect(afterRemoval.presentation == .statusOnly(.notRegistered),
-                       "系统移除后应如实显示关闭且无失败提示")
-
-            // 新 Store 读同一份隔离 UserDefaults，也不能重开。
-            let reopened = AutoStartController(
-                service: service,
-                store: AutoStartStore(defaults: defaults),
-                evidenceSource: freshEvidence()).runLaunchCheck()
-            try expect(!reopened.attemptedRegistration && service.registerCalls == 1,
-                       "重开 Store 后仍不得自动注册")
-
-            // 自动更新把凭据改为 upgrade 后再次启动也不能重开。
-            service.status = .notRegistered
-            let afterUpdate = AutoStartController(
-                service: service,
-                store: AutoStartStore(defaults: defaults),
-                evidenceSource: FakeEvidenceSource(proof: .upgrade))
-                .runLaunchCheck()
-            try expect(afterUpdate.classification == .existingInstall(.historyMarker)
-                           && !afterUpdate.attemptedRegistration
-                           && service.registerCalls == 1,
-                       "更新写入 upgrade 凭据后再次启动不得自动重新注册")
-        }
-
-        // 全新凭据但系统已开启 / 待批准：均保留现状，不调用注册。
+        // 系统已开启 / 待批准时，即使来源未知也归活动系统状态并保留现状。
         for (status, expectedNotice) in [
             (AutoStartSystemStatus.enabled, AutoStartNotice.none),
             (.requiresApproval, .needsApproval),
@@ -545,7 +484,7 @@ private enum AutoStartSelfTest {
                 let outcome = AutoStartController(
                     service: service,
                     store: store,
-                    evidenceSource: freshEvidence()).runLaunchCheck()
+                    evidenceSource: unknownEvidence()).runLaunchCheck()
                 try expect(outcome.classification == .existingInstall(.activeSystemStatus),
                            "系统已有状态应归旧安装：\(status)")
                 try expect(!outcome.attemptedRegistration && service.registerCalls == 0,
@@ -563,7 +502,7 @@ private enum AutoStartSelfTest {
             let outcome = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence()).runLaunchCheck()
+                evidenceSource: unknownEvidence()).runLaunchCheck()
             try expect(!outcome.attemptedRegistration && service.registerCalls == 0,
                        "系统找不到登录项时不得尝试注册")
             try expect(!outcome.presentation.isOn && outcome.presentation.notice == .notFound
@@ -621,11 +560,13 @@ private enum AutoStartSelfTest {
                  expectedClass: .unknown(gaps: [.installReceiptMissing, .initializationMarkerMissing,
                                                 .systemNotRegistered]),
                  expectedNotice: .none),
-            Case(name: "可靠首装凭据但系统找不到",
-                 proof: .verifiedFirstInstall,
-                 status: .notFound,
-                 expectedClass: .freshInstall,
-                 expectedNotice: .notFound),
+            Case(name: "fresh 凭据无法证明首装",
+                 proof: .unknown(gaps: [.firstInstallNotProvable]),
+                 status: .notRegistered,
+                 expectedClass: .unknown(gaps: [.firstInstallNotProvable,
+                                                .initializationMarkerMissing,
+                                                .systemNotRegistered]),
+                 expectedNotice: .none),
         ]
 
         for item in cases {
@@ -658,94 +599,12 @@ private enum AutoStartSelfTest {
         }
     }
 
-    private static func expectFreshLaunchFailureEcho() throws {
-        do {
-            try withStore { store, _ in
-                let service = FakeAutoStartService(status: .notRegistered)
-                service.registerError = FakeAutoStartError()
-                let outcome = AutoStartController(
-                    service: service,
-                    store: store,
-                    evidenceSource: freshEvidence()).runLaunchCheck()
-                try expect(outcome.classification == .freshInstall
-                               && outcome.attemptedRegistration && service.registerCalls == 1,
-                           "全新安装首次启动应尝试注册")
-                try expect(!outcome.presentation.isOn && outcome.presentation.status == .notRegistered
-                               && outcome.presentation.notice == .enableFailed
-                               && outcome.presentation.actionText == AutoStartCopy.enableFailure,
-                           "注册抛错后回显真实未注册状态与可行动提示")
-                try expect(store.isInitialized, "注册失败也是一次性处理，后续不自动重试")
-                let again = AutoStartController(
-                    service: service,
-                    store: store,
-                    evidenceSource: freshEvidence()).runLaunchCheck()
-                try expect(!again.attemptedRegistration && service.registerCalls == 1,
-                           "注册失败后再次启动不得自动重试")
-            }
-        }
-
-        do {
-            try withStore { store, _ in
-                let service = FakeAutoStartService(status: .notRegistered)
-                let outcome = AutoStartController(
-                    service: service,
-                    store: store,
-                    evidenceSource: freshEvidence()).runLaunchCheck()
-                try expect(outcome.attemptedRegistration && service.registerCalls == 1,
-                           "全新安装应尝试注册")
-                try expect(!outcome.presentation.isOn && outcome.presentation.status == .notRegistered
-                               && outcome.presentation.notice == .enableFailed,
-                           "注册调用返回但系统仍未注册时不能假装成功")
-                try expect(store.isInitialized, "处理后应写入标记")
-            }
-        }
-
-        for (afterStatus, notice, actionText) in [
-            (AutoStartSystemStatus.requiresApproval, AutoStartNotice.needsApproval,
-             AutoStartCopy.approval),
-            (.notFound, .notFound, AutoStartCopy.enableFailure),
-        ] {
-            try withStore { store, _ in
-                let service = FakeAutoStartService(status: .notRegistered)
-                service.statusAfterRegister = afterStatus
-                let outcome = AutoStartController(
-                    service: service,
-                    store: store,
-                    evidenceSource: freshEvidence()).runLaunchCheck()
-                try expect(outcome.attemptedRegistration && service.registerCalls == 1,
-                           "全新安装应尝试注册：\(afterStatus)")
-                try expect(!outcome.presentation.isOn && outcome.presentation.status == afterStatus
-                               && outcome.presentation.notice == notice
-                               && outcome.presentation.actionText == actionText
-                               && outcome.presentation.helperText == nil,
-                           "回显真实状态与提示：\(afterStatus)")
-                try expect(store.isInitialized, "处理后应写入标记，避免下次重复注册：\(afterStatus)")
-            }
-        }
-
-        do {
-            try withStore { store, _ in
-                let service = FakeAutoStartService(status: .notRegistered)
-                service.statusAfterRegister = .enabled
-                service.registerError = FakeAutoStartError()
-                let outcome = AutoStartController(
-                    service: service,
-                    store: store,
-                    evidenceSource: freshEvidence()).runLaunchCheck()
-                try expect(outcome.attemptedRegistration && service.registerCalls == 1,
-                           "全新安装应尝试注册")
-                try expect(outcome.presentation.isOn && outcome.presentation.notice == .none,
-                           "调用抛错但系统实际已开启时按真实状态显示为开")
-            }
-        }
-    }
-
     private static func expectChangePathAndEmptyDirectoryNeverAutoStart() throws {
         try withTempDir { root in
             let stateDir = try makeStateDir(root)
             let oldInstall = try makeInstallDir(root, name: "old-path",
                                                 config: "{\"profile\":\"old\"}\n")
-            try simulateFreshInstall(installDir: oldInstall, stateDir: stateDir)
+            try simulateLegacyFreshInstall(installDir: oldInstall, stateDir: stateDir)
 
             // a) 新路径且包自带 config.json：无论旧版 v1 fresh、复制旧凭据还是新凭据，都不得误开。
             do {
@@ -768,7 +627,7 @@ private enum AutoStartSelfTest {
                 }
             }
             do {
-                let newPath = try makeInstallDir(root, name: "new-path-mismatched-fresh")
+                let newPath = try makeInstallDir(root, name: "new-path-matching-fresh")
                 let newId = UUID().uuidString
                 let newToken = UUID().uuidString
                 try writeReceipt(
@@ -776,15 +635,15 @@ private enum AutoStartSelfTest {
                     installPath: canonical(newPath), installId: newId, token: newToken)
                 let source = FileAutoStartEvidenceSource(
                     installDirectory: newPath, stateDirectory: stateDir)
-                try expect(source.installProof() == .unknown(gaps: [.firstInstallTokenMismatch]),
-                           "a) 新路径 fresh 凭据与既有台账不匹配应归未知")
+                try expect(source.installProof() == .unknown(gaps: [.firstInstallNotProvable]),
+                           "a) 新路径 fresh 凭据即使路径匹配也不能证明首装")
                 try withStore { store, _ in
                     let service = FakeAutoStartService(status: .notRegistered)
                     service.statusAfterRegister = .enabled
                     let outcome = AutoStartController(
                         service: service, store: store, evidenceSource: source).runLaunchCheck()
                     try expect(!outcome.attemptedRegistration && service.registerCalls == 0,
-                               "a) 新路径凭据与台账不匹配不得自动注册")
+                               "a) 新路径 fresh 凭据不得自动注册")
                 }
             }
             do {
@@ -793,7 +652,7 @@ private enum AutoStartSelfTest {
                 let source = FileAutoStartEvidenceSource(
                     installDirectory: newPath, stateDirectory: stateDir)
                 try expect(source.installProof() == .existing,
-                           "a) 新路径由当前安装脚本写入 existing 凭据")
+                           "a) 新路径 existing 凭据应识别为既有安装")
                 try withStore { store, _ in
                     let service = FakeAutoStartService(status: .notRegistered)
                     service.statusAfterRegister = .enabled
@@ -866,7 +725,7 @@ private enum AutoStartSelfTest {
                 try simulateExistingInstall(installDir: emptyTarget)
                 try write("{\"display\":{}}\n", to: emptyTarget.appendingPathComponent("config.json"))
                 try expect(source.installProof() == .existing,
-                           "c) 空目录安装后应写入 existing 而非 fresh")
+                           "c) 空目录安装后的 existing 凭据不能证明首装")
                 try withStore { store, _ in
                     let service = FakeAutoStartService(status: .notRegistered)
                     service.statusAfterRegister = .enabled
@@ -883,7 +742,7 @@ private enum AutoStartSelfTest {
         try withTempDir { root in
             let stateDir = try makeStateDir(root)
             let installA = try makeInstallDir(root, name: "install-a")
-            try simulateFreshInstall(installDir: installA, stateDir: stateDir)
+            try simulateLegacyFreshInstall(installDir: installA, stateDir: stateDir)
             let sourceA = FileAutoStartEvidenceSource(
                 installDirectory: installA, stateDirectory: stateDir)
 
@@ -892,13 +751,19 @@ private enum AutoStartSelfTest {
                 service.statusAfterRegister = .enabled
                 let first = AutoStartController(
                     service: service, store: store, evidenceSource: sourceA).runLaunchCheck()
-                try expect(first.classification == .freshInstall && first.attemptedRegistration
-                               && service.registerCalls == 1,
-                           "d) 可靠首装首次启动应默认注册一次")
+                try expect(first.classification == .unknown(gaps: [
+                    .firstInstallNotProvable, .initializationMarkerMissing, .systemNotRegistered,
+                ]) && !first.attemptedRegistration && service.registerCalls == 0,
+                           "d) fresh 凭据首次启动不得自动注册")
                 try expect(store.isInitialized, "d) 首次启动写入初始化标记")
 
-                // 用户在系统设置里移除登录项。
+                // 用户手动开启后，在系统设置里移除登录项。
+                let manual = AutoStartController(
+                    service: service, store: store, evidenceSource: sourceA).setEnabled(true)
+                try expect(manual.presentation.isOn && service.registerCalls == 1,
+                           "d) 无法证明首装仍可由用户手动开启")
                 service.status = .notRegistered
+
                 try withStore { noMarkerStore, _ in
                     // 旧用户没有标记、系统 notRegistered，升级同路径写入 upgrade 凭据也不能误开。
                     noMarkerStore.isInitialized = false
@@ -913,7 +778,7 @@ private enum AutoStartSelfTest {
                                "d) 移除后重启升级，即使没有历史标记也不得自动注册")
                 }
 
-                // 换路径：新目录写 existing 凭据并带包自带 config.json。
+                // 换路径：新目录带 existing 凭据并保留包自带 config.json。
                 let installB = try makeInstallDir(root, name: "install-b")
                 try simulateExistingInstall(installDir: installB)
                 let sourceB = FileAutoStartEvidenceSource(
@@ -947,7 +812,7 @@ private enum AutoStartSelfTest {
             let controller = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence())
+                evidenceSource: unknownEvidence())
 
             for status in AutoStartSystemStatus.allCases {
                 service.status = status
@@ -1015,7 +880,7 @@ private enum AutoStartSelfTest {
                        "系统移除后应如实显示关闭")
         }
 
-        // 全新安装自动开启后，用户在 App 里关闭，后续启动不重开。
+        // 用户手动开启后在 App 内关闭，后续启动不重开。
         try withStore { store, _ in
             let service = FakeAutoStartService(status: .notRegistered)
             service.statusAfterRegister = .enabled
@@ -1023,17 +888,20 @@ private enum AutoStartSelfTest {
             let controller = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence())
-            let first = controller.runLaunchCheck()
-            try expect(first.attemptedRegistration && first.presentation.isOn,
-                       "全新安装首次启动应自动开启")
+                evidenceSource: unknownEvidence())
+            let launched = controller.runLaunchCheck()
+            try expect(!launched.attemptedRegistration && service.registerCalls == 0,
+                       "启动判定不会自动开启自启")
+            let enabled = controller.setEnabled(true)
+            try expect(enabled.presentation.isOn && service.registerCalls == 1,
+                       "用户手动开启应即时注册")
             let disabled = controller.setEnabled(false)
             try expect(!disabled.presentation.isOn && disabled.presentation.notice == .none,
                        "关闭后应显示关闭")
             let relaunched = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence()).runLaunchCheck()
+                evidenceSource: unknownEvidence()).runLaunchCheck()
             try expect(!relaunched.attemptedRegistration && service.registerCalls == 1,
                        "App 内关闭后重启不得自动重新注册")
         }
@@ -1068,7 +936,7 @@ private enum AutoStartSelfTest {
                 let result = AutoStartController(
                     service: service,
                     store: store,
-                    evidenceSource: freshEvidence()).setEnabled(true)
+                    evidenceSource: unknownEvidence()).setEnabled(true)
                 try expect(result.requestedEnabled && !result.presentation.isOn
                                && result.presentation.status == .notRegistered,
                            "开启失败时开关应回到真实关闭状态")
@@ -1091,7 +959,7 @@ private enum AutoStartSelfTest {
                 let result = AutoStartController(
                     service: service,
                     store: store,
-                    evidenceSource: freshEvidence()).setEnabled(true)
+                    evidenceSource: unknownEvidence()).setEnabled(true)
                 try expect(!result.presentation.isOn
                                && result.presentation.status == afterStatus
                                && result.presentation.notice == notice
@@ -1108,7 +976,7 @@ private enum AutoStartSelfTest {
                 let result = AutoStartController(
                     service: service,
                     store: store,
-                    evidenceSource: freshEvidence()).setEnabled(false)
+                    evidenceSource: unknownEvidence()).setEnabled(false)
                 try expect(!result.requestedEnabled && result.presentation.isOn
                                && result.presentation.status == .enabled,
                            "关闭失败时开关应保持真实开启状态")
@@ -1124,7 +992,7 @@ private enum AutoStartSelfTest {
                 let result = AutoStartController(
                     service: service,
                     store: store,
-                    evidenceSource: freshEvidence()).setEnabled(false)
+                    evidenceSource: unknownEvidence()).setEnabled(false)
                 try expect(result.presentation.isOn
                                && result.presentation.notice == .disableFailed
                                && result.presentation.actionText == AutoStartCopy.disableFailure,
@@ -1140,7 +1008,7 @@ private enum AutoStartSelfTest {
                 let result = AutoStartController(
                     service: service,
                     store: store,
-                    evidenceSource: freshEvidence()).setEnabled(false)
+                    evidenceSource: unknownEvidence()).setEnabled(false)
                 try expect(!result.presentation.isOn && result.presentation.notice == .none,
                            "调用抛错但系统实际已注销时按真实状态显示为关")
             }
@@ -1171,10 +1039,10 @@ private enum AutoStartSelfTest {
             let outcome = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence()).runLaunchCheck()
+                evidenceSource: unknownEvidence()).runLaunchCheck()
             try expect(!outcome.attemptedRegistration
                            && service.registerCalls == 0 && service.unregisterCalls == 0,
-                       "macOS 12 即使识别为全新也不得尝试注册")
+                       "macOS 12 启动判定不得尝试注册")
             try expect(outcome.presentation == .statusOnly(.unsupportedSystem)
                            && outcome.presentation.actionText == AutoStartCopy.unsupportedSystem,
                        "macOS 12 应返回不支持自动开启提示与手动添加路径")
@@ -1183,7 +1051,7 @@ private enum AutoStartSelfTest {
             let enableResult = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence()).setEnabled(true)
+                evidenceSource: unknownEvidence()).setEnabled(true)
             try expect(!enableResult.presentation.isOn
                            && enableResult.presentation.notice == .unsupportedSystem
                            && service.registerCalls == 0,
@@ -1192,7 +1060,7 @@ private enum AutoStartSelfTest {
             let disableResult = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence()).setEnabled(false)
+                evidenceSource: unknownEvidence()).setEnabled(false)
             try expect(!disableResult.presentation.isOn
                            && disableResult.presentation.notice == .unsupportedSystem
                            && service.unregisterCalls == 0,
@@ -1239,7 +1107,7 @@ private enum AutoStartSelfTest {
             _ = AutoStartController(
                 service: service,
                 store: store,
-                evidenceSource: freshEvidence()).runLaunchCheck()
+                evidenceSource: unknownEvidence()).runLaunchCheck()
             try expect(defaults.bool(forKey: "wane.onboarding.finished"),
                        "旧用户的首次引导完成标记应保留")
             try expect(defaults.bool(forKey: "wane.onboarding.opened"),

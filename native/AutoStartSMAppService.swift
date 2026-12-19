@@ -1,6 +1,5 @@
 // macOS 13+ 的真实登录项适配器。只在这里调用 SMAppService；纯逻辑与自测不依赖它。
-// 适配器不执行任何注册动作，只有 App 启动判定为可靠全新安装或用户在设置里主动开启时，
-// 由 AutoStartController 调用 register()/unregister()。
+// 适配器不执行任何注册动作，只有用户在设置里主动开启时，由 AutoStartController 调用 register()/unregister()。
 
 import Foundation
 import ServiceManagement

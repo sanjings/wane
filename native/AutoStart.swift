@@ -1,7 +1,9 @@
 // 开机自启的状态判定与数据层。不依赖 AppKit / ServiceManagement，方便单独自测。
 //
 // 产品策略（v0.4.2 确认）：
-// - 仅当能可靠识别为「全新安装」且没有历史关闭/移除选择时，才在启动时默认注册。
+// - 只有能可靠证明「全新安装」且没有历史关闭/移除选择时，才在启动时默认注册。
+//   但当前没有独立可靠的首装依据：安装脚本新签的凭据只能证明本次安装，无法排除
+//   此前的手动安装，因此启动判定一律保持系统现状，不自动注册。
 // - SMAppService 的 .notRegistered 同时覆盖「从未注册」和「用户在系统设置里移除」；
 //   缺少初始化标记、notRegistered、新路径、空目录、存在 config.json 都不足以认定全新，
 //   一律按「未知」处理，并在结果里列出缺口。
@@ -9,11 +11,9 @@
 // - 初始化标记在每次启动判定处理后写入；之后即使系统移除也不再自动重新开启。
 // - 只有用户在设置里主动打开开关（setEnabled(true)）才重新注册。
 //
-// 全新安装凭据（version=2）：安装脚本只有在目标目录原本不存在、且用户级安装台账里没有
-// 任何既有 Wane 安装/偏好状态时，才签发 kind=fresh 凭据。凭据绑定安装目录规范路径、
-// 安装 ID，并与用户级台账中的首装 token 一致；App 校验全部通过才算可靠首装。
-// 升级、换路径、空目录、复制旧配置/旧凭据、旧版 v1 凭据或台账缺失/不匹配都归为
-// 既有安装或未知，保持现状不自动注册。设置入口仍可手动开启。
+// 安装来源凭据（version=2）：安装脚本仅在覆盖已有完整 Wane 安装时写 upgrade 凭据，
+// 自动更新也把凭据标为升级；其余安装不写凭据。fresh 凭据只能证明本次安装、不能证明
+// 此前没有安装，一律归为未知，保持现状不自动注册。设置入口仍可手动开启。
 
 import Foundation
 
@@ -144,11 +144,9 @@ struct AutoStartPresentation: Equatable {
     }
 }
 
-/// 安装来源证据的校验结果。只有 .verifiedFirstInstall 需要同时通过：
-/// 凭据 v2、安装目录规范路径匹配、fresh 类型带安装 ID 与首装 token、用户级台账
-/// 记录同一 token/路径/安装 ID。新路径、空目录和 config.json 存在都不是证据。
+/// 安装来源证据的校验结果。upgrade / existing 只表示不是全新安装，保持系统现状；
+/// 其余凭据（包括 fresh）都无法证明此前没有安装，一律归为未知。
 enum AutoStartInstallProof: Equatable {
-    case verifiedFirstInstall
     case upgrade
     case existing
     case unknown(gaps: [AutoStartInstallEvidenceGap])
@@ -158,9 +156,7 @@ enum AutoStartInstallEvidenceGap: String, Equatable, CaseIterable {
     case installReceiptMissing
     case installReceiptInvalid
     case installReceiptPathMismatch
-    case firstInstallLedgerMissing
-    case firstInstallLedgerInvalid
-    case firstInstallTokenMismatch
+    case firstInstallNotProvable
     case initializationMarkerMissing
     case systemNotRegistered
     case systemStateUnavailable
@@ -174,7 +170,6 @@ enum AutoStartExistingReason: String, Equatable {
 }
 
 enum AutoStartInstallClass: Equatable {
-    case freshInstall
     case existingInstall(AutoStartExistingReason)
     case unknown(gaps: [AutoStartInstallEvidenceGap])
 }
@@ -187,8 +182,7 @@ struct AutoStartEvidence: Equatable {
 
 enum AutoStartInstallClassifier {
     /// 判定顺序：已有历史标记 > 升级/既有安装凭据 > 系统里已有开启/待批准状态 >
-    /// 通过路径与台账校验的可靠首装 > 未知（列出证据缺口）。新路径、空目录、
-    /// config.json 是否存在都不参与判定。
+    /// 未知（列出证据缺口）。新路径、空目录、config.json 与 fresh 凭据都不足以证明首装。
     static func classify(_ evidence: AutoStartEvidence) -> AutoStartInstallClass {
         if evidence.hasHistory { return .existingInstall(.historyMarker) }
         switch evidence.installProof {
@@ -196,18 +190,12 @@ enum AutoStartInstallClassifier {
             return .existingInstall(.upgradeReceipt)
         case .existing:
             return .existingInstall(.existingReceipt)
-        case .verifiedFirstInstall:
-            break
         case .unknown(let gaps):
             if evidence.systemStatus == .enabled || evidence.systemStatus == .requiresApproval {
                 return .existingInstall(.activeSystemStatus)
             }
             return .unknown(gaps: gaps + systemGaps(for: evidence))
         }
-        if evidence.systemStatus == .enabled || evidence.systemStatus == .requiresApproval {
-            return .existingInstall(.activeSystemStatus)
-        }
-        return .freshInstall
     }
 
     private static func systemGaps(for evidence: AutoStartEvidence) -> [AutoStartInstallEvidenceGap] {
@@ -228,20 +216,16 @@ enum AutoStartInstallClassifier {
 }
 
 enum AutoStartLaunchAction: Equatable {
-    case registerFreshInstall
     case preserve
 }
 
 enum AutoStartLaunchDecision {
-    /// 只有「可靠全新」且系统明确未注册时才默认注册；其余一律保持系统现状。
+    /// 没有独立可靠的首装依据，启动判定一律保持系统现状。
     static func decide(
-        classification: AutoStartInstallClass,
-        status: AutoStartSystemStatus
+        classification _: AutoStartInstallClass,
+        status _: AutoStartSystemStatus
     ) -> AutoStartLaunchAction {
-        if classification == .freshInstall && status == .notRegistered {
-            return .registerFreshInstall
-        }
-        return .preserve
+        .preserve
     }
 }
 
@@ -255,14 +239,14 @@ protocol AutoStartEvidenceSource {
     func installProof() -> AutoStartInstallProof
 }
 
-/// 从安装目录读取安装脚本写入的凭据，并与用户级首装台账交叉校验。
+/// 从安装目录读取安装脚本或自动更新写入的凭据。fresh 凭据只能证明本次安装，
+/// 不能证明此前没有安装，因此不参与首装判定，统一按未知处理。
 struct FileAutoStartEvidenceSource: AutoStartEvidenceSource {
     static let receiptFileName = ".wane-install-receipt.json"
     static let receiptVersion = 2
-    static let ledgerFileName = "install-ledger.json"
-    static let ledgerVersion = 1
 
     let installDirectory: URL
+    /// 保留现有调用签名；首装台账已不再参与判定。
     let stateDirectory: URL
 
     static var defaultStateDirectory: URL {
@@ -295,10 +279,6 @@ struct FileAutoStartEvidenceSource: AutoStartEvidenceSource {
         installDirectory.appendingPathComponent(Self.receiptFileName)
     }
 
-    var ledgerURL: URL {
-        stateDirectory.appendingPathComponent(Self.ledgerFileName)
-    }
-
     func installProof() -> AutoStartInstallProof {
         guard FileManager.default.fileExists(atPath: receiptURL.path) else {
             return .unknown(gaps: [.installReceiptMissing])
@@ -325,34 +305,8 @@ struct FileAutoStartEvidenceSource: AutoStartEvidenceSource {
         case "existing":
             return .existing
         default:
-            break
+            return .unknown(gaps: [.firstInstallNotProvable])
         }
-        guard
-            let installId = file.installId, !installId.isEmpty,
-            let token = file.firstInstallToken, !token.isEmpty
-        else {
-            return .unknown(gaps: [.installReceiptInvalid])
-        }
-        guard FileManager.default.fileExists(atPath: ledgerURL.path) else {
-            return .unknown(gaps: [.firstInstallLedgerMissing])
-        }
-        guard
-            let ledgerData = try? Data(contentsOf: ledgerURL),
-            let ledger = try? JSONDecoder().decode(LedgerFile.self, from: ledgerData),
-            ledger.version == Self.ledgerVersion
-        else {
-            return .unknown(gaps: [.firstInstallLedgerInvalid])
-        }
-        guard
-            let ledgerId = ledger.installId, ledgerId == installId,
-            let ledgerToken = ledger.firstInstallToken, !ledgerToken.isEmpty,
-            ledgerToken == token,
-            let ledgerPath = ledger.firstInstallPath, !ledgerPath.isEmpty,
-            Self.canonicalPath(ledgerPath) == canonicalInstallPath
-        else {
-            return .unknown(gaps: [.firstInstallTokenMismatch])
-        }
-        return .verifiedFirstInstall
     }
 
     private var canonicalInstallPath: String {
@@ -381,13 +335,6 @@ struct FileAutoStartEvidenceSource: AutoStartEvidenceSource {
         let installPath: String?
         let installId: String?
         let firstInstallToken: String?
-    }
-
-    private struct LedgerFile: Decodable {
-        let version: Int
-        let installId: String?
-        let firstInstallToken: String?
-        let firstInstallPath: String?
     }
 }
 
@@ -447,7 +394,7 @@ final class AutoStartController {
     }
 
     /// App 启动时调用一次，不抛错、不阻塞菜单与取数。
-    /// 只有可靠全新安装才尝试注册；升级、未知和非未注册状态都只读取并保持现状。
+    /// 没有独立可靠的首装依据，所有分类都只读取并保持系统现状。
     func runLaunchCheck() -> AutoStartLaunchOutcome {
         let statusBefore = service.currentStatus()
         let evidence = AutoStartEvidence(
@@ -455,37 +402,11 @@ final class AutoStartController {
             installProof: evidenceSource.installProof(),
             systemStatus: statusBefore)
         let classification = AutoStartInstallClassifier.classify(evidence)
-        let action = AutoStartLaunchDecision.decide(
-            classification: classification,
-            status: statusBefore)
         store.markEvaluated()
-
-        switch action {
-        case .preserve:
-            return AutoStartLaunchOutcome(
-                classification: classification,
-                attemptedRegistration: false,
-                presentation: .statusOnly(statusBefore))
-        case .registerFreshInstall:
-            do {
-                try service.register()
-            } catch {
-                // 调用结果不作数，下面重新读取的系统状态才是真实状态。
-            }
-            let statusAfter = service.currentStatus()
-            if statusAfter == .enabled {
-                return AutoStartLaunchOutcome(
-                    classification: classification,
-                    attemptedRegistration: true,
-                    presentation: .statusOnly(statusAfter))
-            }
-            return AutoStartLaunchOutcome(
-                classification: classification,
-                attemptedRegistration: true,
-                presentation: .make(
-                    status: statusAfter,
-                    notice: Self.enableFailureNotice(for: statusAfter)))
-        }
+        return AutoStartLaunchOutcome(
+            classification: classification,
+            attemptedRegistration: false,
+            presentation: .statusOnly(statusBefore))
     }
 
     /// 每次打开设置或刷新时调用：只读系统真实状态，不改标记，也不注册或注销。

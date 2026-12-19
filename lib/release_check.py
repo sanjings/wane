@@ -60,9 +60,9 @@ _DOWNLOAD_HOSTS = frozenset([
 ])
 _DOWNLOAD_PREFIX = "/sanjings/wane/releases/download/"
 _PRESERVE = {"config.json", "cache"}
-# 安装来源凭据：install.sh 判定全新/既有/升级后写入，自动更新总是把它标为升级。
-# Swift 侧读取同一文件名、version=2、kind=fresh|upgrade|existing、installPath 和 installId；
-# 只有 install.sh 与用户级首装台账匹配的 fresh 凭据才算可靠首装。
+# 安装来源凭据：install.sh 仅在覆盖已有安装时写 upgrade，自动更新总是把它标为升级。
+# Swift 侧读取同一文件名、version=2、kind=upgrade|existing、installPath 和 installId；
+# fresh 凭据只能证明本次安装，无法证明此前没有安装，不被信任。
 INSTALL_RECEIPT_NAME = ".wane-install-receipt.json"
 INSTALL_RECEIPT_VERSION = 2
 _MACHO = (
@@ -507,7 +507,7 @@ def _restore(install, backup, moved):
 
 
 def write_install_receipt(install, kind):
-    if kind not in ("fresh", "upgrade", "existing"):
+    if kind not in ("upgrade", "existing"):
         raise ValueError("invalid install receipt kind")
     install = os.path.realpath(install)
     path = os.path.join(install, INSTALL_RECEIPT_NAME)

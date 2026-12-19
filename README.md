@@ -52,7 +52,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 
 脚本会查询[最新正式 Release](https://github.com/sanjings/wane/releases/latest)（不含预发布和草稿），下载 `Wane-<版本>-macos.zip` 与同名 `.sha256`，校验通过后解压到 `~/Applications/Wane/`，去掉隔离属性并调用 `open` 尝试打开 `~/Applications/Wane/Wane.app`（`--no-open` 只安装不打开）。重复安装或升级会替换 `~/Applications/Wane/` 里的程序文件，但保留同目录的 `config.json` 与 `cache/`。校验不匹配、下载失败或 zip 结构异常时会给出错误提示并以非 0 退出，不改动现有安装。
 
-默认安装目录是 `~/Applications/Wane/`，应用路径是 `~/Applications/Wane/Wane.app`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；安装完成或调用 `open` 不代表进程一定已在运行，请以菜单栏出现 Wane 图标为准。首次全新安装会在打开后尝试把 Wane 加入登录项，是否已开启以系统设置 → 通用 → 登录项 中的实际状态为准，未确认前不要视为已自启。
+默认安装目录是 `~/Applications/Wane/`，应用路径是 `~/Applications/Wane/Wane.app`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；安装完成或调用 `open` 不代表进程一定已在运行，请以菜单栏出现 Wane 图标为准。安装脚本不会自动把 Wane 加入登录项；如需开机自启，请按下文手动添加，是否已开启以系统设置 → 通用 → 登录项 中的实际状态为准，未确认前不要视为已自启。
 
 可以用参数或环境变量指定安装目录和版本，或使用本地 zip 离线安装：
 
@@ -87,7 +87,7 @@ zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/re
    ```
 
 5. **打开 `.app`**。再双击 `Wane.app`，或执行 `open "/解压目录/Wane.app"`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；只完成解压或安装、还没有打开时，不要当作已在运行。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
-6. **开机自启（可选）**。把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。只有系统设置里实际显示 Wane 已开启（或允许），才算已自启；未确认前不要视为已开启。通过一行安装脚本做首次全新安装时，第一次打开 Wane 会尝试自动加入登录项，同样以系统设置里的实际状态为准。
+6. **开机自启（可选）**。把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。只有系统设置里实际显示 Wane 已开启（或允许），才算已自启；未确认前不要视为已开启。通过一行安装脚本安装后不会自动加入登录项，仍按上面的系统设置位置手动把 Wane.app 加进登录项，同样以系统设置里的实际状态为准。
 
 配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机没有 Codex 会话时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
 
