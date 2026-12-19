@@ -34,10 +34,10 @@ swiftc -O -o "$BUNDLE/Contents/MacOS/$BINARY_NAME" \
     "$BASE_DIR/QuotaBarView.swift" \
     "$BASE_DIR/UpdateCheck.swift" "$BASE_DIR/SettingsConfig.swift" \
     "$BASE_DIR/SettingsFormLayout.swift" "$BASE_DIR/OnboardingGuide.swift" \
-    "$BASE_DIR/AutoStart.swift" \
+    "$BASE_DIR/AutoStart.swift" "$BASE_DIR/AutoStartSMAppService.swift" \
     "$BASE_DIR/SettingsWindow.swift" \
     "$BASE_DIR/QuotaNotifier.swift" \
-    -framework Cocoa -framework UserNotifications
+    -framework Cocoa -framework UserNotifications -framework ServiceManagement
 
 echo "==> 写入 Info.plist"
 cp "$BASE_DIR/Info.plist" "$BUNDLE/Contents/Info.plist"

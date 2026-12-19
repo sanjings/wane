@@ -447,6 +447,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var releaseTimer: Timer?
     /// 配置弹窗里的输入框（「从剪贴板填入」按钮需要引用它）
     private weak var tokenField: NSSecureTextField?
+    /// 开机自启控制器与最近一次启动判定展示数据；供后续设置/引导 UI 接入。
+    private var autoStartController: AutoStartController?
+    private var autoStartPresentation: AutoStartPresentation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -483,6 +486,28 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             selector: #selector(appearanceChanged),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
             object: nil)
+
+        // 开机自启判定延后到启动事件结束后执行，不阻塞菜单与取数。
+        DispatchQueue.main.async { [weak self] in
+            self?.evaluateAutoStartOnLaunch()
+        }
+    }
+
+    /// 启动时只判定并记录开机自启状态，不改变菜单、取数或首次引导。
+    private func evaluateAutoStartOnLaunch() {
+        let evidenceSource: AutoStartEvidenceSource
+        if let configPath = ConfigStore.configPath(besideScript: scriptPath),
+           let fileSource = FileAutoStartEvidenceSource(configPath: configPath) {
+            evidenceSource = fileSource
+        } else {
+            evidenceSource = MissingAutoStartEvidenceSource()
+        }
+        let controller = AutoStartController(
+            service: AutoStartServiceFactory.make(),
+            store: AutoStartStore(),
+            evidenceSource: evidenceSource)
+        autoStartController = controller
+        autoStartPresentation = controller.runLaunchCheck().presentation
     }
 
     @objc private func appearanceChanged() {

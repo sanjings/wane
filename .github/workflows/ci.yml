@@ -111,6 +111,7 @@ jobs:
               Path("native/OnboardingGuide.swift"),
               Path("native/OnboardingGuideSelfTest.swift"),
               Path("native/AutoStart.swift"),
+              Path("native/AutoStartSMAppService.swift"),
               Path("native/AutoStartSelfTest.swift"),
               Path("native/SettingsWindow.swift"),
               Path("native/QuotaNotifier.swift"),
@@ -128,11 +129,13 @@ jobs:
           build = Path("native/build.sh").read_text(encoding="utf-8")
           if "swiftc" not in build:
               sys.exit("native/build.sh does not invoke swiftc")
-          for name in ("MenuDetailLayout.swift", "TrendChartLayout.swift", "UpdateCheck.swift", "SettingsConfig.swift", "SettingsFormLayout.swift", "OnboardingGuide.swift", "AutoStart.swift", "SettingsWindow.swift", "QuotaNotifier.swift"):
+          for name in ("MenuDetailLayout.swift", "TrendChartLayout.swift", "UpdateCheck.swift", "SettingsConfig.swift", "SettingsFormLayout.swift", "OnboardingGuide.swift", "AutoStart.swift", "AutoStartSMAppService.swift", "SettingsWindow.swift", "QuotaNotifier.swift"):
               if name not in build:
                   sys.exit(f"native/build.sh does not compile {name}")
           if "UserNotifications" not in build:
               sys.exit("native/build.sh does not link UserNotifications")
+          if "ServiceManagement" not in build:
+              sys.exit("native/build.sh does not link ServiceManagement")
           if "SettingsConfigSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile SettingsConfigSelfTest.swift")
           if "MenuDetailLayoutSelfTest.swift" in build:
