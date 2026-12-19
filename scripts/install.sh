@@ -51,8 +51,9 @@ Wane 安装脚本
   bash scripts/install.sh [选项]
 
 默认查询最新正式 Release（不含预发布和草稿），下载 Wane-<版本>-macos.zip
-与同名的 .sha256，校验通过后解压到 ~/Applications/Wane/，去掉隔离属性并打开
-Wane.app。重复安装或升级会替换程序文件，保留同目录的 config.json 与 cache/。
+与同名的 .sha256，校验通过后解压到 ~/Applications/Wane/，去掉隔离属性并
+调用 open 尝试打开 Wane.app（打开后只在菜单栏显示，无 Dock 图标；--no-open 不打开）。
+重复安装或升级会替换程序文件，保留同目录的 config.json 与 cache/。
 校验不匹配、下载失败或 zip 结构异常时报错退出，不改动现有安装。
 
 选项：
@@ -515,13 +516,18 @@ xattr -dr com.apple.quarantine "$INSTALL_DIR" >/dev/null 2>&1 || true
 
 echo "==> 安装完成：Wane $VERSION"
 echo "    安装目录：$INSTALL_DIR"
+echo "    应用路径：$INSTALL_DIR/Wane.app"
 if [[ -n "$preserved" ]]; then
   echo "    已保留：$preserved"
 fi
 if [[ "$NO_OPEN" == "0" ]]; then
-  if ! open "$INSTALL_DIR/Wane.app"; then
-    echo "警告：Wane.app 已安装，但自动打开失败。请手动运行：open \"$INSTALL_DIR/Wane.app\"" >&2
+  if open "$INSTALL_DIR/Wane.app"; then
+    echo "    打开方式：已调用 open 尝试打开 $INSTALL_DIR/Wane.app"
+  else
+    echo "警告：Wane.app 已安装，但未能自动打开。请手动打开：open \"$INSTALL_DIR/Wane.app\"" >&2
   fi
 else
   echo "    已跳过自动打开（--no-open）。手动打开：open \"$INSTALL_DIR/Wane.app\""
 fi
+echo "    提示：打开后仅在菜单栏显示，无 Dock 图标；请以菜单栏图标确认是否正在运行。"
+echo "    开机自启：是否已开启以系统登录项中的实际状态为准（macOS 13+：系统设置 → 通用 → 登录项），未确认前不视为已自启。"

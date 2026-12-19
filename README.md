@@ -50,7 +50,9 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash
 ```
 
-脚本会查询[最新正式 Release](https://github.com/sanjings/wane/releases/latest)（不含预发布和草稿），下载 `Wane-<版本>-macos.zip` 与同名 `.sha256`，校验通过后解压到 `~/Applications/Wane/`，去掉隔离属性并打开 `Wane.app`。重复安装或升级会替换 `~/Applications/Wane/` 里的程序文件，但保留同目录的 `config.json` 与 `cache/`。校验不匹配、下载失败或 zip 结构异常时会给出错误提示并以非 0 退出，不改动现有安装。
+脚本会查询[最新正式 Release](https://github.com/sanjings/wane/releases/latest)（不含预发布和草稿），下载 `Wane-<版本>-macos.zip` 与同名 `.sha256`，校验通过后解压到 `~/Applications/Wane/`，去掉隔离属性并调用 `open` 尝试打开 `~/Applications/Wane/Wane.app`（`--no-open` 只安装不打开）。重复安装或升级会替换 `~/Applications/Wane/` 里的程序文件，但保留同目录的 `config.json` 与 `cache/`。校验不匹配、下载失败或 zip 结构异常时会给出错误提示并以非 0 退出，不改动现有安装。
+
+默认安装目录是 `~/Applications/Wane/`，应用路径是 `~/Applications/Wane/Wane.app`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；安装完成或调用 `open` 不代表进程一定已在运行，请以菜单栏出现 Wane 图标为准。首次全新安装会在打开后尝试把 Wane 加入登录项，是否已开启以系统设置 → 通用 → 登录项 中的实际状态为准，未确认前不要视为已自启。
 
 可以用参数或环境变量指定安装目录和版本，或使用本地 zip 离线安装：
 
@@ -77,21 +79,21 @@ zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/re
 
 1. **下载 zip**。在上面的 Release 页面下载 `Wane-<版本>-macos.zip`。同页的 `.sha256` 是 `shasum -a 256` 的结果，用来核对文件，可以不做。
 2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.4.1-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
-3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套打开方式：Gatekeeper、配置文件、开机自启加哪一份。
+3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套安装位置与打开方式：实际路径、Gatekeeper、菜单栏无 Dock、配置文件，以及开机自启加哪一份。
 4. **去掉隔离属性**。这个包是 `codesign --sign -` 的 ad-hoc 签名，没有 Apple Developer ID，也没有公证。从浏览器下载后 Gatekeeper 会拦截，常见提示是「无法验证开发者」或「已损坏」。在解压目录打开「终端」，执行：
 
    ```bash
    xattr -dr com.apple.quarantine .
    ```
 
-5. **打开 `.app`**。再双击 `Wane.app`。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
-6. **开机自启（可选）**。把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。
+5. **打开 `.app`**。再双击 `Wane.app`，或执行 `open "/解压目录/Wane.app"`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；只完成解压或安装、还没有打开时，不要当作已在运行。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
+6. **开机自启（可选）**。把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。只有系统设置里实际显示 Wane 已开启（或允许），才算已自启；未确认前不要视为已开启。通过一行安装脚本做首次全新安装时，第一次打开 Wane 会尝试自动加入登录项，同样以系统设置里的实际状态为准。
 
 配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机没有 Codex 会话时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
 
 要求：macOS 12 或更新，以及本机有 `/usr/bin/python3`（安装 Xcode 命令行工具后就有）。`release.yml` 在 `macos-latest` 上打出来的是 **arm64** 可执行文件。Intel Mac 跑不了这个包，请按下面的「快速开始」在本机编译。
 
-启动之后，菜单栏程序会在后台询问 GitHub 有没有比当前构建更新的正式 Release（预发布和草稿不算）。启动时问一次，之后每 6 小时再问一次。有的话，下拉菜单顶部多一行「发现新版本 … · 打开 Release」，点一下用浏览器打开该 Release 页面。这是默认行为：不下载，也不替换正在运行的 `.app`。离线、被限流或返回异常时不显示这一行，额度刷新照常进行。
+打开 Wane 之后，菜单栏程序会在后台询问 GitHub 有没有比当前构建更新的正式 Release（预发布和草稿不算）。启动时问一次，之后每 6 小时再问一次。有的话，下拉菜单顶部多一行「发现新版本 … · 打开 Release」，点一下用浏览器打开该 Release 页面。这是默认行为：不下载，也不替换正在运行的 `.app`。离线、被限流或返回异常时不显示这一行，额度刷新照常进行。
 
 设置里勾选「允许立即安装新版本」并保存后，这一行改为「发现新版本 … · 立即更新」。点下去会下载该 Release 的 zip，用同页的 `.sha256` 校验。校验通过后还要再确认一次，才会退出、替换**这一份解压目录**里的程序文件并重新打开。`config.json` 和 `cache/` 会保留。网络失败、校验和不匹配或解压失败时会提示原因，不会覆盖现有安装，额度刷新也不停。源码目录里的 `.app`（和 `quota.1m.sh` 不在同一层）不会自动替换。
 
@@ -116,7 +118,7 @@ bash native/build.sh
 open native/"Wane.app"
 ```
 
-`/tmp/make_icon` 按源文件位置把 `AppIcon.iconset` 写到 `native/`。跑完应能看到 `native/AppIcon.iconset`；没有的话，确认当前目录是仓库根。`iconutil` 再打成 `native/AppIcon.icns`。`bash native/build.sh` 用脚本自身所在目录编译，产物是 `native/Wane.app`（ad-hoc 签名）。
+`/tmp/make_icon` 按源文件位置把 `AppIcon.iconset` 写到 `native/`。跑完应能看到 `native/AppIcon.iconset`；没有的话，确认当前目录是仓库根。`iconutil` 再打成 `native/AppIcon.icns`。`bash native/build.sh` 用脚本自身所在目录编译，产物是 `native/Wane.app`（ad-hoc 签名）；打开方式为双击或 `open native/"Wane.app"`，打开后只在菜单栏显示，没有 Dock 图标，仅构建完成不等于已在运行。
 
 程序从可执行文件向上逐级查找 `quota.1m.sh`。源码树里 `.app` 在 `native/`，脚本在仓库根；Release zip 里脚本与 `.app` 同级。两条都能找到。把 `.app` 单独放到一个没有 `quota.1m.sh` 的目录（例如只把 `.app` 拷进「应用程序」，而不是整份解压目录）时，菜单没有数据。从 Release 安装时，整份目录的放法见上文第 2 步。
 
@@ -142,7 +144,7 @@ security add-generic-password -U -s commandcode-api-key -a "$USER" -w # Command 
 > ChatGPT 额度不用配凭证，读的是本机 Codex CLI 会话；Cursor / DeepSeek / Claude / Command Code 的凭证说明见下文。Grok Bot 不另配凭证，和 Cursor 共用 `cursor-access-token`。Claude 用的是 claude.ai 的 `sessionKey`，不是 Claude Code 的 OAuth，也不是 API Key。Command Code 只读 Keychain 中配置的 API Key，不读取命令行登录文件（如 `~/.commandcode/auth.json`）。
 > 凭证只进本机 Keychain，边界见 [SECURITY.md](SECURITY.md)。
 
-**开机自启**：把 `native/Wane.app` 这个路径加进登录项。从 Release 安装的，改为解压目录里的那一份（见上文第 6 步），不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。
+**开机自启**：把 `native/Wane.app` 这个路径加进登录项。从 Release 安装的，改为解压目录里的那一份（见上文第 6 步），不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。源码构建不会自动加入登录项；只有系统设置中实际显示 Wane 已开启（或允许）才算已自启，未确认前不要视为已开启。
 
 **退出**：菜单栏点开 → 按 Esc 收起菜单，或
 
