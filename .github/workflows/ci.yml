@@ -110,6 +110,8 @@ jobs:
               Path("native/SettingsFormLayoutSelfTest.swift"),
               Path("native/OnboardingGuide.swift"),
               Path("native/OnboardingGuideSelfTest.swift"),
+              Path("native/AutoStart.swift"),
+              Path("native/AutoStartSelfTest.swift"),
               Path("native/SettingsWindow.swift"),
               Path("native/QuotaNotifier.swift"),
               Path("native/make_icon.swift"),
@@ -126,7 +128,7 @@ jobs:
           build = Path("native/build.sh").read_text(encoding="utf-8")
           if "swiftc" not in build:
               sys.exit("native/build.sh does not invoke swiftc")
-          for name in ("MenuDetailLayout.swift", "TrendChartLayout.swift", "UpdateCheck.swift", "SettingsConfig.swift", "SettingsFormLayout.swift", "OnboardingGuide.swift", "SettingsWindow.swift", "QuotaNotifier.swift"):
+          for name in ("MenuDetailLayout.swift", "TrendChartLayout.swift", "UpdateCheck.swift", "SettingsConfig.swift", "SettingsFormLayout.swift", "OnboardingGuide.swift", "AutoStart.swift", "SettingsWindow.swift", "QuotaNotifier.swift"):
               if name not in build:
                   sys.exit(f"native/build.sh does not compile {name}")
           if "UserNotifications" not in build:
@@ -141,6 +143,8 @@ jobs:
               sys.exit("native/build.sh must not compile SettingsFormLayoutSelfTest.swift")
           if "OnboardingGuideSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile OnboardingGuideSelfTest.swift")
+          if "AutoStartSelfTest.swift" in build:
+              sys.exit("native/build.sh must not compile AutoStartSelfTest.swift")
           if "QuotaBarViewSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile QuotaBarViewSelfTest.swift")
 
@@ -214,6 +218,9 @@ jobs:
             native/SettingsFormLayout.swift native/OnboardingGuide.swift \
             native/OnboardingGuideSelfTest.swift
           "$tmp/onboarding-guide-test"
+          swiftc -parse-as-library -o "$tmp/autostart-test" \
+            native/AutoStart.swift native/AutoStartSelfTest.swift
+          "$tmp/autostart-test"
           swiftc -parse-as-library -o "$tmp/trend-chart-layout-test" \
             native/TrendChartLayout.swift native/TrendChartLayoutSelfTest.swift
           "$tmp/trend-chart-layout-test"
