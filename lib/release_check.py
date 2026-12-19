@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 
 REPO = "sanjings/wane"
@@ -59,10 +60,11 @@ _DOWNLOAD_HOSTS = frozenset([
 ])
 _DOWNLOAD_PREFIX = "/sanjings/wane/releases/download/"
 _PRESERVE = {"config.json", "cache"}
-# 安装来源凭据：install.sh 判定全新/升级后写入，自动更新总是把它标为升级。
-# Swift 侧读取同一文件名、version=1 和 kind=fresh|upgrade。
+# 安装来源凭据：install.sh 判定全新/既有/升级后写入，自动更新总是把它标为升级。
+# Swift 侧读取同一文件名、version=2、kind=fresh|upgrade|existing、installPath 和 installId；
+# 只有 install.sh 与用户级首装台账匹配的 fresh 凭据才算可靠首装。
 INSTALL_RECEIPT_NAME = ".wane-install-receipt.json"
-INSTALL_RECEIPT_VERSION = 1
+INSTALL_RECEIPT_VERSION = 2
 _MACHO = (
     b"\xfe\xed\xfa\xcf",
     b"\xcf\xfa\xed\xfe",
@@ -505,13 +507,20 @@ def _restore(install, backup, moved):
 
 
 def write_install_receipt(install, kind):
-    if kind not in ("fresh", "upgrade"):
+    if kind not in ("fresh", "upgrade", "existing"):
         raise ValueError("invalid install receipt kind")
+    install = os.path.realpath(install)
     path = os.path.join(install, INSTALL_RECEIPT_NAME)
     temp = path + ".tmp"
+    payload = {
+        "version": INSTALL_RECEIPT_VERSION,
+        "kind": kind,
+        "installPath": install,
+        "installId": uuid.uuid4().hex,
+    }
     try:
         with open(temp, "w", encoding="utf-8") as handle:
-            json.dump({"version": INSTALL_RECEIPT_VERSION, "kind": kind}, handle, separators=(",", ":"))
+            json.dump(payload, handle, separators=(",", ":"))
             handle.write("\n")
         os.replace(temp, path)
     except Exception:
@@ -1131,7 +1140,12 @@ def _test_stage_and_apply(expect):
             expect(report == "# new\n", "apply replaces lib")
             expect(os.path.isfile(os.path.join(install, "INSTALL.txt")), "apply adds files from the package")
             expect(
-                receipt == {"version": INSTALL_RECEIPT_VERSION, "kind": "upgrade"},
+                receipt.get("version") == INSTALL_RECEIPT_VERSION
+                and receipt.get("kind") == "upgrade"
+                and receipt.get("installPath") == os.path.realpath(install)
+                and isinstance(receipt.get("installId"), str)
+                and bool(receipt.get("installId"))
+                and "firstInstallToken" not in receipt,
                 "apply upgrades receipt, got %r" % (receipt,),
             )
         finally:

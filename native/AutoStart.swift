@@ -3,16 +3,17 @@
 // 产品策略（v0.4.2 确认）：
 // - 仅当能可靠识别为「全新安装」且没有历史关闭/移除选择时，才在启动时默认注册。
 // - SMAppService 的 .notRegistered 同时覆盖「从未注册」和「用户在系统设置里移除」；
-//   缺少初始化标记、notRegistered、缺少 config.json 都不足以认定全新，一律按「未知」处理，
-//   并在结果里列出缺口。
+//   缺少初始化标记、notRegistered、新路径、空目录、存在 config.json 都不足以认定全新，
+//   一律按「未知」处理，并在结果里列出缺口。
 // - 升级与未知都保持系统现状：已开启保持开启；未注册不自动注册；待批准不显示为已开启。
 // - 初始化标记在每次启动判定处理后写入；之后即使系统移除也不再自动重新开启。
 // - 只有用户在设置里主动打开开关（setEnabled(true)）才重新注册。
 //
-// 全新安装凭据：安装脚本在目标目录此前没有完整 Wane 安装时，写入同目录的
-// .wane-install-receipt.json（version=1, kind=fresh）；升级已有安装时写入 kind=upgrade。
-// 凭据缺失、无法解析或版本不认识都归为未知。没有凭据的旧安装（手工解压、旧版本等）
-// 保持现状，不自动开启；设置入口仍可手动开启。
+// 全新安装凭据（version=2）：安装脚本只有在目标目录原本不存在、且用户级安装台账里没有
+// 任何既有 Wane 安装/偏好状态时，才签发 kind=fresh 凭据。凭据绑定安装目录规范路径、
+// 安装 ID，并与用户级台账中的首装 token 一致；App 校验全部通过才算可靠首装。
+// 升级、换路径、空目录、复制旧配置/旧凭据、旧版 v1 凭据或台账缺失/不匹配都归为
+// 既有安装或未知，保持现状不自动注册。设置入口仍可手动开启。
 
 import Foundation
 
@@ -143,21 +144,24 @@ struct AutoStartPresentation: Equatable {
     }
 }
 
-/// 安装来源凭据的读取结果。fresh / upgrade 必须来自安装流程写入的有效凭据；
-/// 缺失和损坏都不能当作全新安装。`.notRegistered`、缺初始化标记、缺 config.json
-/// 都只是缺口，不能单独证明全新。
-enum AutoStartInstallReceipt: Equatable {
-    case fresh
+/// 安装来源证据的校验结果。只有 .verifiedFirstInstall 需要同时通过：
+/// 凭据 v2、安装目录规范路径匹配、fresh 类型带安装 ID 与首装 token、用户级台账
+/// 记录同一 token/路径/安装 ID。新路径、空目录和 config.json 存在都不是证据。
+enum AutoStartInstallProof: Equatable {
+    case verifiedFirstInstall
     case upgrade
-    case missing
-    case invalid
+    case existing
+    case unknown(gaps: [AutoStartInstallEvidenceGap])
 }
 
 enum AutoStartInstallEvidenceGap: String, Equatable, CaseIterable {
     case installReceiptMissing
     case installReceiptInvalid
+    case installReceiptPathMismatch
+    case firstInstallLedgerMissing
+    case firstInstallLedgerInvalid
+    case firstInstallTokenMismatch
     case initializationMarkerMissing
-    case configMissing
     case systemNotRegistered
     case systemStateUnavailable
 }
@@ -165,6 +169,7 @@ enum AutoStartInstallEvidenceGap: String, Equatable, CaseIterable {
 enum AutoStartExistingReason: String, Equatable {
     case historyMarker
     case upgradeReceipt
+    case existingReceipt
     case activeSystemStatus
 }
 
@@ -176,42 +181,39 @@ enum AutoStartInstallClass: Equatable {
 
 struct AutoStartEvidence: Equatable {
     let hasHistory: Bool
-    let receipt: AutoStartInstallReceipt
-    let configExists: Bool
+    let installProof: AutoStartInstallProof
     let systemStatus: AutoStartSystemStatus
 }
 
 enum AutoStartInstallClassifier {
-    /// 判定顺序：已有历史标记 > 安装流程的升级凭据 > 系统里已有开启/待批准状态 >
-    /// 有效全新凭据且配置存在 > 未知（列出证据缺口）。缺少初始化标记、未注册和
-    /// 缺少配置都不会单独或组合成「全新安装」；全新凭据但配置缺失也按未知处理。
+    /// 判定顺序：已有历史标记 > 升级/既有安装凭据 > 系统里已有开启/待批准状态 >
+    /// 通过路径与台账校验的可靠首装 > 未知（列出证据缺口）。新路径、空目录、
+    /// config.json 是否存在都不参与判定。
     static func classify(_ evidence: AutoStartEvidence) -> AutoStartInstallClass {
         if evidence.hasHistory { return .existingInstall(.historyMarker) }
-        if evidence.receipt == .upgrade { return .existingInstall(.upgradeReceipt) }
+        switch evidence.installProof {
+        case .upgrade:
+            return .existingInstall(.upgradeReceipt)
+        case .existing:
+            return .existingInstall(.existingReceipt)
+        case .verifiedFirstInstall:
+            break
+        case .unknown(let gaps):
+            if evidence.systemStatus == .enabled || evidence.systemStatus == .requiresApproval {
+                return .existingInstall(.activeSystemStatus)
+            }
+            return .unknown(gaps: gaps + systemGaps(for: evidence))
+        }
         if evidence.systemStatus == .enabled || evidence.systemStatus == .requiresApproval {
             return .existingInstall(.activeSystemStatus)
         }
-        if evidence.receipt == .fresh && evidence.configExists {
-            return .freshInstall
-        }
-        return .unknown(gaps: gaps(for: evidence))
+        return .freshInstall
     }
 
-    private static func gaps(for evidence: AutoStartEvidence) -> [AutoStartInstallEvidenceGap] {
+    private static func systemGaps(for evidence: AutoStartEvidence) -> [AutoStartInstallEvidenceGap] {
         var result: [AutoStartInstallEvidenceGap] = []
-        switch evidence.receipt {
-        case .missing:
-            result.append(.installReceiptMissing)
-        case .invalid:
-            result.append(.installReceiptInvalid)
-        case .fresh, .upgrade:
-            break
-        }
         if !evidence.hasHistory {
             result.append(.initializationMarkerMissing)
-        }
-        if !evidence.configExists {
-            result.append(.configMissing)
         }
         switch evidence.systemStatus {
         case .notRegistered:
@@ -250,73 +252,148 @@ protocol AutoStartService {
 }
 
 protocol AutoStartEvidenceSource {
-    func receipt() -> AutoStartInstallReceipt
-    func configExists() -> Bool
+    func installProof() -> AutoStartInstallProof
 }
 
-/// 从安装目录读取安装脚本写入的凭据，并检查同目录配置是否存在。
+/// 从安装目录读取安装脚本写入的凭据，并与用户级首装台账交叉校验。
 struct FileAutoStartEvidenceSource: AutoStartEvidenceSource {
     static let receiptFileName = ".wane-install-receipt.json"
-    static let receiptVersion = 1
+    static let receiptVersion = 2
+    static let ledgerFileName = "install-ledger.json"
+    static let ledgerVersion = 1
 
     let installDirectory: URL
-    let configPath: String
+    let stateDirectory: URL
 
-    init(installDirectory: URL, configPath: String) {
+    static var defaultStateDirectory: URL {
+        if let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return base.appendingPathComponent("Wane", isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("Wane", isDirectory: true)
+    }
+
+    init(installDirectory: URL, stateDirectory: URL = FileAutoStartEvidenceSource.defaultStateDirectory) {
         self.installDirectory = installDirectory
-        self.configPath = configPath
+        self.stateDirectory = stateDirectory
     }
 
     /// 从 config.json 的路径定位安装目录，和 Python 侧 `cd -P` 后的目录一致。
-    init?(configPath: String?) {
+    init?(configPath: String?, stateDirectory: URL = FileAutoStartEvidenceSource.defaultStateDirectory) {
         guard let configPath, configPath.contains("/") else { return nil }
         let resolved = (configPath as NSString).resolvingSymlinksInPath
         let directory = (resolved as NSString).deletingLastPathComponent
         guard !directory.isEmpty else { return nil }
         self.init(
             installDirectory: URL(fileURLWithPath: directory, isDirectory: true),
-            configPath: resolved)
+            stateDirectory: stateDirectory)
     }
 
     var receiptURL: URL {
         installDirectory.appendingPathComponent(Self.receiptFileName)
     }
 
-    func receipt() -> AutoStartInstallReceipt {
+    var ledgerURL: URL {
+        stateDirectory.appendingPathComponent(Self.ledgerFileName)
+    }
+
+    func installProof() -> AutoStartInstallProof {
         guard FileManager.default.fileExists(atPath: receiptURL.path) else {
-            return .missing
+            return .unknown(gaps: [.installReceiptMissing])
         }
         guard
             let data = try? Data(contentsOf: receiptURL),
             let file = try? JSONDecoder().decode(ReceiptFile.self, from: data),
             file.version == Self.receiptVersion
         else {
-            return .invalid
+            return .unknown(gaps: [.installReceiptInvalid])
+        }
+        guard file.kind == "fresh" || file.kind == "upgrade" || file.kind == "existing" else {
+            return .unknown(gaps: [.installReceiptInvalid])
+        }
+        guard let receiptPath = file.installPath, !receiptPath.isEmpty else {
+            return .unknown(gaps: [.installReceiptInvalid])
+        }
+        guard Self.canonicalPath(receiptPath) == canonicalInstallPath else {
+            return .unknown(gaps: [.installReceiptPathMismatch])
         }
         switch file.kind {
-        case "fresh":
-            return .fresh
         case "upgrade":
             return .upgrade
+        case "existing":
+            return .existing
         default:
-            return .invalid
+            break
         }
+        guard
+            let installId = file.installId, !installId.isEmpty,
+            let token = file.firstInstallToken, !token.isEmpty
+        else {
+            return .unknown(gaps: [.installReceiptInvalid])
+        }
+        guard FileManager.default.fileExists(atPath: ledgerURL.path) else {
+            return .unknown(gaps: [.firstInstallLedgerMissing])
+        }
+        guard
+            let ledgerData = try? Data(contentsOf: ledgerURL),
+            let ledger = try? JSONDecoder().decode(LedgerFile.self, from: ledgerData),
+            ledger.version == Self.ledgerVersion
+        else {
+            return .unknown(gaps: [.firstInstallLedgerInvalid])
+        }
+        guard
+            let ledgerId = ledger.installId, ledgerId == installId,
+            let ledgerToken = ledger.firstInstallToken, !ledgerToken.isEmpty,
+            ledgerToken == token,
+            let ledgerPath = ledger.firstInstallPath, !ledgerPath.isEmpty,
+            Self.canonicalPath(ledgerPath) == canonicalInstallPath
+        else {
+            return .unknown(gaps: [.firstInstallTokenMismatch])
+        }
+        return .verifiedFirstInstall
     }
 
-    func configExists() -> Bool {
-        FileManager.default.fileExists(atPath: configPath)
+    private var canonicalInstallPath: String {
+        Self.canonicalPath(installDirectory.path)
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        // Foundation 的 resolvingSymlinksInPath 不会展开 /var 这类顶层别名；
+        // 用 realpath 与安装脚本 `cd -P` 保持同一规范路径。
+        var resolved: String
+        if let real = realpath(path, nil) {
+            resolved = String(cString: real)
+            free(real)
+        } else {
+            resolved = (path as NSString).resolvingSymlinksInPath
+        }
+        while resolved.count > 1 && resolved.hasSuffix("/") {
+            resolved.removeLast()
+        }
+        return resolved
     }
 
     private struct ReceiptFile: Decodable {
         let version: Int
         let kind: String
+        let installPath: String?
+        let installId: String?
+        let firstInstallToken: String?
+    }
+
+    private struct LedgerFile: Decodable {
+        let version: Int
+        let installId: String?
+        let firstInstallToken: String?
+        let firstInstallPath: String?
     }
 }
 
 /// 找不到安装目录时（例如脚本来自 PATH）没有可用凭据，按未知处理。
 struct MissingAutoStartEvidenceSource: AutoStartEvidenceSource {
-    func receipt() -> AutoStartInstallReceipt { .missing }
-    func configExists() -> Bool { false }
+    func installProof() -> AutoStartInstallProof { .unknown(gaps: [.installReceiptMissing]) }
 }
 
 /// UserDefaults 持久化。只存「启动判定已处理」历史标记，不存凭据，不写 config.json。
@@ -375,8 +452,7 @@ final class AutoStartController {
         let statusBefore = service.currentStatus()
         let evidence = AutoStartEvidence(
             hasHistory: store.isInitialized,
-            receipt: evidenceSource.receipt(),
-            configExists: evidenceSource.configExists(),
+            installProof: evidenceSource.installProof(),
             systemStatus: statusBefore)
         let classification = AutoStartInstallClassifier.classify(evidence)
         let action = AutoStartLaunchDecision.decide(

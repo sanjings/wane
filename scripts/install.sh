@@ -22,8 +22,10 @@ REPO="sanjings/wane"
 API_BASE="https://api.github.com/repos/$REPO"
 DOWNLOAD_BASE="https://github.com/$REPO/releases/download"
 # 与 App（native/AutoStart.swift）和自动更新（lib/release_check.py）共用。
-# 只在目标目录此前没有完整 Wane 安装时写 fresh；已有安装的覆盖安装写 upgrade。
+# v2 凭据绑定安装目录、安装 ID 与首装 token；只有目标目录原本不存在且用户级台账
+# 没有任何既有 Wane 安装/偏好状态时才签发 fresh，其余写 existing 或 upgrade。
 INSTALL_RECEIPT_FILE=".wane-install-receipt.json"
+INSTALL_RECEIPT_VERSION=2
 
 if [[ -n "${WANE_INSTALL_DIR:-}" ]]; then
   INSTALL_DIR="$WANE_INSTALL_DIR"
@@ -73,6 +75,62 @@ EOF
 fail() {
   echo "安装失败：$*" >&2
   exit 1
+}
+
+canonical_path() {
+  local path="$1"
+  local parent_real base
+  if [[ -d "$path" ]]; then
+    (cd -P "$path" 2>/dev/null && pwd)
+    return 0
+  fi
+  local parent
+  parent="$(dirname "$path")"
+  [[ -d "$parent" ]] || return 1
+  parent_real="$(cd -P "$parent" 2>/dev/null && pwd)" || return 1
+  base="$(basename "$path")"
+  if [[ "$parent_real" == "/" ]]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$parent_real" "$base"
+  fi
+}
+
+json_escape() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s' "$value"
+}
+
+new_install_id() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr 'A-F' 'a-f'
+  else
+    printf '%s-%s' "$$" "${RANDOM:-0}"
+  fi
+}
+
+# 只在台账不存在时原子写入第一条记录；已存在返回非 0，不覆盖历史。
+write_install_ledger_once() {
+  local install_id="$1"
+  local token="$2"
+  local install_path="$3"
+  mkdir -p "$INSTALL_LEDGER_DIR" 2>/dev/null || return 1
+  local temp
+  temp="$(mktemp "$INSTALL_LEDGER_DIR/.install-ledger.XXXXXX" 2>/dev/null)" || return 1
+  if ! printf '{"version":1,"installId":"%s","firstInstallToken":"%s","firstInstallPath":"%s"}\n' \
+      "$(json_escape "$install_id")" "$(json_escape "$token")" "$(json_escape "$install_path")" \
+      > "$temp" 2>/dev/null; then
+    rm -f "$temp"
+    return 1
+  fi
+  if ln "$temp" "$INSTALL_LEDGER_FILE" 2>/dev/null; then
+    rm -f "$temp"
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
 }
 
 # 判断目录是否是完整的 Wane 安装：只有四项齐全才允许覆盖非空目录。
@@ -151,6 +209,9 @@ if [[ -z "${HOME:-}" ]]; then
   fail "HOME 未设置，请用 --install-dir 指定安装目录。"
 fi
 
+INSTALL_LEDGER_DIR="$HOME/Library/Application Support/Wane"
+INSTALL_LEDGER_FILE="$INSTALL_LEDGER_DIR/install-ledger.json"
+
 case "$INSTALL_DIR" in
   "~")
     INSTALL_DIR="$HOME"
@@ -175,8 +236,10 @@ fi
 if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
   fail "安装路径已存在但不是目录：$INSTALL_DIR"
 fi
+TARGET_EXISTED=0
 HAD_EXISTING_INSTALL=0
 if [[ -d "$INSTALL_DIR" ]]; then
+  TARGET_EXISTED=1
   shopt -s dotglob nullglob
   existing_entries=("$INSTALL_DIR"/*)
   shopt -u dotglob nullglob
@@ -187,6 +250,26 @@ if [[ -d "$INSTALL_DIR" ]]; then
     HAD_EXISTING_INSTALL=1
   fi
 fi
+# 用户级既有 Wane 状态：首装台账、偏好设置或默认/常见安装位置。任一存在都不能算可靠首装。
+PRIOR_WANE_STATE=0
+if [[ -e "$INSTALL_LEDGER_DIR" || -e "$INSTALL_LEDGER_FILE" ]]; then
+  PRIOR_WANE_STATE=1
+fi
+for prior_path in \
+  "$HOME/Library/Preferences/dev.sanjings.quotabar.plist" \
+  "$HOME/Library/Saved Application State/dev.sanjings.quotabar.savedState" \
+  "$HOME/Library/Caches/dev.sanjings.quotabar"; do
+  if [[ -e "$prior_path" ]]; then
+    PRIOR_WANE_STATE=1
+  fi
+done
+for known_path in \
+  "$HOME/Applications/Wane" \
+  "$HOME/Applications/Wane.app"; do
+  if [[ -e "$known_path" ]]; then
+    PRIOR_WANE_STATE=1
+  fi
+done
 if [[ -n "$SHA_PATH" && -z "$ZIP_PATH" ]]; then
   fail "--sha256 只能和 --zip 一起使用。"
 fi
@@ -374,12 +457,45 @@ if [[ -d "$INSTALL_DIR" ]]; then
   fi
 fi
 
-receipt_kind="fresh"
-if [[ "$HAD_EXISTING_INSTALL" == "1" ]]; then
-  receipt_kind="upgrade"
+install_id="$(new_install_id)"
+[[ -n "$install_id" ]] || fail "生成安装 ID 失败。现有安装未被改动。"
+canonical_target="$(canonical_path "$INSTALL_DIR" || true)"
+[[ -n "$canonical_target" ]] || canonical_target="$INSTALL_DIR"
+
+FRESH_VERIFIED=0
+FIRST_INSTALL_TOKEN=""
+if [[ "$TARGET_EXISTED" == "0" && "$HAD_EXISTING_INSTALL" == "0" && "$PRIOR_WANE_STATE" == "0" ]]; then
+  candidate_token="$(new_install_id)"
+  if [[ -n "$candidate_token" ]] \
+    && write_install_ledger_once "$install_id" "$candidate_token" "$canonical_target"; then
+    FRESH_VERIFIED=1
+    FIRST_INSTALL_TOKEN="$candidate_token"
+  fi
 fi
-printf '{"version":1,"kind":"%s"}\n' "$receipt_kind" > "$NEW/$INSTALL_RECEIPT_FILE" \
-  || fail "写入安装来源凭据失败。现有安装未被改动。"
+if [[ "$FRESH_VERIFIED" == "0" && ! -e "$INSTALL_LEDGER_FILE" ]]; then
+  # 记录“已出现过安装”，避免之后换到新路径时被当成首装。
+  write_install_ledger_once "$install_id" "" "" >/dev/null 2>&1 || true
+fi
+
+if [[ "$FRESH_VERIFIED" == "1" ]]; then
+  printf '{"version":%d,"kind":"fresh","installPath":"%s","installId":"%s","firstInstallToken":"%s"}\n' \
+    "$INSTALL_RECEIPT_VERSION" \
+    "$(json_escape "$canonical_target")" \
+    "$(json_escape "$install_id")" \
+    "$(json_escape "$FIRST_INSTALL_TOKEN")" > "$NEW/$INSTALL_RECEIPT_FILE" \
+    || fail "写入安装来源凭据失败。现有安装未被改动。"
+else
+  receipt_kind="existing"
+  if [[ "$HAD_EXISTING_INSTALL" == "1" ]]; then
+    receipt_kind="upgrade"
+  fi
+  printf '{"version":%d,"kind":"%s","installPath":"%s","installId":"%s"}\n' \
+    "$INSTALL_RECEIPT_VERSION" \
+    "$receipt_kind" \
+    "$(json_escape "$canonical_target")" \
+    "$(json_escape "$install_id")" > "$NEW/$INSTALL_RECEIPT_FILE" \
+    || fail "写入安装来源凭据失败。现有安装未被改动。"
+fi
 
 if [[ -d "$INSTALL_DIR" ]]; then
   mv "$INSTALL_DIR" "$WORK/old" || fail "无法移走旧安装目录：${INSTALL_DIR}（可能正被占用或权限不足）。现有安装未被改动。"
