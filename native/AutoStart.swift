@@ -38,6 +38,15 @@ enum AutoStartCopy {
     static let unsupportedSystemVersion = "此开关需要 macOS 13 或更新版本。"
     static let unsupportedSystemManual = "请在系统偏好设置 → 用户与群组 → 登录项 中手动添加 Wane。"
     static let unsupportedSystem = unsupportedSystemVersion + unsupportedSystemManual
+    static let confirming = "正在确认…"
+    static let instantHelp = "更改立即生效。"
+
+    /// 设置行下方的单一说明/恢复位置：有提示时只显示提示，不叠加；否则说明作用并注明即时生效。
+    static func detailText(for presentation: AutoStartPresentation, busy: Bool = false) -> String {
+        if busy { return confirming }
+        if let action = presentation.actionText { return action }
+        return offHelp + "。" + instantHelp
+    }
 }
 
 enum AutoStartNotice: Equatable {

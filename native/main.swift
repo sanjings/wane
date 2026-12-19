@@ -382,6 +382,11 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     /// 启动时只判定并记录开机自启状态，不改变菜单、取数或首次引导。
     private func evaluateAutoStartOnLaunch() {
+        let controller = autoStartControllerForUI()
+        autoStartPresentation = controller.runLaunchCheck().presentation
+    }
+
+    private func makeAutoStartController() -> AutoStartController {
         let evidenceSource: AutoStartEvidenceSource
         if let configPath = ConfigStore.configPath(besideScript: scriptPath),
            let fileSource = FileAutoStartEvidenceSource(configPath: configPath) {
@@ -389,12 +394,18 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         } else {
             evidenceSource = MissingAutoStartEvidenceSource()
         }
-        let controller = AutoStartController(
+        return AutoStartController(
             service: AutoStartServiceFactory.make(),
             store: AutoStartStore(),
             evidenceSource: evidenceSource)
+    }
+
+    /// 设置窗打开时如果启动判定尚未完成，按同样方式建立控制器；只读展示，不改状态。
+    private func autoStartControllerForUI() -> AutoStartController {
+        if let autoStartController { return autoStartController }
+        let controller = makeAutoStartController()
         autoStartController = controller
-        autoStartPresentation = controller.runLaunchCheck().presentation
+        return controller
     }
 
     @objc private func appearanceChanged() {
@@ -730,6 +741,18 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 },
                 environmentStatus: { source in
                     Self.environmentStatus(for: source)
+                },
+                autoStartPresentation: { [weak self] in
+                    guard let self else { return .statusOnly(.notFound) }
+                    let presentation = self.autoStartControllerForUI().currentPresentation()
+                    self.autoStartPresentation = presentation
+                    return presentation
+                },
+                onAutoStartChange: { [weak self] enabled in
+                    guard let self else { return .statusOnly(.notFound) }
+                    let result = self.autoStartControllerForUI().setEnabled(enabled)
+                    self.autoStartPresentation = result.presentation
+                    return result.presentation
                 })
         }
     }

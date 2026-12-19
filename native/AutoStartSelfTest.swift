@@ -248,6 +248,17 @@ private enum AutoStartSelfTest {
                        && AutoStartCopy.unsupportedSystem.contains("系统偏好设置 → 用户与群组 → 登录项")
                        && AutoStartCopy.unsupportedSystem.contains("手动添加 Wane"),
                    "macOS 12 降级提示应包含版本条件并保留手动添加指引")
+        try expect(AutoStartCopy.detailText(for: on)
+                       == "登录后自动在菜单栏显示 Wane。更改立即生效。"
+                       && AutoStartCopy.detailText(for: off)
+                       == "登录后自动在菜单栏显示 Wane。更改立即生效。",
+                   "开/关无错误时设置行下方应说明作用并标注更改立即生效")
+        try expect(AutoStartCopy.detailText(for: approval) == AutoStartCopy.approval
+                       && AutoStartCopy.detailText(for: notFound) == AutoStartCopy.enableFailure
+                       && AutoStartCopy.detailText(for: unsupported) == AutoStartCopy.unsupportedSystem,
+                   "待批准、失败与旧系统提示应独占说明位置，不与作用说明叠加")
+        try expect(AutoStartCopy.detailText(for: off, busy: true) == "正在确认…",
+                   "开关确认期间应显示正在确认")
 
         // 首次引导短句（设计需求 03）：只按真实状态选句，未确认成功不承诺已自启。
         try expect(on.onboardingState == .enabled
@@ -273,7 +284,8 @@ private enum AutoStartSelfTest {
 
         let allCopy = [AutoStartCopy.label, AutoStartCopy.offHelp, AutoStartCopy.approval,
                        AutoStartCopy.enableFailure, AutoStartCopy.disableFailure,
-                       AutoStartCopy.unsupportedSystem, AutoStartOnboardingCopy.enabled,
+                       AutoStartCopy.unsupportedSystem, AutoStartCopy.confirming,
+                       AutoStartCopy.instantHelp, AutoStartOnboardingCopy.enabled,
                        AutoStartOnboardingCopy.notEnabled, AutoStartOnboardingCopy.requiresApproval,
                        AutoStartOnboardingCopy.enableFailed]
         for text in allCopy {
