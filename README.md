@@ -34,7 +34,7 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 
 账号没有这笔独立额度，或这一次没有拿到已用百分比时，这两行不出现，菜单栏标签保持「Cursor」，只显示两格百分比。菜单上写「Grok Bot」，不写协议名 Sand。下拉菜单里 ChatGPT 区块的标题是「ChatGPT」。
 
-点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，详情还会在每个有数据的计费窗口下显示与重置时间左缘对齐的结论行和迷你曲线：只显示结论，不再带「趋势」标签；预计耗尽显示「预计剩余 …」，本窗口够用显示「本窗口够用」，已用尽按百分比或余额显示「额度已用尽」或「余额已用尽」；样本不足、计费窗口已重置、余额未下降或没有估算结论时不显示这一行。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机没有 Codex 会话，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
+点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机没有 Codex 会话，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
 
 ---
 
@@ -203,7 +203,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 
 每次成功取数（不是缓存命中或降级缓存）后，按当前开启的数据源分别把已用百分比或余额追加到 `cache/history/<数据源>.json`。每个计费窗口单独一条系列，重置时间变化时旧窗口的点会被丢弃。每个系列最多保留最近 240 点，每个数据源最多 32 个系列，超过 7 天的点会清理；写入和读取时都会执行这套清理。历史只依赖本机已经取到的数据，不新增任何网络请求，也不改变 401/403 熔断、429 退避和 60 秒抓取缓存下限。关闭或隐藏的数据源不记录；历史文件读写失败不影响取数、菜单和通知。
 
-详情里的预计耗尽按最近 1 小时的样本速度计算（近 1 小时不够时退回本窗口样本），至少需要 2 个样本且跨度达到 5 分钟；刚好在重置时刻达到 100% 也算「本窗口够用」。余额则按余额下降速度估算。趋势行只显示结论，用单个前导 tab 与重置时间左缘对齐，结论按阈值等级的主色加粗，右侧迷你曲线与进度轨同起点、同宽度；长结论在曲线左缘前留出空隙并截断，关闭进度条或调整进度条宽度时也不撑宽菜单，新增趋势行和「去设置…」等设置入口不会撑宽菜单。样本不足、计费窗口已重置、余额未下降，以及没有重置时间的零增长不显示趋势行；百分比耗尽只显示「预计剩余 …」或「本窗口够用」，达到 100% 显示「额度已用尽」，余额为 0 显示「余额已用尽」。Command Code 窗口带 `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测（不显示「预计剩余 …」或「本窗口够用」），达到 100% 仍显示「额度已用尽」；颜色与通知不变。
+详情里的预计耗尽按最近 1 小时的样本速度计算（近 1 小时不够时退回本窗口样本），至少需要 2 个样本且跨度达到 5 分钟；刚好在重置时刻达到 100% 仍算够用且不报风险。余额则按余额下降速度估算。结论行沿正文左缘排版，用单个前导 tab 与重置时间左缘对齐，不预留曲线或图形栏：仅提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；预计够用、样本不足、计费窗口已重置、余额未下降以及没有重置时间的零增长会收起整行及间距。关闭进度条或调整进度条宽度时结论行不变，也不撑宽菜单。Command Code 窗口带 `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测，达到 100% 仍显示「额度已用尽」；颜色与通知不变。
 
 ---
 
@@ -292,7 +292,7 @@ urllib 默认 `Python-urllib/...` User-Agent 会被 Cloudflare 返回 HTTP 403�
 - `windowLimits.fiveHour` / `weekly` 读取 `{used, cap, exceeded, resetAt}`，`resetAt` 为毫秒时间戳。
   `cap <= 0`、缺失或无效视为不可展示；百分比保留 1 位小数并封顶 `100.0%`，
   超过 100% 或 `used >= cap` 或 `exceeded=true` 用危险色；通知沿用现有预警 / 危险阈值，同一重置周期不重复。
-  `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测（不显示「预计剩余 …」/「本窗口够用」），达到 100% 仍按既有规则显示「额度已用尽」。
+  `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测，达到 100% 仍按既有规则显示「额度已用尽」。
   5 小时或周窗口无活跃窗口时（如 `resetAt=0`/缺失且有效的 `used=0, cap>0`）仍显示对应窗口的 0.0% 和 0% 进度条，
   只是不显示「重置时间」行；菜单栏随之保留对应格，例如仅 5 小时空闲为 `0%/28%`，两格都空闲为 `0%/0%`。
   `resetAt` 已过期且 `used>0` 仍按过期旧值隐藏，不展示旧消耗（5 小时与周相同）。
@@ -573,7 +573,6 @@ ChatGPT 部分停在旧值属正常（见上文「ChatGPT 数据的边界」）�
   │   ├── QuotaNotifier.swift  #   系统通知和权限引导
   │   ├── UpdateCheck.swift    #   后台询问最新正式 Release；「立即更新」时下载并校验
   │   ├── QuotaBarView.swift   #   菜单栏自绘视图（外观参数在此）
-  │   ├── TrendChartLayout.swift # 详情趋势行的迷你曲线几何（可单独自测）
   │   ├── make_icon.swift      #   App 图标生成器（代码绘制，可复现）
   │   ├── make_preview.swift   #   README 预览图离屏渲染器（合成数据，仅 -D PREVIEW 编译）
   │   ├── AppIcon.iconset/     #   图标中间产物（git 忽略，make_icon 生成）
@@ -637,7 +636,7 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `ubuntu-latest` 和 `macos-latest` 两个 runner 上跑。`push` 到任意分支，以及目标为 `main` 的 `pull_request`，都会触发这两个任务。
 
 - `ubuntu-latest`：Python 编译检查（`py_compile`）、shell 语法检查（`bash -n`），以及 macOS 应用源文件和 `Info.plist` 的结构检查。
-- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`TrendChartLayout`、`QuotaBarView`）和 `lib/release_check.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
+- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`AutoStart`、`QuotaBarView`）和 `lib/release_check.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
 
 打版本 tag 时另有一条流水线：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在 `macos-latest` 上执行 `bash native/package.sh`，把 zip 挂到同名 Release。它不替代上面的 CI 检查。
 
