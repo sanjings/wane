@@ -59,6 +59,10 @@ _DOWNLOAD_HOSTS = frozenset([
 ])
 _DOWNLOAD_PREFIX = "/sanjings/wane/releases/download/"
 _PRESERVE = {"config.json", "cache"}
+# 安装来源凭据：install.sh 判定全新/升级后写入，自动更新总是把它标为升级。
+# Swift 侧读取同一文件名、version=1 和 kind=fresh|upgrade。
+INSTALL_RECEIPT_NAME = ".wane-install-receipt.json"
+INSTALL_RECEIPT_VERSION = 1
 _MACHO = (
     b"\xfe\xed\xfa\xcf",
     b"\xcf\xfa\xed\xfe",
@@ -500,6 +504,24 @@ def _restore(install, backup, moved):
             shutil.move(saved, dst)
 
 
+def write_install_receipt(install, kind):
+    if kind not in ("fresh", "upgrade"):
+        raise ValueError("invalid install receipt kind")
+    path = os.path.join(install, INSTALL_RECEIPT_NAME)
+    temp = path + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump({"version": INSTALL_RECEIPT_VERSION, "kind": kind}, handle, separators=(",", ":"))
+            handle.write("\n")
+        os.replace(temp, path)
+    except Exception:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
 def apply_update(install, staged):
     """用已校验的目录替换安装内容。config.json 和 cache 保持原文件。"""
     install = os.path.realpath(install)
@@ -541,6 +563,7 @@ def apply_update(install, staged):
             and not os.path.islink(shipped)
         ):
             shutil.copy2(shipped, os.path.join(install, "config.json"))
+        write_install_receipt(install, "upgrade")
     except UpdateError:
         _restore(install, backup, moved)
         shutil.rmtree(backup, ignore_errors=True)
@@ -1089,6 +1112,9 @@ def _test_stage_and_apply(expect):
             expect(not os.path.exists(os.path.join(root, "outside.txt")), "zip slip did not write outside")
 
             staged = stage_archive(zip_path, sha_line)
+            receipt_path = os.path.join(install, INSTALL_RECEIPT_NAME)
+            with open(receipt_path, "w", encoding="utf-8") as handle:
+                handle.write('{"version":1,"kind":"fresh"}\n')
             try:
                 apply_update(install, staged)
             finally:
@@ -1098,11 +1124,16 @@ def _test_stage_and_apply(expect):
             note = open(os.path.join(install, "notes.txt"), encoding="utf-8").read()
             cache_text = open(os.path.join(install, "cache", "state.json"), encoding="utf-8").read()
             report = open(os.path.join(install, "lib", "report.py"), encoding="utf-8").read()
+            receipt = json.loads(open(receipt_path, encoding="utf-8").read())
             expect(replaced == marker, "apply replaces the binary")
             expect(config == '{"keep": true, "note": "user"}\n', "apply keeps config.json, got %r" % (config,))
             expect(note == "mine\n" and cache_text == "{}\n", "apply keeps user files and cache")
             expect(report == "# new\n", "apply replaces lib")
             expect(os.path.isfile(os.path.join(install, "INSTALL.txt")), "apply adds files from the package")
+            expect(
+                receipt == {"version": INSTALL_RECEIPT_VERSION, "kind": "upgrade"},
+                "apply upgrades receipt, got %r" % (receipt,),
+            )
         finally:
             server.shutdown()
             server.server_close()

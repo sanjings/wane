@@ -21,6 +21,9 @@ set -euo pipefail
 REPO="sanjings/wane"
 API_BASE="https://api.github.com/repos/$REPO"
 DOWNLOAD_BASE="https://github.com/$REPO/releases/download"
+# 与 App（native/AutoStart.swift）和自动更新（lib/release_check.py）共用。
+# 只在目标目录此前没有完整 Wane 安装时写 fresh；已有安装的覆盖安装写 upgrade。
+INSTALL_RECEIPT_FILE=".wane-install-receipt.json"
 
 if [[ -n "${WANE_INSTALL_DIR:-}" ]]; then
   INSTALL_DIR="$WANE_INSTALL_DIR"
@@ -172,12 +175,16 @@ fi
 if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
   fail "安装路径已存在但不是目录：$INSTALL_DIR"
 fi
+HAD_EXISTING_INSTALL=0
 if [[ -d "$INSTALL_DIR" ]]; then
   shopt -s dotglob nullglob
   existing_entries=("$INSTALL_DIR"/*)
   shopt -u dotglob nullglob
-  if [[ ${#existing_entries[@]} -gt 0 ]] && ! is_complete_wane_install "$INSTALL_DIR"; then
-    fail "安装目录非空且不是完整的 Wane 安装（需要 Wane.app/Contents/MacOS/wane、Wane.app/Contents/Info.plist、quota.1m.sh 和 lib/report.py）：${INSTALL_DIR}。现有内容未被改动。"
+  if [[ ${#existing_entries[@]} -gt 0 ]]; then
+    if ! is_complete_wane_install "$INSTALL_DIR"; then
+      fail "安装目录非空且不是完整的 Wane 安装（需要 Wane.app/Contents/MacOS/wane、Wane.app/Contents/Info.plist、quota.1m.sh 和 lib/report.py）：${INSTALL_DIR}。现有内容未被改动。"
+    fi
+    HAD_EXISTING_INSTALL=1
   fi
 fi
 if [[ -n "$SHA_PATH" && -z "$ZIP_PATH" ]]; then
@@ -366,6 +373,13 @@ if [[ -d "$INSTALL_DIR" ]]; then
     fi
   fi
 fi
+
+receipt_kind="fresh"
+if [[ "$HAD_EXISTING_INSTALL" == "1" ]]; then
+  receipt_kind="upgrade"
+fi
+printf '{"version":1,"kind":"%s"}\n' "$receipt_kind" > "$NEW/$INSTALL_RECEIPT_FILE" \
+  || fail "写入安装来源凭据失败。现有安装未被改动。"
 
 if [[ -d "$INSTALL_DIR" ]]; then
   mv "$INSTALL_DIR" "$WORK/old" || fail "无法移走旧安装目录：${INSTALL_DIR}（可能正被占用或权限不足）。现有安装未被改动。"
