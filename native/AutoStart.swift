@@ -26,13 +26,17 @@ enum AutoStartSystemStatus: String, Equatable, CaseIterable {
     case unsupportedSystem
 }
 
-/// 面向用户的文案候选。界面布局与最终文案待 PMO / 产品审后接入。
+/// 面向用户的文案，按 v0.4.2 设计需求 02 准备；设置界面接入待审。
 enum AutoStartCopy {
     static let label = "开机时启动"
-    static let enabledHelp = "开机时自动出现在菜单栏，不占 Dock"
-    static let enableFailure = "无法自动开启，请在系统设置 → 通用 → 登录项与扩展 中允许 Wane"
-    static let disableFailure = "无法自动关闭，请在系统设置 → 通用 → 登录项与扩展 中关闭 Wane"
-    static let unsupportedSystem = "当前系统不支持自动开启，请在系统偏好设置 → 用户与群组 → 登录项 中手动添加 Wane"
+    /// 未开启时用于说明作用，仅在无错误/待批准提示时显示。
+    static let offHelp = "登录后自动在菜单栏显示 Wane"
+    static let approval = "请在系统设置的「登录项」中允许 Wane。"
+    static let enableFailure = "未能开启。请在系统设置中检查登录项。"
+    static let disableFailure = "未能关闭。请在系统设置的登录项中关闭 Wane。"
+    static let unsupportedSystemVersion = "此开关需要 macOS 13 或更新版本。"
+    static let unsupportedSystemManual = "请在系统偏好设置 → 用户与群组 → 登录项 中手动添加 Wane。"
+    static let unsupportedSystem = unsupportedSystemVersion + unsupportedSystemManual
 }
 
 enum AutoStartNotice: Equatable {
@@ -47,7 +51,9 @@ enum AutoStartNotice: Equatable {
         switch self {
         case .none:
             return nil
-        case .needsApproval, .notFound, .enableFailed:
+        case .needsApproval:
+            return AutoStartCopy.approval
+        case .notFound, .enableFailed:
             return AutoStartCopy.enableFailure
         case .disableFailed:
             return AutoStartCopy.disableFailure
@@ -57,20 +63,67 @@ enum AutoStartNotice: Equatable {
     }
 }
 
+/// 首次引导的状态短句，按 v0.4.2 设计需求 03 准备；引导界面接入待审。
+enum AutoStartOnboardingCopy {
+    static let enabled = "Wane 会在登录后自动出现在菜单栏，不占用 Dock。"
+    static let notEnabled = "Wane 显示在菜单栏，不占用 Dock。"
+    static let requiresApproval = "Wane 显示在菜单栏。要在登录时自动启动，请在系统设置的「登录项」中允许 Wane。"
+    static let enableFailed = "Wane 显示在菜单栏。未能开启自动启动，可稍后在 Wane 设置中重试。"
+}
+
+/// 引导只使用已确认的自动启动状态：未确认成功时不得承诺已自启。
+enum AutoStartOnboardingState: Equatable {
+    case enabled
+    case notEnabled
+    case requiresApproval
+    case enableFailed
+
+    var sentence: String {
+        switch self {
+        case .enabled:
+            return AutoStartOnboardingCopy.enabled
+        case .notEnabled:
+            return AutoStartOnboardingCopy.notEnabled
+        case .requiresApproval:
+            return AutoStartOnboardingCopy.requiresApproval
+        case .enableFailed:
+            return AutoStartOnboardingCopy.enableFailed
+        }
+    }
+}
+
 struct AutoStartPresentation: Equatable {
     let status: AutoStartSystemStatus
     let isOn: Bool
+    /// macOS 12 等旧系统上设置行应禁用。
+    let isControlEnabled: Bool
     let notice: AutoStartNotice
     let helperText: String?
 
     var actionText: String? { notice.actionText }
 
+    /// 首次引导短句对应的状态；主动关闭、状态未确认与旧系统都按未开启处理。
+    var onboardingState: AutoStartOnboardingState {
+        if notice == .needsApproval || (notice == .none && status == .requiresApproval) {
+            return .requiresApproval
+        }
+        if notice == .enableFailed || notice == .notFound
+            || (notice == .none && status == .notFound) {
+            return .enableFailed
+        }
+        if notice == .none && status == .enabled {
+            return .enabled
+        }
+        return .notEnabled
+    }
+
     static func make(status: AutoStartSystemStatus, notice: AutoStartNotice = .none) -> AutoStartPresentation {
         AutoStartPresentation(
             status: status,
             isOn: status == .enabled,
+            isControlEnabled: status != .unsupportedSystem,
             notice: notice,
-            helperText: status == .enabled ? AutoStartCopy.enabledHelp : nil)
+            helperText: status == .notRegistered && notice == .none ? AutoStartCopy.offHelp : nil)
     }
 
     /// 只按系统真实状态展示；需批准 / 找不到 / 不支持自动开启时给出下一步提示。

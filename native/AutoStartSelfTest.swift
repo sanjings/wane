@@ -117,55 +117,75 @@ private enum AutoStartSelfTest {
 
     private static func expectStatusAndCopyMapping() throws {
         let on = AutoStartPresentation.statusOnly(.enabled)
-        try expect(on.isOn && on.status == .enabled && on.notice == .none && on.actionText == nil,
-                   "系统已开启时开关应为开且无提示")
-        try expect(on.helperText == AutoStartCopy.enabledHelp
-                       && on.helperText?.contains("菜单栏") == true
-                       && on.helperText?.contains("不占 Dock") == true,
-                   "开启时应说明只在菜单栏显示、不占 Dock")
+        try expect(on.isOn && on.status == .enabled && on.notice == .none
+                       && on.actionText == nil && on.helperText == nil && on.isControlEnabled,
+                   "系统已开启时开关应为开、可操作且无额外提示")
 
         let off = AutoStartPresentation.statusOnly(.notRegistered)
         try expect(!off.isOn && off.status == .notRegistered && off.notice == .none
-                       && off.actionText == nil && off.helperText == nil,
-                   "系统未注册时开关应为关、无失败提示")
+                       && off.actionText == nil && off.isControlEnabled,
+                   "系统未注册时开关应为关、可操作且无失败提示")
+        try expect(off.helperText == AutoStartCopy.offHelp
+                       && off.helperText == "登录后自动在菜单栏显示 Wane",
+                   "未开启且无错误时应说明登录后自动显示在菜单栏")
 
         let approval = AutoStartPresentation.statusOnly(.requiresApproval)
-        try expect(!approval.isOn && approval.notice == .needsApproval
-                       && approval.actionText == AutoStartCopy.enableFailure
+        try expect(!approval.isOn && approval.isControlEnabled && approval.notice == .needsApproval
+                       && approval.actionText == AutoStartCopy.approval
+                       && approval.actionText == "请在系统设置的「登录项」中允许 Wane。"
                        && approval.helperText == nil,
-                   "需批准/系统受限时应显示关和可行动提示")
+                   "需批准时应显示关、可操作，并引导到系统设置的「登录项」允许 Wane")
 
         let notFound = AutoStartPresentation.statusOnly(.notFound)
-        try expect(!notFound.isOn && notFound.notice == .notFound
+        try expect(!notFound.isOn && notFound.isControlEnabled && notFound.notice == .notFound
                        && notFound.actionText == AutoStartCopy.enableFailure,
-                   "找不到登录项时应显示关和可行动提示")
+                   "找不到登录项时应显示关、可操作和开启失败提示")
 
         let unsupported = AutoStartPresentation.statusOnly(.unsupportedSystem)
         try expect(!unsupported.isOn && unsupported.status == .unsupportedSystem
+                       && !unsupported.isControlEnabled
                        && unsupported.notice == .unsupportedSystem
                        && unsupported.actionText == AutoStartCopy.unsupportedSystem
                        && unsupported.helperText == nil,
-                   "macOS 12 等不支持自动开启时应显示关并给出手动添加提示")
+                   "macOS 12 等不支持自动开启时开关应禁用并给出提示")
 
         try expect(AutoStartCopy.label == "开机时启动", "开关标签应为开机时启动")
-        for notice in [AutoStartNotice.needsApproval, .notFound, .enableFailed] {
-            guard let text = notice.actionText else {
-                throw AutoStartTestFailure(description: "\(notice) 缺少可行动提示")
-            }
-            try expect(text.contains("系统设置 → 通用 → 登录项与扩展")
-                           && text.contains("允许 Wane"),
-                       "\(notice) 的提示应给出系统设置路径和允许 Wane")
-        }
-        try expect(AutoStartCopy.disableFailure.contains("系统设置 → 通用 → 登录项与扩展")
-                       && AutoStartCopy.disableFailure.contains("关闭 Wane"),
-                   "关闭失败文案应给出系统设置路径和关闭 Wane")
-        try expect(AutoStartCopy.unsupportedSystem.contains("系统偏好设置 → 用户与群组 → 登录项")
+        try expect(AutoStartCopy.enableFailure == "未能开启。请在系统设置中检查登录项。",
+                   "开启失败文案应与设计稿一致")
+        try expect(AutoStartCopy.disableFailure == "未能关闭。请在系统设置的登录项中关闭 Wane。",
+                   "关闭失败文案应与设计稿一致")
+        try expect(AutoStartCopy.unsupportedSystem.contains("此开关需要 macOS 13 或更新版本。")
+                       && AutoStartCopy.unsupportedSystem.contains("系统偏好设置 → 用户与群组 → 登录项")
                        && AutoStartCopy.unsupportedSystem.contains("手动添加 Wane"),
-                   "macOS 12 降级提示应给出旧版系统设置路径和手动添加 Wane")
+                   "macOS 12 降级提示应包含版本条件并保留手动添加指引")
 
-        let allCopy = [AutoStartCopy.label, AutoStartCopy.enabledHelp,
+        // 首次引导短句（设计需求 03）：只按真实状态选句，未确认成功不承诺已自启。
+        try expect(on.onboardingState == .enabled
+                       && on.onboardingState.sentence == "Wane 会在登录后自动出现在菜单栏，不占用 Dock。",
+                   "已确认开启时引导应说明登录后自动出现且不占 Dock")
+        try expect(off.onboardingState == .notEnabled
+                       && off.onboardingState.sentence == "Wane 显示在菜单栏，不占用 Dock。",
+                   "主动关闭或状态未确认时引导不得承诺自动启动")
+        try expect(approval.onboardingState == .requiresApproval
+                       && approval.onboardingState.sentence
+                           == "Wane 显示在菜单栏。要在登录时自动启动，请在系统设置的「登录项」中允许 Wane。",
+                   "等待系统批准时引导应指向系统设置的登录项")
+        try expect(unsupported.onboardingState == .notEnabled
+                       && unsupported.onboardingState.sentence == "Wane 显示在菜单栏，不占用 Dock。",
+                   "旧系统引导不得承诺自动启动")
+        for failed in [AutoStartPresentation.statusOnly(.notFound),
+                       AutoStartPresentation.make(status: .notRegistered, notice: .enableFailed)] {
+            try expect(failed.onboardingState == .enableFailed
+                           && failed.onboardingState.sentence
+                               == "Wane 显示在菜单栏。未能开启自动启动，可稍后在 Wane 设置中重试。",
+                       "开启失败时引导应说明可在 Wane 设置中重试")
+        }
+
+        let allCopy = [AutoStartCopy.label, AutoStartCopy.offHelp, AutoStartCopy.approval,
                        AutoStartCopy.enableFailure, AutoStartCopy.disableFailure,
-                       AutoStartCopy.unsupportedSystem]
+                       AutoStartCopy.unsupportedSystem, AutoStartOnboardingCopy.enabled,
+                       AutoStartOnboardingCopy.notEnabled, AutoStartOnboardingCopy.requiresApproval,
+                       AutoStartOnboardingCopy.enableFailed]
         for text in allCopy {
             let lower = text.lowercased()
             for banned in ["smappservice", "bundle id", "bundleid", "bundle", "api",
@@ -308,8 +328,8 @@ private enum AutoStartSelfTest {
             try expect(service.registerCalls == 1 && service.unregisterCalls == 0,
                        "全新安装只应调用注册一次，不调用注销")
             try expect(first.presentation.isOn && first.presentation.notice == .none
-                           && first.presentation.helperText == AutoStartCopy.enabledHelp,
-                       "注册成功后应显示系统真实开启状态")
+                           && first.presentation.helperText == nil,
+                       "注册成功后应显示系统真实开启状态且无额外提示")
             try expect(store.isInitialized, "启动判定处理后应写入初始化标记")
 
             // 用户在系统设置里移除 Wane 后再次启动：不得自动重新注册。
@@ -332,6 +352,18 @@ private enum AutoStartSelfTest {
                 evidenceSource: freshEvidence()).runLaunchCheck()
             try expect(!reopened.attemptedRegistration && service.registerCalls == 1,
                        "重开 Store 后仍不得自动注册")
+
+            // 自动更新把凭据改为 upgrade 后再次启动也不能重开。
+            service.status = .notRegistered
+            let afterUpdate = AutoStartController(
+                service: service,
+                store: AutoStartStore(defaults: defaults),
+                evidenceSource: FakeEvidenceSource(receiptValue: .upgrade, configExistsValue: true))
+                .runLaunchCheck()
+            try expect(afterUpdate.classification == .existingInstall(.historyMarker)
+                           && !afterUpdate.attemptedRegistration
+                           && service.registerCalls == 1,
+                       "更新写入 upgrade 凭据后再次启动不得自动重新注册")
         }
 
         // 全新凭据但系统已开启 / 待批准：均保留现状，不调用注册。
@@ -510,9 +542,10 @@ private enum AutoStartSelfTest {
             }
         }
 
-        for (afterStatus, notice) in [
-            (AutoStartSystemStatus.requiresApproval, AutoStartNotice.needsApproval),
-            (.notFound, .notFound),
+        for (afterStatus, notice, actionText) in [
+            (AutoStartSystemStatus.requiresApproval, AutoStartNotice.needsApproval,
+             AutoStartCopy.approval),
+            (.notFound, .notFound, AutoStartCopy.enableFailure),
         ] {
             try withStore { store, _ in
                 let service = FakeAutoStartService(status: .notRegistered)
@@ -525,7 +558,8 @@ private enum AutoStartSelfTest {
                            "全新安装应尝试注册：\(afterStatus)")
                 try expect(!outcome.presentation.isOn && outcome.presentation.status == afterStatus
                                && outcome.presentation.notice == notice
-                               && outcome.presentation.actionText == AutoStartCopy.enableFailure,
+                               && outcome.presentation.actionText == actionText
+                               && outcome.presentation.helperText == nil,
                            "回显真实状态与提示：\(afterStatus)")
                 try expect(store.isInitialized, "处理后应写入标记，避免下次重复注册：\(afterStatus)")
             }
@@ -591,8 +625,10 @@ private enum AutoStartSelfTest {
 
             let disabled = controller.setEnabled(false)
             try expect(!disabled.requestedEnabled && !disabled.presentation.isOn
-                           && disabled.presentation.notice == .none,
-                       "用户主动关闭应立即注销并显示关闭")
+                           && disabled.presentation.notice == .none
+                           && disabled.presentation.actionText == nil
+                           && disabled.presentation.helperText == AutoStartCopy.offHelp,
+                       "用户主动关闭应立即注销并显示关闭且无错误提示")
             try expect(service.unregisterCalls == 1, "主动关闭只调用注销一次")
 
             // 系统设置里重新开启 / 移除后，只读展示；移除后再次启动不得自动重开。
@@ -606,8 +642,8 @@ private enum AutoStartSelfTest {
             service.status = .requiresApproval
             let approval = controller.currentPresentation()
             try expect(!approval.isOn && approval.notice == .needsApproval
-                           && approval.actionText == AutoStartCopy.enableFailure,
-                       "系统禁用后应显示需批准与提示")
+                           && approval.actionText == AutoStartCopy.approval,
+                       "系统禁用后应显示未开启、需批准与允许 Wane 的提示")
 
             service.status = .notRegistered
             let relaunched = AutoStartController(
@@ -657,15 +693,17 @@ private enum AutoStartSelfTest {
                                && result.presentation.status == .notRegistered,
                            "开启失败时开关应回到真实关闭状态")
                 try expect(result.presentation.notice == .enableFailed
-                               && result.presentation.actionText == AutoStartCopy.enableFailure,
-                           "开启失败应给出允许 Wane 的可行动提示")
+                               && result.presentation.actionText == AutoStartCopy.enableFailure
+                               && result.presentation.helperText == nil,
+                           "开启失败应给出检查登录项的提示，且不与未开启说明叠加")
                 try expect(store.isInitialized, "用户操作开关后应记录初始化标记")
             }
         }
 
-        for (afterStatus, notice) in [
-            (AutoStartSystemStatus.requiresApproval, AutoStartNotice.needsApproval),
-            (.notFound, .notFound),
+        for (afterStatus, notice, actionText) in [
+            (AutoStartSystemStatus.requiresApproval, AutoStartNotice.needsApproval,
+             AutoStartCopy.approval),
+            (.notFound, .notFound, AutoStartCopy.enableFailure),
         ] {
             try withStore { store, _ in
                 let service = FakeAutoStartService(status: .notRegistered)
@@ -677,7 +715,8 @@ private enum AutoStartSelfTest {
                 try expect(!result.presentation.isOn
                                && result.presentation.status == afterStatus
                                && result.presentation.notice == notice
-                               && result.presentation.actionText == AutoStartCopy.enableFailure,
+                               && result.presentation.actionText == actionText
+                               && result.presentation.helperText == nil,
                            "开启失败应回显真实状态与提示：\(afterStatus)")
             }
         }
