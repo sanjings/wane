@@ -99,12 +99,6 @@ struct MenuDetailLayoutSelfTestMain {
         try expect(MenuDetailLayout.meterOrigin(percentRight: 168) == 180, "进度应紧挨百分比右缘")
         try expect(MenuDetailLayout.meterOrigin(percentRight: nil) > MenuDetailLayout.percentRight + 8,
                    "进度轨和数字贴得太近")
-        try expect(MenuDetailLayout.trendTextLimit(percentRight: nil) == 172,
-                   "趋势文字应在曲线左缘前留出空隙")
-        try expect(MenuDetailLayout.trendTextLimit(percentRight: 168) == 172,
-                   "趋势文字右缘应和进度列保持同一基线")
-        try expect(MenuDetailLayout.trendTextLimit(percentRight: -20) == 0,
-                   "没有可用宽度时不应返回负数")
 
         try expect(MenuDetailLayout.fraction(-5) == 0, "负数进度应是空轨")
         try expect(MenuDetailLayout.fraction(0) == 0, "0% 填充应为 0")
@@ -150,14 +144,23 @@ struct MenuDetailLayoutSelfTestMain {
             let background = dark ? darkBackground : white
             let ratio = contrast(track, background)
             try expect(ratio >= 1.2 && ratio <= 3, "进度轨底色应看得见，但不要抢数字：\(ratio)")
+            let ok = try requireTone("ok", dark: dark)
             let warn = try requireTone("warn", dark: dark)
             let danger = try requireTone("danger", dark: dark)
             try expect(track != warn && track != danger, "进度轨底色不应等于预警或危险")
             try expect(MenuDetailLayout.meterFill(tone: "warn", dark: dark) == warn, "预警填充应跟数字同色")
             try expect(MenuDetailLayout.meterFill(tone: "danger", dark: dark) == danger, "危险填充应跟数字同色")
+            try expect(MenuDetailLayout.meterFill(tone: "ok", dark: dark) == ok,
+                       "正常填充应跟数字同色")
             try expect(MenuDetailLayout.meterFill(tone: "warn", dark: dark)
                        != MenuDetailLayout.meterFill(tone: "danger", dark: dark),
                        "预警和危险的进度填充撞了")
+            for tone in ["ok", "warn", "danger"] {
+                let fill = try requireTone(tone, dark: dark)
+                let fillRatio = contrast(fill, track)
+                try expect(fillRatio >= 3.0,
+                           "\(tone) \(dark ? "深色" : "亮色") 填充对底轨对比度不足：\(fillRatio)")
+            }
         }
     }
 }

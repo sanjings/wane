@@ -13,9 +13,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let credentialStatus: (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus
     private let onConfigureCredential: (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void
     private let environmentStatus: (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus
+    private let autoStartPresentation: () -> AutoStartPresentation
+    private let onAutoStartChange: (Bool) -> AutoStartPresentation
     private let initialGuideSource: OnboardingGuide.Source?
     private let onboardingStore: OnboardingGuide.Store
     private var controls: SettingsControls?
+    private var autoStartGroup: NSStackView?
+    private var autoStartSwitch: NSSwitch?
+    private var autoStartHelp: NSTextField?
+    private var autoStartBusy = false
     private var formStack: NSStackView?
     private var formScroll: NSScrollView?
     private var advancedContainer: NSStackView?
@@ -26,6 +32,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var activeClaudeService = SettingsFormLayout.CredentialKind.claude.defaultService
     private var activeCommandcodeService = SettingsFormLayout.CredentialKind.commandcode.defaultService
     private var guideInstalled = false
+    private var guideGreeting: NSTextField?
     private var guideCard: GuideCardView?
     private var guideContent: NSStackView?
     private var guideSession: OnboardingGuide.Session?
@@ -42,11 +49,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onCheckUpdate: @escaping (@escaping (String) -> Void) -> Void,
         credentialStatus: @escaping (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus,
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
-        environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus
+        environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
+        autoStartPresentation: @escaping () -> AutoStartPresentation,
+        onAutoStartChange: @escaping (Bool) -> AutoStartPresentation
     ) {
         if let existing = shared, existing.window?.isVisible == true {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            existing.refreshAutoStartFromSystem()
             if let source = initialGuideSource {
                 existing.presentGuide(focus: source)
             }
@@ -59,7 +69,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             onCheckUpdate: onCheckUpdate,
             credentialStatus: credentialStatus,
             onConfigureCredential: onConfigureCredential,
-            environmentStatus: environmentStatus)
+            environmentStatus: environmentStatus,
+            autoStartPresentation: autoStartPresentation,
+            onAutoStartChange: onAutoStartChange)
         shared = controller
         controller.window?.center()
         controller.showWindow(nil)
@@ -74,6 +86,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         credentialStatus: @escaping (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus,
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
+        autoStartPresentation: @escaping () -> AutoStartPresentation,
+        onAutoStartChange: @escaping (Bool) -> AutoStartPresentation,
         onboardingStore: OnboardingGuide.Store = OnboardingGuide.Store()
     ) {
         self.configPath = configPath
@@ -83,6 +97,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.credentialStatus = credentialStatus
         self.onConfigureCredential = onConfigureCredential
         self.environmentStatus = environmentStatus
+        self.autoStartPresentation = autoStartPresentation
+        self.onAutoStartChange = onAutoStartChange
         self.onboardingStore = onboardingStore
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: SettingsFormLayout.windowWidth, height: 560),
@@ -135,6 +151,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 saveCloseAction: #selector(saveCloseClicked),
                 checkAction: #selector(checkClicked))
             self.controls = controls
+            installAutoStart(into: stack)
             installGuide(into: stack)
             for section in SettingsFormLayout.sections where !section.advanced {
                 if section.title == "数据源" {
@@ -307,6 +324,85 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         alert.beginSheetModal(for: window)
     }
 
+    // MARK: - 开机时启动
+
+    private func installAutoStart(into stack: NSStackView) {
+        let label = NSTextField(labelWithString: AutoStartCopy.label)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.setContentHuggingPriority(.required, for: .horizontal)
+
+        let toggle = NSSwitch()
+        toggle.target = self
+        toggle.action = #selector(autoStartToggled(_:))
+        toggle.identifier = NSUserInterfaceItemIdentifier("autostart.switch")
+        toggle.setAccessibilityLabel(AutoStartCopy.label)
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [label, spacer, toggle])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.widthAnchor.constraint(equalToConstant: 400).isActive = true
+
+        let help = NSTextField(wrappingLabelWithString: "")
+        help.font = .systemFont(ofSize: 12)
+        help.textColor = .secondaryLabelColor
+        help.preferredMaxLayoutWidth = 330
+        help.identifier = NSUserInterfaceItemIdentifier("autostart.help")
+
+        let group = NSStackView(views: [row, help])
+        group.orientation = .vertical
+        group.alignment = .leading
+        group.spacing = 2
+        group.widthAnchor.constraint(equalToConstant: 400).isActive = true
+
+        autoStartGroup = group
+        autoStartSwitch = toggle
+        autoStartHelp = help
+        stack.addArrangedSubview(group)
+        stack.setCustomSpacing(14, after: group)
+        refreshAutoStartFromSystem()
+    }
+
+    private func refreshAutoStartFromSystem() {
+        applyAutoStart(autoStartPresentation())
+    }
+
+    private func applyAutoStart(_ presentation: AutoStartPresentation, busy: Bool = false) {
+        guard let toggle = autoStartSwitch, let help = autoStartHelp else { return }
+        let origin = formScroll?.contentView.bounds.origin
+        toggle.state = presentation.isOn ? .on : .off
+        toggle.isEnabled = presentation.isControlEnabled && !busy
+        let text = AutoStartCopy.detailText(for: presentation, busy: busy)
+        help.stringValue = text
+        help.isHidden = text.isEmpty
+        resizeDocument()
+        if let origin, let scroll = formScroll {
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    @objc private func autoStartToggled(_ sender: NSSwitch) {
+        guard !autoStartBusy else { return }
+        autoStartBusy = true
+        let origin = formScroll?.contentView.bounds.origin
+        autoStartHelp?.stringValue = AutoStartCopy.confirming
+        resizeDocument()
+        if let origin, let scroll = formScroll {
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        let desired = sender.state == .on
+        let presentation = onAutoStartChange(desired)
+        autoStartBusy = false
+        applyAutoStart(presentation)
+    }
+
     // MARK: - 配置引导
 
     private func guideStatus(for source: OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus {
@@ -352,8 +448,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         reopen.isHidden = true
         reopenGuideButton = reopen
 
+        let greeting = NSTextField(labelWithString: AutoStartOnboardingCopy.notEnabled)
+        greeting.font = .systemFont(ofSize: 12)
+        greeting.textColor = .secondaryLabelColor
+        greeting.identifier = NSUserInterfaceItemIdentifier("onboarding.location")
+        greeting.isHidden = true
+        guideGreeting = greeting
+
+        stack.addArrangedSubview(greeting)
         stack.addArrangedSubview(card)
         stack.addArrangedSubview(reopen)
+        stack.setCustomSpacing(8, after: greeting)
         stack.setCustomSpacing(8, after: card)
         stack.setCustomSpacing(14, after: reopen)
         guideInstalled = true
@@ -387,6 +492,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             finishGuide()
             return
         }
+        autoStartGroup?.isHidden = true
+        guideGreeting?.isHidden = false
         guideCard?.isHidden = false
         reopenGuideButton?.isHidden = true
         renderGuide()
@@ -396,6 +503,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func finishGuide() {
         guideSession = nil
         guideNotice = nil
+        autoStartGroup?.isHidden = false
+        guideGreeting?.isHidden = true
         guideCard?.isHidden = true
         reopenGuideButton?.isHidden = false
         if let content = guideContent {
@@ -1310,13 +1419,19 @@ extension SettingsWindowController {
     static func preview(
         configPath: String,
         guideFocus: OnboardingGuide.Source? = nil,
-        credentialStatuses: [SettingsFormLayout.CredentialKind: SettingsFormLayout.CredentialStatus] = [:]
+        credentialStatuses: [SettingsFormLayout.CredentialKind: SettingsFormLayout.CredentialStatus] = [:],
+        firstOpen: Bool = false,
+        autoStartPresentation: @escaping () -> AutoStartPresentation = { .statusOnly(.notRegistered) },
+        onAutoStartChange: @escaping (Bool) -> AutoStartPresentation = {
+            .statusOnly($0 ? .enabled : .notRegistered)
+        }
     ) -> SettingsWindowController {
         let suite = "wane.preview.onboarding.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         let store = OnboardingGuide.Store(defaults: defaults)
-        store.isFinished = true
+        store.isFinished = !firstOpen
+        store.hasOpenedSettings = !firstOpen
         let controller = SettingsWindowController(
             configPath: configPath,
             initialGuideSource: guideFocus,
@@ -1325,6 +1440,8 @@ extension SettingsWindowController {
             credentialStatus: { kind, _ in credentialStatuses[kind] ?? .missing },
             onConfigureCredential: { _, _, done in done(false) },
             environmentStatus: { _ in .missing },
+            autoStartPresentation: autoStartPresentation,
+            onAutoStartChange: onAutoStartChange,
             onboardingStore: store)
         defaults.removePersistentDomain(forName: suite)
         return controller

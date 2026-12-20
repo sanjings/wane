@@ -69,13 +69,6 @@ private struct SegmentEntry: Decodable {
     let tabular: Bool?
 }
 
-private struct TrendEntry: Decodable {
-    /// 按时间升序的原始数值（百分比或余额）。
-    let values: [Double]
-    /// 曲线颜色：ok / warn / danger。
-    let tone: String?
-}
-
 private struct MenuEntry: Decodable {
     let kind: String
     let title: String?
@@ -108,8 +101,6 @@ private struct MenuEntry: Decodable {
     let progress: Double?
     /// 进度轨宽度（pt）。配合 progress 使用。
     let meter: Double?
-    /// 趋势行的迷你曲线数据。没有或数据不足时不画。
-    let trend: TrendEntry?
 }
 
 private struct CredentialEntry: Decodable {
@@ -328,110 +319,6 @@ private final class MenuMeterRowView: MenuInfoRowView {
 
 // MARK: - 应用主体
 
-/// 趋势行：左侧说明文字，右侧画一条细小的消耗曲线。
-private final class MenuTrendRowView: MenuInfoRowView {
-    private let content: NSAttributedString
-    private let points: [TrendChartPoint]
-    private let chartOrigin: CGFloat
-    private let chartWidth: CGFloat
-    private let chartHeight: CGFloat
-    private let stroke: NSColor
-
-    /// 长结论按可用宽度截断并加省略号，避免压到右侧曲线，也不撑宽菜单行。
-    private static func fittedContent(
-        _ content: NSAttributedString,
-        maxWidth: CGFloat
-    ) -> NSAttributedString {
-        guard maxWidth > 0 else { return NSAttributedString() }
-        guard content.size().width > maxWidth else { return content }
-        let attributes: [NSAttributedString.Key: Any]
-        if content.length > 0 {
-            attributes = content.attributes(at: content.length - 1, effectiveRange: nil)
-        } else {
-            attributes = [:]
-        }
-        let ellipsis = NSAttributedString(string: "…", attributes: attributes)
-        var low = 0
-        var high = content.length
-        while low < high {
-            let mid = (low + high + 1) / 2
-            let candidate = NSMutableAttributedString(
-                attributedString: content.attributedSubstring(
-                    from: NSRange(location: 0, length: mid)))
-            candidate.append(ellipsis)
-            if candidate.size().width <= maxWidth {
-                low = mid
-            } else {
-                high = mid - 1
-            }
-        }
-        let fitted = NSMutableAttributedString(
-            attributedString: content.attributedSubstring(
-                from: NSRange(location: 0, length: low)))
-        fitted.append(ellipsis)
-        return fitted
-    }
-
-    init(content: NSAttributedString,
-         values: [Double],
-         chartOrigin: CGFloat,
-         chartWidth: CGFloat,
-         chartHeight: CGFloat,
-         textLimit: CGFloat,
-         stroke: NSColor) {
-        let fitted = Self.fittedContent(content, maxWidth: textLimit)
-        self.content = fitted
-        self.points = TrendChartLayout.points(
-            values: values,
-            width: Double(chartWidth),
-            height: Double(chartHeight),
-            inset: 1)
-        self.chartOrigin = chartOrigin
-        self.chartWidth = chartWidth
-        self.chartHeight = chartHeight
-        self.stroke = stroke
-        super.init(frame: .zero)
-        frame = MenuRowMetrics.frame(
-            for: fitted,
-            minimumTextWidth: chartOrigin + chartWidth)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func draw(_ dirtyRect: NSRect) {
-        MenuRowMetrics.draw(content, in: bounds)
-        guard points.count >= 2 else { return }
-        let originX = MenuRowMetrics.leadingInset + chartOrigin
-        let originY = (bounds.height - chartHeight) / 2
-        let path = NSBezierPath()
-        for (index, point) in points.enumerated() {
-            let location = NSPoint(
-                x: originX + CGFloat(point.x),
-                y: originY + CGFloat(point.y))
-            if index == 0 {
-                path.move(to: location)
-            } else {
-                path.line(to: location)
-            }
-        }
-        path.lineWidth = 2.0
-        path.lineJoinStyle = .round
-        path.lineCapStyle = .round
-        stroke.setStroke()
-        path.stroke()
-        if let last = points.last {
-            let dot = NSRect(
-                x: originX + CGFloat(last.x) - 1.75,
-                y: originY + CGFloat(last.y) - 1.75,
-                width: 3.5,
-                height: 3.5)
-            stroke.setFill()
-            NSBezierPath(ovalIn: dot).fill()
-        }
-    }
-}
-
 final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
@@ -447,6 +334,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var releaseTimer: Timer?
     /// 配置弹窗里的输入框（「从剪贴板填入」按钮需要引用它）
     private weak var tokenField: NSSecureTextField?
+    /// 开机自启控制器与最近一次启动判定展示数据；供后续设置/引导 UI 接入。
+    private var autoStartController: AutoStartController?
+    private var autoStartPresentation: AutoStartPresentation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -483,6 +373,39 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             selector: #selector(appearanceChanged),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
             object: nil)
+
+        // 开机自启判定延后到启动事件结束后执行，不阻塞菜单与取数。
+        DispatchQueue.main.async { [weak self] in
+            self?.evaluateAutoStartOnLaunch()
+        }
+    }
+
+    /// 启动时只判定并记录开机自启状态，不改变菜单、取数或首次引导。
+    private func evaluateAutoStartOnLaunch() {
+        let controller = autoStartControllerForUI()
+        autoStartPresentation = controller.runLaunchCheck().presentation
+    }
+
+    private func makeAutoStartController() -> AutoStartController {
+        let evidenceSource: AutoStartEvidenceSource
+        if let configPath = ConfigStore.configPath(besideScript: scriptPath),
+           let fileSource = FileAutoStartEvidenceSource(configPath: configPath) {
+            evidenceSource = fileSource
+        } else {
+            evidenceSource = MissingAutoStartEvidenceSource()
+        }
+        return AutoStartController(
+            service: AutoStartServiceFactory.make(),
+            store: AutoStartStore(),
+            evidenceSource: evidenceSource)
+    }
+
+    /// 设置窗打开时如果启动判定尚未完成，按同样方式建立控制器；只读展示，不改状态。
+    private func autoStartControllerForUI() -> AutoStartController {
+        if let autoStartController { return autoStartController }
+        let controller = makeAutoStartController()
+        autoStartController = controller
+        return controller
     }
 
     @objc private func appearanceChanged() {
@@ -818,6 +741,18 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 },
                 environmentStatus: { source in
                     Self.environmentStatus(for: source)
+                },
+                autoStartPresentation: { [weak self] in
+                    guard let self else { return .statusOnly(.notFound) }
+                    let presentation = self.autoStartControllerForUI().currentPresentation()
+                    self.autoStartPresentation = presentation
+                    return presentation
+                },
+                onAutoStartChange: { [weak self] enabled in
+                    guard let self else { return .statusOnly(.notFound) }
+                    let result = self.autoStartControllerForUI().setEnabled(enabled)
+                    self.autoStartPresentation = result.presentation
+                    return result.presentation
                 })
         }
     }
@@ -938,26 +873,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             let percentEdge = entry.tabsRight?.max()
             let meterOrigin = MenuDetailLayout.meterOrigin(percentRight: percentEdge)
             let meterWidth = entry.meter ?? MenuDetailLayout.defaultMeterPoints
-            let trendTextLimit = CGFloat(MenuDetailLayout.trendTextLimit(percentRight: percentEdge))
             let minimumTextWidth = CGFloat(entry.tabsRight?.max() ?? 0)
             // 不能点的信息行自绘，避免禁用态把标题和说明洗灰。
             // sub 仍走系统项：MenuRowView 不认 indentationLevel。
             // 可点行永远不用自绘视图，刷新和配置才能点。
             if isActionable || entry.kind == "sub" {
                 item.attributedTitle = text
-            } else if let trend = entry.trend, trend.values.count >= 2 {
-                let tone = trend.tone ?? "ok"
-                let rgb = MenuDetailLayout.textColor(tone: tone, dark: isDarkAppearance)
-                    ?? MenuDetailLayout.textColor(tone: "ok", dark: isDarkAppearance)!
-                item.attributedTitle = text
-                item.view = MenuTrendRowView(
-                    content: text,
-                    values: trend.values,
-                    chartOrigin: CGFloat(meterOrigin),
-                    chartWidth: CGFloat(meterWidth),
-                    chartHeight: CGFloat(TrendChartLayout.defaultHeight),
-                    textLimit: trendTextLimit,
-                    stroke: menuNSColor(rgb))
             } else if MenuDetailLayout.showsMeter(
                 progress: entry.progress, meter: meterWidth, actionable: isActionable) {
                 item.attributedTitle = text

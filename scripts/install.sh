@@ -21,6 +21,11 @@ set -euo pipefail
 REPO="sanjings/wane"
 API_BASE="https://api.github.com/repos/$REPO"
 DOWNLOAD_BASE="https://github.com/$REPO/releases/download"
+# 与 App（native/AutoStart.swift）和自动更新（lib/release_check.py）共用。
+# 只在覆盖已有完整 Wane 安装时写入 upgrade 凭据；是否全新安装无法可靠证明，
+# 其余情况不写凭据，由 App 按未知处理并保持系统现状。
+INSTALL_RECEIPT_FILE=".wane-install-receipt.json"
+INSTALL_RECEIPT_VERSION=2
 
 if [[ -n "${WANE_INSTALL_DIR:-}" ]]; then
   INSTALL_DIR="$WANE_INSTALL_DIR"
@@ -46,8 +51,9 @@ Wane 安装脚本
   bash scripts/install.sh [选项]
 
 默认查询最新正式 Release（不含预发布和草稿），下载 Wane-<版本>-macos.zip
-与同名的 .sha256，校验通过后解压到 ~/Applications/Wane/，去掉隔离属性并打开
-Wane.app。重复安装或升级会替换程序文件，保留同目录的 config.json 与 cache/。
+与同名的 .sha256，校验通过后解压到 ~/Applications/Wane/，去掉隔离属性并
+调用 open 尝试打开 Wane.app（打开后只在菜单栏显示，无 Dock 图标；--no-open 不打开）。
+重复安装或升级会替换程序文件，保留同目录的 config.json 与 cache/。
 校验不匹配、下载失败或 zip 结构异常时报错退出，不改动现有安装。
 
 选项：
@@ -70,6 +76,40 @@ EOF
 fail() {
   echo "安装失败：$*" >&2
   exit 1
+}
+
+canonical_path() {
+  local path="$1"
+  local parent_real base
+  if [[ -d "$path" ]]; then
+    (cd -P "$path" 2>/dev/null && pwd)
+    return 0
+  fi
+  local parent
+  parent="$(dirname "$path")"
+  [[ -d "$parent" ]] || return 1
+  parent_real="$(cd -P "$parent" 2>/dev/null && pwd)" || return 1
+  base="$(basename "$path")"
+  if [[ "$parent_real" == "/" ]]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$parent_real" "$base"
+  fi
+}
+
+json_escape() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s' "$value"
+}
+
+new_install_id() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr 'A-F' 'a-f'
+  else
+    printf '%s-%s' "$$" "${RANDOM:-0}"
+  fi
 }
 
 # 判断目录是否是完整的 Wane 安装：只有四项齐全才允许覆盖非空目录。
@@ -172,12 +212,16 @@ fi
 if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
   fail "安装路径已存在但不是目录：$INSTALL_DIR"
 fi
+HAD_EXISTING_INSTALL=0
 if [[ -d "$INSTALL_DIR" ]]; then
   shopt -s dotglob nullglob
   existing_entries=("$INSTALL_DIR"/*)
   shopt -u dotglob nullglob
-  if [[ ${#existing_entries[@]} -gt 0 ]] && ! is_complete_wane_install "$INSTALL_DIR"; then
-    fail "安装目录非空且不是完整的 Wane 安装（需要 Wane.app/Contents/MacOS/wane、Wane.app/Contents/Info.plist、quota.1m.sh 和 lib/report.py）：${INSTALL_DIR}。现有内容未被改动。"
+  if [[ ${#existing_entries[@]} -gt 0 ]]; then
+    if ! is_complete_wane_install "$INSTALL_DIR"; then
+      fail "安装目录非空且不是完整的 Wane 安装（需要 Wane.app/Contents/MacOS/wane、Wane.app/Contents/Info.plist、quota.1m.sh 和 lib/report.py）：${INSTALL_DIR}。现有内容未被改动。"
+    fi
+    HAD_EXISTING_INSTALL=1
   fi
 fi
 if [[ -n "$SHA_PATH" && -z "$ZIP_PATH" ]]; then
@@ -367,6 +411,18 @@ if [[ -d "$INSTALL_DIR" ]]; then
   fi
 fi
 
+if [[ "$HAD_EXISTING_INSTALL" == "1" ]]; then
+  install_id="$(new_install_id)"
+  [[ -n "$install_id" ]] || fail "生成安装 ID 失败。现有安装未被改动。"
+  canonical_target="$(canonical_path "$INSTALL_DIR" || true)"
+  [[ -n "$canonical_target" ]] || canonical_target="$INSTALL_DIR"
+  printf '{"version":%d,"kind":"upgrade","installPath":"%s","installId":"%s"}\n' \
+    "$INSTALL_RECEIPT_VERSION" \
+    "$(json_escape "$canonical_target")" \
+    "$(json_escape "$install_id")" > "$NEW/$INSTALL_RECEIPT_FILE" \
+    || fail "写入安装来源凭据失败。现有安装未被改动。"
+fi
+
 if [[ -d "$INSTALL_DIR" ]]; then
   mv "$INSTALL_DIR" "$WORK/old" || fail "无法移走旧安装目录：${INSTALL_DIR}（可能正被占用或权限不足）。现有安装未被改动。"
   if ! mv "$NEW" "$INSTALL_DIR"; then
@@ -385,13 +441,18 @@ xattr -dr com.apple.quarantine "$INSTALL_DIR" >/dev/null 2>&1 || true
 
 echo "==> 安装完成：Wane $VERSION"
 echo "    安装目录：$INSTALL_DIR"
+echo "    应用路径：$INSTALL_DIR/Wane.app"
 if [[ -n "$preserved" ]]; then
   echo "    已保留：$preserved"
 fi
 if [[ "$NO_OPEN" == "0" ]]; then
-  if ! open "$INSTALL_DIR/Wane.app"; then
-    echo "警告：Wane.app 已安装，但自动打开失败。请手动运行：open \"$INSTALL_DIR/Wane.app\"" >&2
+  if open "$INSTALL_DIR/Wane.app"; then
+    echo "    打开方式：已调用 open 尝试打开 $INSTALL_DIR/Wane.app"
+  else
+    echo "警告：Wane.app 已安装，但未能自动打开。请手动打开：open \"$INSTALL_DIR/Wane.app\"" >&2
   fi
 else
   echo "    已跳过自动打开（--no-open）。手动打开：open \"$INSTALL_DIR/Wane.app\""
 fi
+echo "    提示：打开后仅在菜单栏显示，无 Dock 图标；请以菜单栏图标确认是否正在运行。"
+echo "    开机自启：是否已开启以系统登录项中的实际状态为准（macOS 13+：系统设置 → 通用 → 登录项），未确认前不视为已自启。"

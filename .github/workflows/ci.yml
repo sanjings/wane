@@ -99,8 +99,6 @@ jobs:
               Path("native/main.swift"),
               Path("native/MenuDetailLayout.swift"),
               Path("native/MenuDetailLayoutSelfTest.swift"),
-              Path("native/TrendChartLayout.swift"),
-              Path("native/TrendChartLayoutSelfTest.swift"),
               Path("native/QuotaBarView.swift"),
               Path("native/QuotaBarViewSelfTest.swift"),
               Path("native/UpdateCheck.swift"),
@@ -110,6 +108,9 @@ jobs:
               Path("native/SettingsFormLayoutSelfTest.swift"),
               Path("native/OnboardingGuide.swift"),
               Path("native/OnboardingGuideSelfTest.swift"),
+              Path("native/AutoStart.swift"),
+              Path("native/AutoStartSMAppService.swift"),
+              Path("native/AutoStartSelfTest.swift"),
               Path("native/SettingsWindow.swift"),
               Path("native/QuotaNotifier.swift"),
               Path("native/make_icon.swift"),
@@ -126,21 +127,23 @@ jobs:
           build = Path("native/build.sh").read_text(encoding="utf-8")
           if "swiftc" not in build:
               sys.exit("native/build.sh does not invoke swiftc")
-          for name in ("MenuDetailLayout.swift", "TrendChartLayout.swift", "UpdateCheck.swift", "SettingsConfig.swift", "SettingsFormLayout.swift", "OnboardingGuide.swift", "SettingsWindow.swift", "QuotaNotifier.swift"):
+          for name in ("MenuDetailLayout.swift", "UpdateCheck.swift", "SettingsConfig.swift", "SettingsFormLayout.swift", "OnboardingGuide.swift", "AutoStart.swift", "AutoStartSMAppService.swift", "SettingsWindow.swift", "QuotaNotifier.swift"):
               if name not in build:
                   sys.exit(f"native/build.sh does not compile {name}")
           if "UserNotifications" not in build:
               sys.exit("native/build.sh does not link UserNotifications")
+          if "ServiceManagement" not in build:
+              sys.exit("native/build.sh does not link ServiceManagement")
           if "SettingsConfigSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile SettingsConfigSelfTest.swift")
           if "MenuDetailLayoutSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile MenuDetailLayoutSelfTest.swift")
-          if "TrendChartLayoutSelfTest.swift" in build:
-              sys.exit("native/build.sh must not compile TrendChartLayoutSelfTest.swift")
           if "SettingsFormLayoutSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile SettingsFormLayoutSelfTest.swift")
           if "OnboardingGuideSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile OnboardingGuideSelfTest.swift")
+          if "AutoStartSelfTest.swift" in build:
+              sys.exit("native/build.sh must not compile AutoStartSelfTest.swift")
           if "QuotaBarViewSelfTest.swift" in build:
               sys.exit("native/build.sh must not compile QuotaBarViewSelfTest.swift")
 
@@ -214,9 +217,9 @@ jobs:
             native/SettingsFormLayout.swift native/OnboardingGuide.swift \
             native/OnboardingGuideSelfTest.swift
           "$tmp/onboarding-guide-test"
-          swiftc -parse-as-library -o "$tmp/trend-chart-layout-test" \
-            native/TrendChartLayout.swift native/TrendChartLayoutSelfTest.swift
-          "$tmp/trend-chart-layout-test"
+          swiftc -parse-as-library -o "$tmp/autostart-test" \
+            native/AutoStart.swift native/AutoStartSelfTest.swift
+          "$tmp/autostart-test"
           swiftc -parse-as-library -o "$tmp/quota-bar-view-test" \
             native/QuotaBarView.swift native/QuotaBarViewSelfTest.swift
           "$tmp/quota-bar-view-test"

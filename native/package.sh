@@ -78,11 +78,24 @@ quota.1m.sh、lib/report.py 和 lib/notify.py，版本检查和安装包校验�
 整份文件夹可以放到任意位置，包括「应用程序」下面的子文件夹。
 不要只把 Wane.app 拖进「应用程序」：单独拷走会找不到脚本，菜单没有数据。
 
+安装位置：
+  一行安装脚本默认安装到 ~/Applications/Wane/，应用路径为 ~/Applications/Wane/Wane.app；
+  也可以用 --install-dir DIR 指定其他安装目录。
+  手动解压时整份文件夹可以放到任意位置；无论哪种方式，Wane.app 都要和同目录的
+  quota.1m.sh、lib/ 与 config.json 放在一起。
+
 系统要求：macOS 12 或更新，以及本机的 /usr/bin/python3（安装 Xcode 命令行工具后就有）。
 GitHub Actions 打出的是 arm64。Intel Mac 请在本机按 README 从源码编译。
 
-打开：
-  先做下面的 Gatekeeper 步骤，再双击「Wane.app」。
+打开方式与菜单栏：
+  先做下面的 Gatekeeper 步骤，再双击本目录的「Wane.app」，或执行：
+    open "/你放置的目录/Wane.app"
+  默认安装位置可执行：
+    open ~/Applications/Wane/Wane.app
+  一行安装脚本默认会调用 open 尝试打开 Wane.app；--no-open 只安装不打开。
+  Wane 打开后只显示在菜单栏，不会出现 Dock 图标。
+  安装完成或调用 open 不代表进程一定已在运行；请以菜单栏出现 Wane 图标为准，
+  未打开时不要当作正在运行。
 
 Gatekeeper：
   这个 .app 是 ad-hoc 签名（codesign --sign -），没有 Apple Developer ID，也没有公证。
@@ -102,9 +115,12 @@ Gatekeeper：
   https://github.com/sanjings/wane/blob/main/README.md
 
 开机自启：
-  把本目录里的 Wane.app 加进登录项，不要加另一份拷贝。
-  macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。
-  macOS 12：系统偏好设置 → 用户与群组 → 登录项。
+  默认不自动开启，安装、升级和首次打开都不会自动注册或注销登录项。
+  macOS 13 及以后：打开 Wane，在菜单栏「设置 Settings」顶部的「开机时启动」手动打开；
+  系统等待批准时，到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane。
+  macOS 12：该开关禁用并提示版本条件，需在系统偏好设置 → 用户与群组 → 登录项 手动添加。
+  也可以手动把本目录里的 Wane.app 加进登录项，不要加另一份拷贝。
+  只有系统设置里实际显示 Wane 已开启（或允许）才算已自启；未确认前不要视为已自启。
 
 更新：
   默认不下载。有更新的正式 Release 时，下拉菜单顶部多一行

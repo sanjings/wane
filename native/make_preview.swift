@@ -2,11 +2,12 @@
 //
 // 用法：
 //   swiftc -O -D PREVIEW -o /tmp/make_preview \
-//     native/main.swift native/MenuDetailLayout.swift native/TrendChartLayout.swift \
+//     native/main.swift native/MenuDetailLayout.swift \
 //     native/QuotaBarView.swift native/UpdateCheck.swift native/SettingsConfig.swift \
 //     native/SettingsFormLayout.swift native/OnboardingGuide.swift \
+//     native/AutoStart.swift native/AutoStartSMAppService.swift \
 //     native/SettingsWindow.swift native/QuotaNotifier.swift native/make_preview.swift \
-//     -framework Cocoa -framework UserNotifications \
+//     -framework Cocoa -framework UserNotifications -framework ServiceManagement \
 //     && /tmp/make_preview docs/preview.png
 //   /tmp/make_preview --commandcode-shots /path/to/out
 //
@@ -106,17 +107,18 @@ private func note(_ text: String) -> [String: Any] {
     ]
 }
 
-private func trendRow(_ conclusion: String, values: [Double], tone: String) -> [String: Any] {
+private func conclusionRow(_ text: String, neutral: Bool = false) -> [String: Any] {
     [
         "kind": "item",
         "style": "note",
         "size": 12,
         "tabs": [labelTab],
         "segments": [
-            segment("\t\(conclusion)", tone: tone, emphasis: "semibold"),
+            segment(
+                "\t\(text)",
+                tone: neutral ? "label" : "secondary",
+                emphasis: "semibold"),
         ],
-        "meter": meterWidth,
-        "trend": ["values": values, "tone": tone],
     ]
 }
 
@@ -150,10 +152,7 @@ private func syntheticPayload() -> [String: Any] {
     menu.append(sectionTitle("ChatGPT"))
     menu.append(metricRow("5小时额度", 42.0, tone: "ok"))
     menu.append(note("\t重置时间  09/18 14:00 · 4 小时 19 分钟"))
-    menu.append(trendRow(
-        "预计剩余 2 小时 30 分钟",
-        values: [26, 28, 30, 31, 33, 35, 38, 42],
-        tone: "ok"))
+    menu.append(conclusionRow("预计还能用 2 小时 30 分钟"))
     menu.append(metricRow("周额度", 18.0, tone: "ok"))
 
     menu.append(separator())
@@ -165,10 +164,7 @@ private func syntheticPayload() -> [String: Any] {
 
     menu.append(separator())
     menu.append(titledMeter("Cursor Pro", 61.0, tone: "warn"))
-    menu.append(trendRow(
-        "预计剩余 6 天 4 小时",
-        values: [38, 42, 45, 49, 52, 55, 58, 61],
-        tone: "warn"))
+    menu.append(conclusionRow("预计还能用 6 天 4 小时"))
     menu.append(metricRow("Cursor Models", 61.0, tone: "warn"))
     menu.append(metricRow("Others Models", 24.0, tone: "ok"))
     menu.append(metricRow("Grok Bot", 12.0, tone: "ok"))
@@ -177,10 +173,7 @@ private func syntheticPayload() -> [String: Any] {
     menu.append(separator())
     menu.append(deepseekRow(88.60, tone: "ok"))
     menu.append(note("\t赠金余额 ¥12.50 · 充值余额 ¥76.10"))
-    menu.append(trendRow(
-        "预计剩余 18 天 4 小时",
-        values: [96.0, 94.5, 93.0, 91.5, 90.5, 89.5, 88.6],
-        tone: "ok"))
+    menu.append(conclusionRow("预计还能用 18 天 4 小时"))
 
     menu.append(separator())
     menu.append([

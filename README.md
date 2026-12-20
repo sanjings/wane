@@ -34,7 +34,7 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 
 账号没有这笔独立额度，或这一次没有拿到已用百分比时，这两行不出现，菜单栏标签保持「Cursor」，只显示两格百分比。菜单上写「Grok Bot」，不写协议名 Sand。下拉菜单里 ChatGPT 区块的标题是「ChatGPT」。
 
-点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，详情还会在每个有数据的计费窗口下显示与重置时间左缘对齐的结论行和迷你曲线：只显示结论，不再带「趋势」标签；预计耗尽显示「预计剩余 …」，本窗口够用显示「本窗口够用」，已用尽按百分比或余额显示「额度已用尽」或「余额已用尽」；样本不足、计费窗口已重置、余额未下降或没有估算结论时不显示这一行。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机没有 Codex 会话，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
+点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机没有 Codex 会话，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
 
 ---
 
@@ -50,7 +50,9 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash
 ```
 
-脚本会查询[最新正式 Release](https://github.com/sanjings/wane/releases/latest)（不含预发布和草稿），下载 `Wane-<版本>-macos.zip` 与同名 `.sha256`，校验通过后解压到 `~/Applications/Wane/`，去掉隔离属性并打开 `Wane.app`。重复安装或升级会替换 `~/Applications/Wane/` 里的程序文件，但保留同目录的 `config.json` 与 `cache/`。校验不匹配、下载失败或 zip 结构异常时会给出错误提示并以非 0 退出，不改动现有安装。
+脚本会查询[最新正式 Release](https://github.com/sanjings/wane/releases/latest)（不含预发布和草稿），下载 `Wane-<版本>-macos.zip` 与同名 `.sha256`，校验通过后解压到 `~/Applications/Wane/`，去掉隔离属性并调用 `open` 尝试打开 `~/Applications/Wane/Wane.app`（`--no-open` 只安装不打开）。重复安装或升级会替换 `~/Applications/Wane/` 里的程序文件，但保留同目录的 `config.json` 与 `cache/`。校验不匹配、下载失败或 zip 结构异常时会给出错误提示并以非 0 退出，不改动现有安装。
+
+默认安装目录是 `~/Applications/Wane/`，应用路径是 `~/Applications/Wane/Wane.app`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；安装完成或调用 `open` 不代表进程一定已在运行，请以菜单栏出现 Wane 图标为准。安装脚本和首次打开都不会自动把 Wane 加入登录项，也不会自动注销。需要开机自启时，在 Wane 设置顶部的「开机时启动」手动打开（macOS 12 该行禁用，需按下面说明手动添加）；是否已开启以系统设置 → 通用 → 登录项 中的实际状态为准，未确认前不要视为已自启。
 
 可以用参数或环境变量指定安装目录和版本，或使用本地 zip 离线安装：
 
@@ -77,21 +79,21 @@ zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/re
 
 1. **下载 zip**。在上面的 Release 页面下载 `Wane-<版本>-macos.zip`。同页的 `.sha256` 是 `shasum -a 256` 的结果，用来核对文件，可以不做。
 2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.4.1-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
-3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套打开方式：Gatekeeper、配置文件、开机自启加哪一份。
+3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套安装位置与打开方式：实际路径、Gatekeeper、菜单栏无 Dock、配置文件，以及开机自启加哪一份。
 4. **去掉隔离属性**。这个包是 `codesign --sign -` 的 ad-hoc 签名，没有 Apple Developer ID，也没有公证。从浏览器下载后 Gatekeeper 会拦截，常见提示是「无法验证开发者」或「已损坏」。在解压目录打开「终端」，执行：
 
    ```bash
    xattr -dr com.apple.quarantine .
    ```
 
-5. **打开 `.app`**。再双击 `Wane.app`。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
-6. **开机自启（可选）**。把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。
+5. **打开 `.app`**。再双击 `Wane.app`，或执行 `open "/解压目录/Wane.app"`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；只完成解压或安装、还没有打开时，不要当作已在运行。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
+6. **开机自启（可选，仅手动）**。安装或首次打开都不会自动开启，也不会自动注销。macOS 13 及以后：在 Wane 设置顶部的「开机时启动」手动打开；系统要求批准时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以按旧方式把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 12：该开关禁用并提示版本条件，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置里实际显示 Wane 已开启（或允许），才算已自启；未确认前不要视为已开启。
 
 配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机没有 Codex 会话时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
 
 要求：macOS 12 或更新，以及本机有 `/usr/bin/python3`（安装 Xcode 命令行工具后就有）。`release.yml` 在 `macos-latest` 上打出来的是 **arm64** 可执行文件。Intel Mac 跑不了这个包，请按下面的「快速开始」在本机编译。
 
-启动之后，菜单栏程序会在后台询问 GitHub 有没有比当前构建更新的正式 Release（预发布和草稿不算）。启动时问一次，之后每 6 小时再问一次。有的话，下拉菜单顶部多一行「发现新版本 … · 打开 Release」，点一下用浏览器打开该 Release 页面。这是默认行为：不下载，也不替换正在运行的 `.app`。离线、被限流或返回异常时不显示这一行，额度刷新照常进行。
+打开 Wane 之后，菜单栏程序会在后台询问 GitHub 有没有比当前构建更新的正式 Release（预发布和草稿不算）。启动时问一次，之后每 6 小时再问一次。有的话，下拉菜单顶部多一行「发现新版本 … · 打开 Release」，点一下用浏览器打开该 Release 页面。这是默认行为：不下载，也不替换正在运行的 `.app`。离线、被限流或返回异常时不显示这一行，额度刷新照常进行。
 
 设置里勾选「允许立即安装新版本」并保存后，这一行改为「发现新版本 … · 立即更新」。点下去会下载该 Release 的 zip，用同页的 `.sha256` 校验。校验通过后还要再确认一次，才会退出、替换**这一份解压目录**里的程序文件并重新打开。`config.json` 和 `cache/` 会保留。网络失败、校验和不匹配或解压失败时会提示原因，不会覆盖现有安装，额度刷新也不停。源码目录里的 `.app`（和 `quota.1m.sh` 不在同一层）不会自动替换。
 
@@ -116,7 +118,7 @@ bash native/build.sh
 open native/"Wane.app"
 ```
 
-`/tmp/make_icon` 按源文件位置把 `AppIcon.iconset` 写到 `native/`。跑完应能看到 `native/AppIcon.iconset`；没有的话，确认当前目录是仓库根。`iconutil` 再打成 `native/AppIcon.icns`。`bash native/build.sh` 用脚本自身所在目录编译，产物是 `native/Wane.app`（ad-hoc 签名）。
+`/tmp/make_icon` 按源文件位置把 `AppIcon.iconset` 写到 `native/`。跑完应能看到 `native/AppIcon.iconset`；没有的话，确认当前目录是仓库根。`iconutil` 再打成 `native/AppIcon.icns`。`bash native/build.sh` 用脚本自身所在目录编译，产物是 `native/Wane.app`（ad-hoc 签名）；打开方式为双击或 `open native/"Wane.app"`，打开后只在菜单栏显示，没有 Dock 图标，仅构建完成不等于已在运行。
 
 程序从可执行文件向上逐级查找 `quota.1m.sh`。源码树里 `.app` 在 `native/`，脚本在仓库根；Release zip 里脚本与 `.app` 同级。两条都能找到。把 `.app` 单独放到一个没有 `quota.1m.sh` 的目录（例如只把 `.app` 拷进「应用程序」，而不是整份解压目录）时，菜单没有数据。从 Release 安装时，整份目录的放法见上文第 2 步。
 
@@ -142,7 +144,7 @@ security add-generic-password -U -s commandcode-api-key -a "$USER" -w # Command 
 > ChatGPT 额度不用配凭证，读的是本机 Codex CLI 会话；Cursor / DeepSeek / Claude / Command Code 的凭证说明见下文。Grok Bot 不另配凭证，和 Cursor 共用 `cursor-access-token`。Claude 用的是 claude.ai 的 `sessionKey`，不是 Claude Code 的 OAuth，也不是 API Key。Command Code 只读 Keychain 中配置的 API Key，不读取命令行登录文件（如 `~/.commandcode/auth.json`）。
 > 凭证只进本机 Keychain，边界见 [SECURITY.md](SECURITY.md)。
 
-**开机自启**：把 `native/Wane.app` 这个路径加进登录项。从 Release 安装的，改为解压目录里的那一份（见上文第 6 步），不要加另一份拷贝。macOS 13 及以后：系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）。macOS 12：系统偏好设置 → 用户与群组 → 登录项。
+**开机自启**：默认关闭，安装、升级和首次打开都不会自动开启或注销。macOS 13 及以后：在「设置 Settings」顶部的「开机时启动」手动打开；等待系统允许时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以把 `native/Wane.app`（或从 Release 安装目录里的那一份，见上文第 6 步）加进登录项，不要加另一份拷贝。macOS 12：该开关禁用，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置中实际显示 Wane 已开启（或允许）才算已自启，未确认前不要视为已开启；失败提示会按系统实际状态回读。
 
 **退出**：菜单栏点开 → 按 Esc 收起菜单，或
 
@@ -201,7 +203,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 
 每次成功取数（不是缓存命中或降级缓存）后，按当前开启的数据源分别把已用百分比或余额追加到 `cache/history/<数据源>.json`。每个计费窗口单独一条系列，重置时间变化时旧窗口的点会被丢弃。每个系列最多保留最近 240 点，每个数据源最多 32 个系列，超过 7 天的点会清理；写入和读取时都会执行这套清理。历史只依赖本机已经取到的数据，不新增任何网络请求，也不改变 401/403 熔断、429 退避和 60 秒抓取缓存下限。关闭或隐藏的数据源不记录；历史文件读写失败不影响取数、菜单和通知。
 
-详情里的预计耗尽按最近 1 小时的样本速度计算（近 1 小时不够时退回本窗口样本），至少需要 2 个样本且跨度达到 5 分钟；刚好在重置时刻达到 100% 也算「本窗口够用」。余额则按余额下降速度估算。趋势行只显示结论，用单个前导 tab 与重置时间左缘对齐，结论按阈值等级的主色加粗，右侧迷你曲线与进度轨同起点、同宽度；长结论在曲线左缘前留出空隙并截断，关闭进度条或调整进度条宽度时也不撑宽菜单，新增趋势行和「去设置…」等设置入口不会撑宽菜单。样本不足、计费窗口已重置、余额未下降，以及没有重置时间的零增长不显示趋势行；百分比耗尽只显示「预计剩余 …」或「本窗口够用」，达到 100% 显示「额度已用尽」，余额为 0 显示「余额已用尽」。Command Code 窗口带 `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测（不显示「预计剩余 …」或「本窗口够用」），达到 100% 仍显示「额度已用尽」；颜色与通知不变。
+详情里的预计耗尽按最近 1 小时的样本速度计算（近 1 小时不够时退回本窗口样本），至少需要 2 个样本且跨度达到 5 分钟；刚好在重置时刻达到 100% 仍算够用且不报风险。余额则按余额下降速度估算。结论行沿正文左缘排版，用单个前导 tab 与重置时间左缘对齐，不预留曲线或图形栏：仅提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；预计够用、样本不足、计费窗口已重置、余额未下降以及没有重置时间的零增长会收起整行及间距。关闭进度条或调整进度条宽度时结论行不变，也不撑宽菜单。Command Code 窗口带 `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测，达到 100% 仍显示「额度已用尽」；颜色与通知不变。
 
 ---
 
@@ -209,7 +211,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 
 从菜单栏下拉打开「设置 Settings」，或直接编辑同目录的 `config.json`（改完无需重启，下一次刷新自动生效）。这个文件只在本机，不进仓库；仓库里的 `config.example.json` 是同一份默认值，打安装包时会放成 `config.json`。
 
-首次打开设置，或所有数据源都未配置时，设置窗顶部会显示分步配置引导：逐个数据源说明「为什么需要」「怎么获得」「填入后立即验证」，每一步都可以跳过。全部跳过或完成配置后引导不再自动出现，之后可用窗口顶部的「重新打开配置引导」再看。引导状态只记在本机偏好设置里，不写入 `config.json`，也不改变钥匙串读写与取数逻辑。下拉详情里未配置或配置无效的数据源会多一行「去设置…」，点开即进入设置里的配置引导。
+首次打开设置，或所有数据源都未配置时，设置窗顶部会显示分步配置引导：先说明「Wane 显示在菜单栏，不占用 Dock。」，再逐个数据源说明「为什么需要」「怎么获得」「填入后立即验证」，每一步都可以跳过。首次引导不预告或承诺默认开机自启，也不显示待批准、开启失败等主动操作反馈；这些只在设置顶部「开机时启动」该行就近显示。全部跳过或完成配置后引导不再自动出现，之后可用窗口顶部的「重新打开配置引导」再看；已配置用户不重播引导。引导状态只记在本机偏好设置里，不写入 `config.json`，也不改变钥匙串读写与取数逻辑。下拉详情里未配置或配置无效的数据源会多一行「去设置…」，点开即进入设置里的配置引导。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -290,7 +292,7 @@ urllib 默认 `Python-urllib/...` User-Agent 会被 Cloudflare 返回 HTTP 403�
 - `windowLimits.fiveHour` / `weekly` 读取 `{used, cap, exceeded, resetAt}`，`resetAt` 为毫秒时间戳。
   `cap <= 0`、缺失或无效视为不可展示；百分比保留 1 位小数并封顶 `100.0%`，
   超过 100% 或 `used >= cap` 或 `exceeded=true` 用危险色；通知沿用现有预警 / 危险阈值，同一重置周期不重复。
-  `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测（不显示「预计剩余 …」/「本窗口够用」），达到 100% 仍按既有规则显示「额度已用尽」。
+  `exceeded=true` 且百分比未到 100% 时跳过该窗口的趋势预测，达到 100% 仍按既有规则显示「额度已用尽」。
   5 小时或周窗口无活跃窗口时（如 `resetAt=0`/缺失且有效的 `used=0, cap>0`）仍显示对应窗口的 0.0% 和 0% 进度条，
   只是不显示「重置时间」行；菜单栏随之保留对应格，例如仅 5 小时空闲为 `0%/28%`，两格都空闲为 `0%/0%`。
   `resetAt` 已过期且 `used>0` 仍按过期旧值隐藏，不展示旧消耗（5 小时与周相同）。
@@ -571,7 +573,6 @@ ChatGPT 部分停在旧值属正常（见上文「ChatGPT 数据的边界」）�
   │   ├── QuotaNotifier.swift  #   系统通知和权限引导
   │   ├── UpdateCheck.swift    #   后台询问最新正式 Release；「立即更新」时下载并校验
   │   ├── QuotaBarView.swift   #   菜单栏自绘视图（外观参数在此）
-  │   ├── TrendChartLayout.swift # 详情趋势行的迷你曲线几何（可单独自测）
   │   ├── make_icon.swift      #   App 图标生成器（代码绘制，可复现）
   │   ├── make_preview.swift   #   README 预览图离屏渲染器（合成数据，仅 -D PREVIEW 编译）
   │   ├── AppIcon.iconset/     #   图标中间产物（git 忽略，make_icon 生成）
@@ -635,7 +636,7 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `ubuntu-latest` 和 `macos-latest` 两个 runner 上跑。`push` 到任意分支，以及目标为 `main` 的 `pull_request`，都会触发这两个任务。
 
 - `ubuntu-latest`：Python 编译检查（`py_compile`）、shell 语法检查（`bash -n`），以及 macOS 应用源文件和 `Info.plist` 的结构检查。
-- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`TrendChartLayout`、`QuotaBarView`）和 `lib/release_check.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
+- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`AutoStart`、`QuotaBarView`）和 `lib/release_check.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
 
 打版本 tag 时另有一条流水线：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在 `macos-latest` 上执行 `bash native/package.sh`，把 zip 挂到同名 Release。它不替代上面的 CI 检查。
 
