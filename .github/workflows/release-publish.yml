@@ -1,0 +1,176 @@
+name: Publish Release
+
+# 独立手动发布：只接受 workflow_dispatch，不重新打包、不上传资产。
+# 核对经批准的提交与摘要、Draft Release 绑定关系、标签归属和候选资产完整性，
+# 再把候选 Draft Release 原样晋升为正式 Release。
+# 建议在仓库设置中为 release 环境配置必需审批人。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的版本 tag（例如 v0.4.3）"
+        required: true
+        type: string
+      commit_sha:
+        description: "经批准的完整 40 位提交 SHA"
+        required: true
+        type: string
+      sha256:
+        description: "经批准的候选 zip SHA-256（64 位小写十六进制）"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Promote candidate Draft Release
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate input format
+        id: inputs
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+          RAW_SHA: ${{ inputs.commit_sha }}
+          RAW_SHA256: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py publish-inputs \
+            --tag "$RAW_TAG" \
+            --commit-sha "$RAW_SHA" \
+            --sha256 "$RAW_SHA256" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Fetch release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.inputs.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-publish"
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" \
+            > "$RUNNER_TEMP/release-publish/releases.json"
+          gh api --paginate --slurp "repos/${REPO}/git/refs/tags?per_page=100" \
+            > "$RUNNER_TEMP/release-publish/refs.json"
+
+      - name: Validate publish request
+        id: validate
+        env:
+          TAG: ${{ steps.inputs.outputs.tag }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+          APPROVED_SHA256: ${{ steps.inputs.outputs.sha256 }}
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py validate-publish \
+            --tag "$TAG" \
+            --commit-sha "$SHA" \
+            --sha256 "$APPROVED_SHA256" \
+            --releases-json "$RUNNER_TEMP/release-publish/releases.json" \
+            --refs-json "$RUNNER_TEMP/release-publish/refs.json" \
+            --repo . \
+            --main-ref HEAD \
+            --dispatch-ref "$DISPATCH_REF" \
+            --output "$RUNNER_TEMP/release-publish/decision.json" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Download candidate assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ZIP_NAME: ${{ steps.validate.outputs.zip_name }}
+          SHA_NAME: ${{ steps.validate.outputs.sha_name }}
+          ZIP_ASSET_ID: ${{ steps.validate.outputs.zip_asset_id }}
+          SHA_ASSET_ID: ${{ steps.validate.outputs.sha_asset_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/candidate"
+          gh api -H "Accept: application/octet-stream" \
+            "repos/${REPO}/releases/assets/${ZIP_ASSET_ID}" \
+            > "$RUNNER_TEMP/candidate/${ZIP_NAME}"
+          gh api -H "Accept: application/octet-stream" \
+            "repos/${REPO}/releases/assets/${SHA_ASSET_ID}" \
+            > "$RUNNER_TEMP/candidate/${SHA_NAME}"
+
+      - name: Verify candidate assets
+        env:
+          TAG: ${{ steps.inputs.outputs.tag }}
+          APPROVED_SHA256: ${{ steps.inputs.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py verify-assets \
+            --tag "$TAG" \
+            --dir "$RUNNER_TEMP/candidate" \
+            --approved-sha256 "$APPROVED_SHA256"
+
+      - name: Revalidate state before publish
+        id: revalidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.inputs.outputs.tag }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+          APPROVED_SHA256: ${{ steps.inputs.outputs.sha256 }}
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" \
+            > "$RUNNER_TEMP/release-publish/releases2.json"
+          gh api --paginate --slurp "repos/${REPO}/git/refs/tags?per_page=100" \
+            > "$RUNNER_TEMP/release-publish/refs2.json"
+          python3 lib/release_workflow.py validate-publish \
+            --tag "$TAG" \
+            --commit-sha "$SHA" \
+            --sha256 "$APPROVED_SHA256" \
+            --releases-json "$RUNNER_TEMP/release-publish/releases2.json" \
+            --refs-json "$RUNNER_TEMP/release-publish/refs2.json" \
+            --repo . \
+            --main-ref HEAD \
+            --dispatch-ref "$DISPATCH_REF" \
+            --output "$RUNNER_TEMP/release-publish/decision2.json" \
+            --github-output "$GITHUB_OUTPUT"
+          python3 lib/release_workflow.py compare-decisions \
+            --expected "$RUNNER_TEMP/release-publish/decision.json" \
+            --current "$RUNNER_TEMP/release-publish/decision2.json"
+
+      - name: Publish Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ steps.revalidate.outputs.release_id }}
+          PRERELEASE: ${{ steps.revalidate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRERELEASE" == "true" ]]; then
+            MAKE_LATEST="false"
+          else
+            MAKE_LATEST="true"
+          fi
+          gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease="$PRERELEASE" \
+            -f make_latest="$MAKE_LATEST" \
+            > "$RUNNER_TEMP/release-publish/published.json"
+
+      - name: Verify published response
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py verify-published \
+            --expected "$RUNNER_TEMP/release-publish/decision2.json" \
+            --response "$RUNNER_TEMP/release-publish/published.json"

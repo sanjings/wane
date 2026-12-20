@@ -10,6 +10,11 @@
   validate-build          校验手动构建请求
   check-build-collisions  创建 Draft Release 前复核重名标签/Release
   build-notes             校验 dist 产物并生成候选 Draft Release 说明
+  publish-inputs          校验发布输入格式并输出安全值
+  validate-publish        校验候选 Draft Release 是否可晋升
+  verify-assets           校验 zip 与 .sha256 及经批准摘要
+  compare-decisions       发布前复核状态未变化
+  verify-published        校验发布接口返回
 """
 
 import argparse
@@ -401,6 +406,160 @@ def build_notes(tag, commit_sha, digest):
     )
 
 
+def _positive_int(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def validate_publish_request(
+    tag,
+    commit_sha,
+    approved_sha256,
+    releases_payload,
+    refs_payload,
+    repo,
+    main_ref,
+    dispatch_ref,
+):
+    require_main_dispatch(dispatch_ref)
+    details = tag_details(tag)
+    sha = normalize_commit_sha(commit_sha)
+    approved = normalize_sha256(approved_sha256)
+    ensure_commit_on_main(repo, sha, main_ref)
+
+    releases = _collect_releases(releases_payload)
+    matching = [
+        release for release in releases
+        if release.get("tag_name") == details["tag"]
+    ]
+    if not matching:
+        raise ReleaseError("找不到候选 Draft Release: %s" % details["tag"])
+    if len(matching) > 1:
+        raise ReleaseError("存在多个同名 Release/Draft，拒绝继续: %s" % details["tag"])
+    release = matching[0]
+    if release.get("draft") is not True:
+        raise ReleaseError("同名 Release 已发布，拒绝覆盖或重复发布: %s" % details["tag"])
+    target = release.get("target_commitish")
+    if not isinstance(target, str) or target != sha:
+        raise ReleaseError("候选 Draft Release 绑定的提交与经批准提交不一致")
+    prerelease = release.get("prerelease")
+    if not isinstance(prerelease, bool):
+        raise ReleaseError("候选 Draft Release 的预发布标记格式异常")
+    if prerelease != details["prerelease"]:
+        raise ReleaseError("候选 Draft Release 的预发布标记与 tag 不一致")
+
+    release_id = _positive_int(release.get("id"))
+    if release_id is None:
+        raise ReleaseError("候选 Draft Release 的 id 异常")
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise ReleaseError("候选 Release 资产列表异常")
+    expected_names = {details["zip_name"], details["sha_name"]}
+    asset_map = {}
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ReleaseError("候选 Release 资产格式异常")
+        name = asset.get("name")
+        if not isinstance(name, str):
+            raise ReleaseError("候选 Release 资产名异常")
+        if name in asset_map:
+            raise ReleaseError("候选 Release 资产重复: %s" % name)
+        if name not in expected_names:
+            raise ReleaseError("候选 Release 含有非预期资产: %s" % name)
+        asset_id = _positive_int(asset.get("id"))
+        if asset_id is None:
+            raise ReleaseError("候选 Release 资产 id 异常: %s" % name)
+        state = asset.get("state")
+        if state is not None and state != "uploaded":
+            raise ReleaseError("候选 Release 资产未处于 uploaded 状态: %s" % name)
+        size = asset.get("size")
+        if size is not None and _positive_int(size) is None:
+            raise ReleaseError("候选 Release 资产大小异常: %s" % name)
+        asset_map[name] = asset_id
+    if set(asset_map) != expected_names:
+        missing = sorted(expected_names - set(asset_map))
+        raise ReleaseError("候选 Release 缺少资产: %s" % ", ".join(missing))
+
+    tag_ref = find_exact_tag_ref(details["tag"], refs_payload)
+    if tag_ref is not None:
+        target_obj = tag_ref.get("object")
+        if not isinstance(target_obj, dict):
+            raise ReleaseError("标签引用格式异常")
+        if target_obj.get("type") != "commit":
+            raise ReleaseError(
+                "标签未直接指向提交（仅支持轻量标签）: %s" % target_obj.get("type")
+            )
+        if target_obj.get("sha") != sha:
+            raise ReleaseError("标签指向的提交与经批准提交不一致")
+
+    return {
+        "action": "promote",
+        "tag": details["tag"],
+        "commit_sha": sha,
+        "approved_sha256": approved,
+        "version": details["version"],
+        "prerelease": details["prerelease"],
+        "zip_name": details["zip_name"],
+        "sha_name": details["sha_name"],
+        "release_id": release_id,
+        "assets": {
+            details["zip_name"]: asset_map[details["zip_name"]],
+            details["sha_name"]: asset_map[details["sha_name"]],
+        },
+    }
+
+
+def compare_decisions(expected, current):
+    if not isinstance(expected, dict) or not isinstance(current, dict):
+        raise ReleaseError("发布前校验结果格式异常")
+    keys = (
+        "action",
+        "tag",
+        "commit_sha",
+        "approved_sha256",
+        "version",
+        "prerelease",
+        "zip_name",
+        "sha_name",
+        "release_id",
+        "assets",
+    )
+    for key in keys:
+        if expected.get(key) != current.get(key):
+            raise ReleaseError("发布前状态已变化，已停止: %s 不一致" % key)
+
+
+def verify_published_response(expected, response):
+    if not isinstance(expected, dict) or not isinstance(response, dict):
+        raise ReleaseError("发布响应格式异常")
+    if response.get("id") != expected.get("release_id"):
+        raise ReleaseError("发布响应中的 Release id 与候选不一致")
+    if response.get("draft") is not False:
+        raise ReleaseError("Release 未成功发布（仍为草稿）")
+    if response.get("tag_name") != expected.get("tag"):
+        raise ReleaseError("发布响应中的 tag 与经批准 tag 不一致")
+    if response.get("target_commitish") != expected.get("commit_sha"):
+        raise ReleaseError("发布响应中的目标提交与经批准提交不一致")
+    prerelease = response.get("prerelease")
+    if not isinstance(prerelease, bool) or prerelease != expected.get("prerelease"):
+        raise ReleaseError("发布响应中的预发布标记与预期不一致")
+    assets = response.get("assets")
+    if not isinstance(assets, list):
+        raise ReleaseError("发布响应资产列表异常")
+    mapping = {}
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ReleaseError("发布响应资产格式异常")
+        name = asset.get("name")
+        asset_id = _positive_int(asset.get("id"))
+        if not isinstance(name, str) or asset_id is None or name in mapping:
+            raise ReleaseError("发布响应资产格式异常")
+        mapping[name] = asset_id
+    if mapping != expected.get("assets"):
+        raise ReleaseError("发布响应中的资产与候选不一致")
+
+
 def _write_json(path, payload):
     if not path:
         return
@@ -492,6 +651,73 @@ def cmd_build_notes(args):
     })
 
 
+def cmd_publish_inputs(args):
+    details = tag_details(args.tag)
+    sha = normalize_commit_sha(args.commit_sha)
+    digest = normalize_sha256(args.sha256)
+    _write_github_output(
+        args.github_output,
+        {"tag": details["tag"], "sha": sha, "sha256": digest},
+    )
+    _emit({
+        "ok": True,
+        "tag": details["tag"],
+        "sha": sha,
+        "sha256": digest,
+    })
+
+
+def cmd_validate_publish(args):
+    decision = validate_publish_request(
+        args.tag,
+        args.commit_sha,
+        args.sha256,
+        _load_json(args.releases_json, "releases"),
+        _load_json(args.refs_json, "tag refs"),
+        args.repo,
+        args.main_ref,
+        args.dispatch_ref,
+    )
+    _write_json(args.output, decision)
+    _write_github_output(
+        args.github_output,
+        {
+            "tag": decision["tag"],
+            "commit_sha": decision["commit_sha"],
+            "sha256": decision["approved_sha256"],
+            "version": decision["version"],
+            "prerelease": decision["prerelease"],
+            "zip_name": decision["zip_name"],
+            "sha_name": decision["sha_name"],
+            "release_id": decision["release_id"],
+            "zip_asset_id": decision["assets"][decision["zip_name"]],
+            "sha_asset_id": decision["assets"][decision["sha_name"]],
+        },
+    )
+    _emit(decision)
+
+
+def cmd_verify_assets(args):
+    result = verify_dist_assets(args.tag, args.dir, args.approved_sha256)
+    _emit({"ok": True, "digest": result["digest"], "zip_name": result["zip_name"]})
+
+
+def cmd_compare_decisions(args):
+    compare_decisions(
+        _load_json(args.expected, "预期发布校验结果"),
+        _load_json(args.current, "当前发布校验结果"),
+    )
+    _emit({"ok": True})
+
+
+def cmd_verify_published(args):
+    verify_published_response(
+        _load_json(args.expected, "预期发布校验结果"),
+        _load_json(args.response, "发布响应"),
+    )
+    _emit({"ok": True})
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Wane 手动发布流程辅助脚本")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -528,6 +754,42 @@ def build_parser():
     sub.add_argument("--dir", required=True)
     sub.add_argument("--output", required=True)
     sub.set_defaults(func=cmd_build_notes)
+
+    sub = subparsers.add_parser("publish-inputs")
+    sub.add_argument("--tag", required=True)
+    sub.add_argument("--commit-sha", required=True)
+    sub.add_argument("--sha256", required=True)
+    sub.add_argument("--github-output")
+    sub.set_defaults(func=cmd_publish_inputs)
+
+    sub = subparsers.add_parser("validate-publish")
+    sub.add_argument("--tag", required=True)
+    sub.add_argument("--commit-sha", required=True)
+    sub.add_argument("--sha256", required=True)
+    sub.add_argument("--releases-json", required=True)
+    sub.add_argument("--refs-json", required=True)
+    sub.add_argument("--repo", required=True)
+    sub.add_argument("--main-ref", required=True)
+    sub.add_argument("--dispatch-ref", required=True)
+    sub.add_argument("--output")
+    sub.add_argument("--github-output")
+    sub.set_defaults(func=cmd_validate_publish)
+
+    sub = subparsers.add_parser("verify-assets")
+    sub.add_argument("--tag", required=True)
+    sub.add_argument("--dir", required=True)
+    sub.add_argument("--approved-sha256")
+    sub.set_defaults(func=cmd_verify_assets)
+
+    sub = subparsers.add_parser("compare-decisions")
+    sub.add_argument("--expected", required=True)
+    sub.add_argument("--current", required=True)
+    sub.set_defaults(func=cmd_compare_decisions)
+
+    sub = subparsers.add_parser("verify-published")
+    sub.add_argument("--expected", required=True)
+    sub.add_argument("--response", required=True)
+    sub.set_defaults(func=cmd_verify_published)
 
     return parser
 
