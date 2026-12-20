@@ -1,11 +1,13 @@
 name: CI
 
-# push：任意分支（含 PR 分支本身）每次推送都跑。
+# push：任意分支（含 PR 分支本身）每次推送都跑；标签推送不触发。
 # pull_request：目标为 main 的 PR（含同步更新）再跑一次。
 # ubuntu：Python / shell / 原生结构检查。
 # macos：真实编译 Swift、运行 Swift 自测与 Python 自测。
 on:
   push:
+    branches:
+      - "**"
   pull_request:
     branches:
       - main

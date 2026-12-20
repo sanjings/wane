@@ -1,74 +1,180 @@
-name: Release
+name: Release Candidate
 
-# 版本 tag（v*）推送到 GitHub 时，在 macOS 上打出与 native/package.sh 相同的 zip，
-# 并挂到同名 Release。应用默认只提示新版本；自动替换在设置里另开，且要用户确认。
-# 日常 push / PR 仍走 ci.yml（ubuntu 检查 + macOS 真实编译与自测）。
+# 手动构建候选 Release：只接受 workflow_dispatch。
+# 标签 push 不再触发构建或发布。指定 main 上的完整提交 SHA 与版本 tag 后，
+# 校验版本元数据、提交归属、两项 CI 检查和重名标签/Release，
+# 从该提交打包 zip 与 .sha256，并创建未公开的 Draft Release。
+# 正式发布由独立的 release-publish.yml 人工触发。
 
 on:
-  push:
-    tags:
-      - "v[0-9]*"
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "main 上的完整 40 位提交 SHA"
+        required: true
+        type: string
+      tag:
+        description: "版本 tag（如 v0.4.3），需与 native/Info.plist 版本一致"
+        required: true
+        type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  macos-app:
-    name: Build and upload macOS zip
-    runs-on: macos-latest
+  validate:
+    name: Validate build request
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
+      sha: ${{ steps.inputs.outputs.sha }}
+      version: ${{ steps.validate.outputs.version }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
     steps:
-      - name: Checkout
+      - name: Checkout main
         uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate input format
+        id: inputs
+        env:
+          RAW_TAG: ${{ inputs.tag }}
+          RAW_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py build-inputs \
+            --tag "$RAW_TAG" \
+            --commit-sha "$RAW_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Fetch CI checks and release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.inputs.outputs.tag }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-build"
+          gh api --paginate --slurp "repos/${REPO}/commits/${SHA}/check-runs?per_page=100" \
+            > "$RUNNER_TEMP/release-build/checks.json"
+          gh api --paginate --slurp "repos/${REPO}/git/refs/tags?per_page=100" \
+            > "$RUNNER_TEMP/release-build/refs.json"
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" \
+            > "$RUNNER_TEMP/release-build/releases.json"
+          git show "${SHA}:native/Info.plist" > "$RUNNER_TEMP/release-build/Info.plist"
+
+      - name: Validate build request
+        id: validate
+        env:
+          TAG: ${{ steps.inputs.outputs.tag }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py validate-build \
+            --tag "$TAG" \
+            --commit-sha "$SHA" \
+            --plist "$RUNNER_TEMP/release-build/Info.plist" \
+            --checks-json "$RUNNER_TEMP/release-build/checks.json" \
+            --refs-json "$RUNNER_TEMP/release-build/refs.json" \
+            --releases-json "$RUNNER_TEMP/release-build/releases.json" \
+            --repo . \
+            --main-ref HEAD \
+            --dispatch-ref "$DISPATCH_REF" \
+            --github-output "$GITHUB_OUTPUT"
+
+  candidate:
+    name: Build candidate Draft Release
+    needs: validate
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checkout matches validated commit
+        env:
+          SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          if [[ "$actual" != "$SHA" ]]; then
+            echo "checkout 提交 $actual 与校验提交 $SHA 不一致" >&2
+            exit 1
+          fi
 
       - name: Toolchain
         run: swiftc --version
 
       - name: Package
         env:
-          APP_VERSION: ${{ github.ref_name }}
+          APP_VERSION: ${{ needs.validate.outputs.tag }}
         run: bash native/package.sh
 
-      - name: Upload to Release
+      - name: Re-check collisions before creating draft
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="$GITHUB_REF_NAME"
-          shopt -s nullglob
-          files=(dist/*.zip dist/*.zip.sha256)
-          if [[ ${#files[@]} -eq 0 ]]; then
-            echo "dist/ 里没有 zip" >&2
+          mkdir -p "$RUNNER_TEMP/release-build"
+          gh api --paginate --slurp "repos/${REPO}/git/refs/tags?per_page=100" \
+            > "$RUNNER_TEMP/release-build/refs.json"
+          gh api --paginate --slurp "repos/${REPO}/releases?per_page=100" \
+            > "$RUNNER_TEMP/release-build/releases.json"
+          python3 lib/release_workflow.py check-build-collisions \
+            --tag "$TAG" \
+            --refs-json "$RUNNER_TEMP/release-build/refs.json" \
+            --releases-json "$RUNNER_TEMP/release-build/releases.json"
+
+      - name: Verify artifacts and write release notes
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 lib/release_workflow.py build-notes \
+            --tag "$TAG" \
+            --commit-sha "$SHA" \
+            --dir dist \
+            --output "$RUNNER_TEMP/release-build/notes.md"
+
+      - name: Create Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SHA: ${{ needs.validate.outputs.sha }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ZIP="dist/Wane-${TAG#v}-macos.zip"
+          SHAFILE="${ZIP}.sha256"
+          if [[ ! -f "$ZIP" || ! -f "$SHAFILE" ]]; then
+            echo "缺少候选产物: $ZIP" >&2
             exit 1
           fi
-          ls -lh "${files[@]}"
-
-          # tag 推送有时比 Release 记录稍早可见。已有 Release（含草稿）只补产物。
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            sleep 5
+          args=(release create "$TAG" "$ZIP" "$SHAFILE" \
+            --draft \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-build/notes.md" \
+            --target "$SHA")
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease --latest=false)
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在，上传产物"
-            gh release upload "$TAG" "${files[@]}" --clobber
-            exit 0
-          fi
-
-          notes="$(mktemp)"
-          cat > "$notes" <<'EOF'
-          预编译的 macOS 菜单栏应用（ad-hoc 签名）。zip 内是 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json`。请整份解压后打开 .app。
-
-          Gatekeeper 会拦截从浏览器下载的 ad-hoc 应用。解压后在该目录执行 `xattr -dr com.apple.quarantine .`，再打开。细节见仓库 README「从 Release 安装」。
-
-          校验：Release 里的 `.zip.sha256` 是 `shasum -a 256` 的结果。
-
-          应用会在菜单里提示更新的正式 Release。默认点一下打开 Release 页面，不下载。设置里打开「允许立即安装新版本」后，可以校验 zip 并在确认后替换当前解压目录。
-          EOF
-
-          args=(release create "$TAG" "${files[@]}" --title "$TAG" --notes-file "$notes" --target "$GITHUB_SHA")
-          case "$TAG" in
-            *-*) args+=(--prerelease --latest=false) ;;
-          esac
           gh "${args[@]}"
