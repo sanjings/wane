@@ -91,7 +91,7 @@ zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/re
 
 配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机没有 Codex 会话时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
 
-要求：macOS 12 或更新，以及本机有 `/usr/bin/python3`（安装 Xcode 命令行工具后就有）。`release.yml` 在 `macos-latest` 上打出来的是 **arm64** 可执行文件。Intel Mac 跑不了这个包，请按下面的「快速开始」在本机编译。
+要求：macOS 12 或更新，以及本机有 `/usr/bin/python3`（安装 Xcode 命令行工具后就有）。手动构建工作流 `release.yml` 在 `macos-latest` 上打出来的是 **arm64** 可执行文件。Intel Mac 跑不了这个包，请按下面的「快速开始」在本机编译。
 
 打开 Wane 之后，菜单栏程序会在后台询问 GitHub 有没有比当前构建更新的正式 Release（预发布和草稿不算）。启动时问一次，之后每 6 小时再问一次。有的话，下拉菜单顶部多一行「发现新版本 … · 打开 Release」，点一下用浏览器打开该 Release 页面。这是默认行为：不下载，也不替换正在运行的 `.app`。离线、被限流或返回异常时不显示这一行，额度刷新照常进行。
 
@@ -636,15 +636,19 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `ubuntu-latest` 和 `macos-latest` 两个 runner 上跑。`push` 到任意分支，以及目标为 `main` 的 `pull_request`，都会触发这两个任务。
 
 - `ubuntu-latest`：Python 编译检查（`py_compile`）、shell 语法检查（`bash -n`），以及 macOS 应用源文件和 `Info.plist` 的结构检查。
-- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`AutoStart`、`QuotaBarView`）和 `lib/release_check.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
+- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`AutoStart`、`QuotaBarView`）和 `lib/release_check.py`、`lib/release_workflow_test.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
 
-打版本 tag 时另有一条流水线：[`.github/workflows/release.yml`](.github/workflows/release.yml) 在 `macos-latest` 上执行 `bash native/package.sh`，把 zip 挂到同名 Release。它不替代上面的 CI 检查。
+发布拆成两条仅支持手动触发的工作流：[`.github/workflows/release.yml`](.github/workflows/release.yml) 负责构建候选 Draft Release，[`.github/workflows/release-publish.yml`](.github/workflows/release-publish.yml) 负责在人工审批后晋升正式 Release。它们不替代上面的 CI 检查；推送版本 tag 不会触发构建或发布。
 
 ---
 
 ## 发布
 
-维护者在合并后的 `main` 上推送版本 tag 后，`release.yml` 会构建 zip。tag 形如 `v0.4.1`。带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布。Release 已经存在（含草稿）时，工作流只上传产物。
+发布分为手动构建候选和独立手动发布两步。两条工作流都只支持 `workflow_dispatch`，推送标签不会自动构建、覆盖或发布 Release。
+
+构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.4.1`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
+
+工作流会校验提交在 `main` 历史中、两项 CI 检查在该提交成功、`native/Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion` 与 tag 版本一致，以及同名标签或 Release（含 Draft）不存在。通过后从指定提交执行 `bash native/package.sh`，生成 zip 与 `.sha256`，创建绑定该提交的未公开 Draft Release。它不推送标签，也不覆盖已有标签或 Release；重复触发同名标签会被拒绝。
 
 本地打出同一个 zip：
 
@@ -655,24 +659,11 @@ APP_VERSION=0.4.1 bash native/package.sh
 
 `package.sh` 把 `.app` 写到临时目录，不覆盖 `native/Wane.app`。日常改完 Swift 仍用 `bash native/build.sh`。
 
-打新的正式版时，在合并后的 `main` 上打 tag。例如 `v0.4.1`：
+发布晋升：核对候选 Draft Release 里的 zip 与 `.sha256` 后，在 GitHub Actions 手动运行 `Publish Release`（`.github/workflows/release-publish.yml`），输入同一 `tag`、经批准的完整 `commit_sha` 与候选 zip 的 `sha256`。该作业使用 `release` 环境，建议在仓库 Settings → Environments 中为它配置必需审批人。
 
-```bash
-git checkout main
-git pull origin main
-git tag v0.4.1
-git push origin v0.4.1
-```
+工作流会再次校验提交仍在 `main`、Draft Release 绑定的提交与经批准提交一致、同名 Release 仍是未发布草稿、标签（若已存在）指向经批准提交、候选资产只有 zip 与 `.sha256` 且摘要一致并与经批准的 `sha256` 匹配。复核通过后用 GitHub API 原样把该 Draft 改为正式 Release，不重新打包、不重新上传或覆盖资产；如果发现 Release 已发布、资产/摘要/标签归属不一致或发布前状态变化，会立即停止。重复触发已发布版本会在校验阶段被拒绝。
 
-`release.yml` 由这次 tag 推送启动。
-
-已有同名 Release 时，也可以在本地打包后补传：
-
-```bash
-gh release upload v0.4.1 dist/Wane-0.4.1-macos.zip dist/Wane-0.4.1-macos.zip.sha256 --clobber
-```
-
-这条流水线只上传 zip。应用默认只打开 Release 页面；「允许立即安装」打开并且你确认之后，才会替换当前解压目录。
+这条流程只创建和发布候选 Release。应用默认只打开 Release 页面；「允许立即安装」打开并且你确认之后，才会替换当前解压目录。
 
 ---
 
