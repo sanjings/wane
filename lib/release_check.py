@@ -65,6 +65,7 @@ _PRESERVE = {"config.json", "cache"}
 # fresh 凭据只能证明本次安装，无法证明此前没有安装，不被信任。
 INSTALL_RECEIPT_NAME = ".wane-install-receipt.json"
 INSTALL_RECEIPT_VERSION = 2
+RECOVERY_NOTE_SUFFIX = "-更新失败-恢复说明.txt"
 _MACHO = (
     b"\xfe\xed\xfa\xcf",
     b"\xcf\xfa\xed\xfe",
@@ -543,6 +544,56 @@ def write_install_receipt(install, kind):
         raise
 
 
+def recovery_note_path(install):
+    install = os.path.realpath(install)
+    parent = os.path.dirname(install)
+    name = os.path.basename(install) or "Wane"
+    name += RECOVERY_NOTE_SUFFIX
+    if parent and parent != install:
+        return os.path.join(parent, name)
+    return os.path.join(install, name)
+
+
+def _write_recovery_note(install, backup, entries, failures, reason):
+    existing = [name for kind, name in entries if kind == "existing"]
+    added = [name for kind, name in entries if kind == "new"]
+    lines = [
+        "Wane 自动更新失败恢复说明",
+        "回退不完整，原应用可能已缺失或处于部分写入状态，请勿依赖重启当前应用。",
+        "",
+        "安装目录：%s" % install,
+        "备份目录：%s" % backup,
+        "失败原因：%s" % reason,
+        "回退失败：%s" % "；".join(failures),
+        "",
+        "本次更新涉及的原文件（若安装目录仍缺失，可从备份移回）：%s"
+        % ("、".join(existing) if existing else "无"),
+        "本次新增或部分写入的项（若仍存在，恢复前需移除或改名）：%s"
+        % ("、".join(added) if added else "无"),
+        "原有 config.json 和 cache 未移动，仍保留在安装目录中。",
+        "",
+        "手动恢复步骤：",
+        "1. 退出所有正在运行的 Wane。",
+        "2. 打开安装目录，移除或改名本次更新留下的部分文件。",
+        "3. 将备份目录中对应的原有文件移回安装目录的同名位置。",
+        "4. 确认 Wane.app 能正常打开后，再删除备份目录。",
+        "备份目录中的原有文件可先复制到其他位置复核，移回前不要删除唯一备份。",
+    ]
+    primary = recovery_note_path(install)
+    candidates = [primary]
+    fallback = os.path.join(install, os.path.basename(primary))
+    if fallback != primary:
+        candidates.append(fallback)
+    for path in candidates:
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(lines) + "\n")
+            return path
+        except OSError:
+            continue
+    return None
+
+
 def apply_update(install, staged):
     """用已校验的目录替换安装内容。config.json 和 cache 保持原文件。"""
     install = os.path.realpath(install)
@@ -600,10 +651,16 @@ def apply_update(install, staged):
                 if isinstance(exc, UpdateError)
                 else "%s: %s" % (type(exc).__name__, exc)
             )
-            raise UpdateError(
+            note = _write_recovery_note(install, backup, entries, failures, reason)
+            message = (
                 "替换安装文件失败，回退不完整；备份保留在 %s。失败原因：%s；回退失败：%s"
                 % (backup, reason, "；".join(failures))
-            ) from exc
+            )
+            if note:
+                message += "；恢复说明已保存到 %s" % note
+            error = UpdateError(message)
+            error.rollback_incomplete = True
+            raise error from exc
         shutil.rmtree(backup, ignore_errors=True)
         if isinstance(exc, UpdateError):
             raise
@@ -726,7 +783,7 @@ def apply_cli(argv):
         apply_update(install, staged)
     except UpdateError as exc:
         sys.stderr.write(str(exc) + "\n")
-        if relaunch:
+        if relaunch and not getattr(exc, "rollback_incomplete", False):
             relaunch_app(install)
         return 1
     if relaunch:
@@ -1445,6 +1502,28 @@ def _test_apply_rollback(expect):
                 and open(saved_binary, "rb").read() == b"old-binary",
                 "incomplete rollback backup remains recoverable",
             )
+            note_path = recovery_note_path(install)
+            expect(
+                os.path.isfile(note_path),
+                "incomplete rollback saves recovery note: %s" % note_path,
+            )
+            expect(
+                os.path.dirname(os.path.realpath(note_path))
+                == os.path.dirname(os.path.realpath(install))
+                and not os.path.realpath(note_path).startswith(
+                    os.path.realpath(install) + os.sep
+                ),
+                "recovery note is outside the damaged install directory",
+            )
+            expect(note_path in message, "incomplete rollback reports recovery note path")
+            if os.path.isfile(note_path):
+                note = open(note_path, encoding="utf-8").read()
+                expect(backup_path in note, "recovery note contains exact backup path: %s" % note)
+                expect(os.path.realpath(install) in note, "recovery note contains install path")
+                expect("回退不完整" in note, "recovery note explains incomplete rollback")
+                expect("copytree boom" in note, "recovery note contains original failure")
+                expect("restore rmtree boom" in note, "recovery note contains rollback failure")
+                expect("手动恢复步骤" in note, "recovery note contains manual recovery steps")
             real_rmtree(backup_path, ignore_errors=True)
 
         install, staged = fixture("cli-incomplete")
@@ -1477,6 +1556,69 @@ def _test_apply_rollback(expect):
         if retained:
             backup_path = os.path.realpath(retained[0])
             expect(backup_path in stderr.getvalue(), "apply_cli reports backup path: %r" % (stderr.getvalue(),))
+            note_path = recovery_note_path(install)
+            expect(
+                os.path.isfile(note_path) and backup_path in open(note_path, encoding="utf-8").read(),
+                "apply_cli saves recovery note with backup path",
+            )
+            real_rmtree(backup_path, ignore_errors=True)
+
+        install, staged = fixture("background-incomplete")
+
+        def fail_bg_copy(src, dst, *args, **kwargs):
+            os.makedirs(dst)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("copytree background boom")
+
+        def fail_bg_restore(path, *args, **kwargs):
+            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
+                raise OSError("restore background boom")
+            return real_rmtree(path, *args, **kwargs)
+
+        saved_detach = globals()["detach"]
+        saved_wait = globals()["wait_until_dead"]
+        saved_relaunch = globals()["relaunch_app"]
+        saved_stderr = sys.stderr
+        relaunched = []
+
+        def discard_stderr():
+            sys.stderr = io.StringIO()
+
+        def record_relaunch(path):
+            relaunched.append(path)
+
+        shutil.copytree = fail_bg_copy
+        shutil.rmtree = fail_bg_restore
+        globals()["detach"] = discard_stderr
+        globals()["wait_until_dead"] = lambda pid, timeout: True
+        globals()["relaunch_app"] = record_relaunch
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
+        finally:
+            sys.stderr = saved_stderr
+            globals()["detach"] = saved_detach
+            globals()["wait_until_dead"] = saved_wait
+            globals()["relaunch_app"] = saved_relaunch
+            shutil.copytree = saved_copytree
+            shutil.rmtree = saved_rmtree
+        expect(code == 1, "background apply fails on incomplete rollback, got %r" % (code,))
+        expect(stderr.getvalue() == "", "background stderr is discarded: %r" % (stderr.getvalue(),))
+        expect(not relaunched, "incomplete rollback does not relaunch the damaged app: %r" % (relaunched,))
+        retained = backups()
+        expect(len(retained) == 1, "background keeps backup on incomplete rollback, got %r" % (retained,))
+        if retained:
+            backup_path = os.path.realpath(retained[0])
+            note_path = recovery_note_path(install)
+            expect(os.path.isfile(note_path), "background saves recovery note: %s" % note_path)
+            if os.path.isfile(note_path):
+                note = open(note_path, encoding="utf-8").read()
+                expect(backup_path in note, "background recovery note contains exact backup path")
+                expect("copytree background boom" in note, "background recovery note contains original failure")
+                expect("restore background boom" in note, "background recovery note contains rollback failure")
+                expect("回退不完整" in note, "background recovery note explains incomplete rollback")
             real_rmtree(backup_path, ignore_errors=True)
     finally:
         shutil.copytree = real_copytree
