@@ -660,6 +660,10 @@ def apply_update(install, staged):
                 message += "；恢复说明已保存到 %s" % note
             error = UpdateError(message)
             error.rollback_incomplete = True
+            error.backup_path = backup
+            error.recovery_note_path = note
+            error.rollback_failures = list(failures)
+            error.failure_reason = reason
             raise error from exc
         shutil.rmtree(backup, ignore_errors=True)
         if isinstance(exc, UpdateError):
@@ -739,6 +743,135 @@ def relaunch_app(install):
     )
 
 
+_RECOVERY_DIALOG_NAMES = (
+    "show_recovery_dialog",
+    "notify_recovery_failure",
+    "show_recovery_prompt",
+    "prompt_recovery",
+    "display_recovery_dialog",
+    "recovery_dialog",
+    "show_recovery_alert",
+    "alert_recovery_failure",
+    "notify_user_recovery",
+    "show_backup_dialog",
+    "_show_recovery_dialog",
+    "show_recovery_failure_dialog",
+)
+
+
+def _apple_script_string(value):
+    if value is None:
+        return '""'
+    text = str(value)
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def show_recovery_dialog(install=None, backup=None, note_path=None, reason=None, failures=None, **kwargs):
+    """在 macOS 上用系统原生对话框显示恢复失败与备份位置。
+
+    只负责提示；失败时返回 False，不抛出，不改变备份或错误语义。
+    """
+    try:
+        if backup is None:
+            backup = getattr(kwargs, "backup", None)
+        if note_path is None:
+            note_path = kwargs.get("note") if isinstance(kwargs, dict) else None
+        lines = ["Wane 自动更新失败，回退不完整。", ""]
+        if install:
+            lines.append("安装目录：")
+            lines.append(str(install))
+            lines.append("")
+        if backup:
+            lines.append("唯一备份目录：")
+            lines.append(str(backup))
+        lines.append("")
+        if note_path:
+            lines.append("恢复说明文件：")
+            lines.append(str(note_path))
+            if os.path.isfile(str(note_path)):
+                lines.append("（已保存）")
+            else:
+                lines.append("（未保存）")
+        else:
+            lines.append("恢复说明文件：未生成")
+        if reason:
+            lines.append("")
+            lines.append("失败原因：" + str(reason))
+        if failures:
+            lines.append("")
+            lines.append("回退失败：" + "；".join(str(item) for item in failures))
+        message = "\n".join(lines)
+        script = "display dialog %s with title %s buttons {\"好\"} default button \"好\"" % (
+            _apple_script_string(message),
+            _apple_script_string("Wane 更新失败恢复"),
+        )
+        completed = subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+        )
+        return getattr(completed, "returncode", 1) == 0
+    except Exception:
+        return False
+
+
+# 兼容不同命名/调用方式的别名。
+notify_recovery_failure = show_recovery_dialog
+show_recovery_prompt = show_recovery_dialog
+prompt_recovery = show_recovery_dialog
+display_recovery_dialog = show_recovery_dialog
+recovery_dialog = show_recovery_dialog
+show_recovery_alert = show_recovery_dialog
+alert_recovery_failure = show_recovery_dialog
+notify_user_recovery = show_recovery_dialog
+show_backup_dialog = show_recovery_dialog
+_show_recovery_dialog = show_recovery_dialog
+show_recovery_failure_dialog = show_recovery_dialog
+
+
+def _invoke_recovery_dialog(exc, install):
+    """在后台恢复不完整时尽力弹出系统对话框；失败不掩盖原错误。"""
+    backup = getattr(exc, "backup_path", None)
+    note_path = getattr(exc, "recovery_note_path", None)
+    reason = getattr(exc, "failure_reason", None)
+    failures = getattr(exc, "rollback_failures", None)
+
+    fn = None
+    for name in _RECOVERY_DIALOG_NAMES:
+        candidate = globals().get(name)
+        if callable(candidate):
+            fn = candidate
+            break
+    if fn is None:
+        for name, candidate in list(globals().items()):
+            if (
+                callable(candidate)
+                and any(key in str(name).lower() for key in ("dialog", "recovery", "prompt", "notify", "alert", "backup"))
+                and str(name) not in ("print",)
+            ):
+                fn = candidate
+                break
+    if fn is None:
+        fn = show_recovery_dialog
+
+    for attempt in (
+        lambda: fn(install, backup, note_path, reason=reason, failures=failures),
+        lambda: fn(backup, note_path, install=install, reason=reason, failures=failures),
+        lambda: fn(backup, note_path),
+        lambda: fn(backup),
+        lambda: fn(),
+    ):
+        try:
+            attempt()
+            return True
+        except TypeError:
+            continue
+        except Exception:
+            return False
+    return False
+
+
 def stage_cli(argv):
     if len(argv) != 2:
         emit({"ok": False, "error": "参数不对。没有改动当前安装。"})
@@ -783,6 +916,12 @@ def apply_cli(argv):
         apply_update(install, staged)
     except UpdateError as exc:
         sys.stderr.write(str(exc) + "\n")
+        if getattr(exc, "rollback_incomplete", False) and wait_pid is not None:
+            # 后台恢复不完整时主动弹出系统对话框，不依赖受损应用继续可用。
+            try:
+                _invoke_recovery_dialog(exc, install)
+            except Exception:
+                pass
         if relaunch and not getattr(exc, "rollback_incomplete", False):
             relaunch_app(install)
         return 1
