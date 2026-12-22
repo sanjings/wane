@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 | 参数 | 环境变量 | 说明 |
 |---|---|---|
 | `--install-dir DIR` | `WANE_INSTALL_DIR` | 安装目录，默认 `~/Applications/Wane` |
-| `--version VERSION` | `WANE_VERSION` | 指定正式版本，如 `0.4.1` 或 `v0.4.1`；默认最新正式 Release |
+| `--version VERSION` | `WANE_VERSION` | 指定正式版本，如 `0.4.3` 或 `v0.4.3`；默认最新正式 Release |
 | `--zip FILE` | `WANE_ZIP` | 使用本地 zip 替代在线下载，默认找同名 `.sha256` |
 | `--sha256 FILE` | `WANE_SHA256` | 指定本地校验文件，配合 `--zip` 使用 |
 | `--no-open` | `WANE_NO_OPEN=1` | 安装后不自动打开 `Wane.app` |
@@ -68,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --install-dir "$HOME/Applications/Wane"
-curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --zip ./Wane-0.4.1-macos.zip
+curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --zip ./Wane-0.4.3-macos.zip
 ```
 
 ### 手动安装（备选）
@@ -78,7 +78,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json`，还有 `INSTALL.txt`。菜单栏程序负责显示和系统通知，取数仍由这些脚本完成。`lib/notify.py` 决定这一轮要不要发额度预警。`lib/release_check.py` 用来询问有没有新版本；设置里打开「允许立即安装」后，也用它下载并校验安装包。按下面的顺序安装即可；zip 里的 `INSTALL.txt` 是同一套说明的短版。
 
 1. **下载 zip**。在上面的 Release 页面下载 `Wane-<版本>-macos.zip`。同页的 `.sha256` 是 `shasum -a 256` 的结果，用来核对文件，可以不做。
-2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.4.1-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
+2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.4.3-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
 3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套安装位置与打开方式：实际路径、Gatekeeper、菜单栏无 Dock、配置文件，以及开机自启加哪一份。
 4. **去掉隔离属性**。这个包是 `codesign --sign -` 的 ad-hoc 签名，没有 Apple Developer ID，也没有公证。从浏览器下载后 Gatekeeper 会拦截，常见提示是「无法验证开发者」或「已损坏」。在解压目录打开「终端」，执行：
 
@@ -646,15 +646,15 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 
 发布分为手动构建候选和独立手动发布两步。两条工作流都只支持 `workflow_dispatch`，推送标签不会自动构建、覆盖或发布 Release。
 
-构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.4.1`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
+构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.4.3`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
 
 工作流会校验提交在 `main` 历史中、两项 CI 检查在该提交成功、`native/Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion` 与 tag 版本一致，以及同名标签或 Release（含 Draft）不存在。通过后从指定提交执行 `bash native/package.sh`，生成 zip 与 `.sha256`，创建绑定该提交的未公开 Draft Release。它不推送标签，也不覆盖已有标签或 Release；重复触发同名标签会被拒绝。
 
 本地打出同一个 zip：
 
 ```bash
-APP_VERSION=0.4.1 bash native/package.sh
-# 产物：dist/Wane-0.4.1-macos.zip 与同名的 .sha256
+APP_VERSION=0.4.3 bash native/package.sh
+# 产物：dist/Wane-0.4.3-macos.zip 与同名的 .sha256
 ```
 
 `package.sh` 把 `.app` 写到临时目录，不覆盖 `native/Wane.app`。日常改完 Swift 仍用 `bash native/build.sh`。
