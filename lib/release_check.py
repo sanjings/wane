@@ -65,6 +65,7 @@ _PRESERVE = {"config.json", "cache"}
 # fresh 凭据只能证明本次安装，无法证明此前没有安装，不被信任。
 INSTALL_RECEIPT_NAME = ".wane-install-receipt.json"
 INSTALL_RECEIPT_VERSION = 2
+RECOVERY_NOTE_SUFFIX = "-更新失败-恢复说明.txt"
 _MACHO = (
     b"\xfe\xed\xfa\xcf",
     b"\xcf\xfa\xed\xfe",
@@ -177,7 +178,7 @@ def release_page(tag):
 
 
 class UpdateError(Exception):
-    """给用户看的一句中文。安装目录还没被改。"""
+    """给用户看的一句中文，说明失败原因和当前安装状态。"""
 
 
 def zip_filename(tag):
@@ -493,17 +494,29 @@ def stage_release(zip_url, sha_url):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _restore(install, backup, moved):
-    for name in reversed(moved):
+def _remove_path(path):
+    if not os.path.lexists(path):
+        return
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+
+def _restore(install, backup, entries):
+    failures = []
+    for kind, name in reversed(entries):
         dst = os.path.join(install, name)
-        if os.path.lexists(dst):
-            if os.path.isdir(dst) and not os.path.islink(dst):
-                shutil.rmtree(dst)
-            else:
-                os.remove(dst)
-        saved = os.path.join(backup, name)
-        if os.path.lexists(saved):
-            shutil.move(saved, dst)
+        try:
+            _remove_path(dst)
+            if kind == "existing":
+                saved = os.path.join(backup, name)
+                if not os.path.lexists(saved):
+                    raise OSError("备份项不存在: %s" % saved)
+                shutil.move(saved, dst)
+        except Exception as exc:
+            failures.append("%s: %s" % (dst, exc))
+    return failures
 
 
 def write_install_receipt(install, kind):
@@ -531,6 +544,56 @@ def write_install_receipt(install, kind):
         raise
 
 
+def recovery_note_path(install):
+    install = os.path.realpath(install)
+    parent = os.path.dirname(install)
+    name = os.path.basename(install) or "Wane"
+    name += RECOVERY_NOTE_SUFFIX
+    if parent and parent != install:
+        return os.path.join(parent, name)
+    return os.path.join(install, name)
+
+
+def _write_recovery_note(install, backup, entries, failures, reason):
+    existing = [name for kind, name in entries if kind == "existing"]
+    added = [name for kind, name in entries if kind == "new"]
+    lines = [
+        "Wane 自动更新失败恢复说明",
+        "回退不完整，原应用可能已缺失或处于部分写入状态，请勿依赖重启当前应用。",
+        "",
+        "安装目录：%s" % install,
+        "备份目录：%s" % backup,
+        "失败原因：%s" % reason,
+        "回退失败：%s" % "；".join(failures),
+        "",
+        "本次更新涉及的原文件（若安装目录仍缺失，可从备份移回）：%s"
+        % ("、".join(existing) if existing else "无"),
+        "本次新增或部分写入的项（若仍存在，恢复前需移除或改名）：%s"
+        % ("、".join(added) if added else "无"),
+        "原有 config.json 和 cache 未移动，仍保留在安装目录中。",
+        "",
+        "手动恢复步骤：",
+        "1. 退出所有正在运行的 Wane。",
+        "2. 打开安装目录，移除或改名本次更新留下的部分文件。",
+        "3. 将备份目录中对应的原有文件移回安装目录的同名位置。",
+        "4. 确认 Wane.app 能正常打开后，再删除备份目录。",
+        "备份目录中的原有文件可先复制到其他位置复核，移回前不要删除唯一备份。",
+    ]
+    primary = recovery_note_path(install)
+    candidates = [primary]
+    fallback = os.path.join(install, os.path.basename(primary))
+    if fallback != primary:
+        candidates.append(fallback)
+    for path in candidates:
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(lines) + "\n")
+            return path
+        except OSError:
+            continue
+    return None
+
+
 def apply_update(install, staged):
     """用已校验的目录替换安装内容。config.json 和 cache 保持原文件。"""
     install = os.path.realpath(install)
@@ -550,8 +613,11 @@ def apply_update(install, staged):
         if name in _PRESERVE or name.startswith("."):
             continue
         names.append(name)
-    backup = tempfile.mkdtemp(prefix="quota-update-backup-")
-    moved = []
+    try:
+        backup = os.path.realpath(tempfile.mkdtemp(prefix="quota-update-backup-"))
+    except OSError as exc:
+        raise UpdateError("准备更新备份失败。没有改动当前安装。") from exc
+    entries = []
     try:
         for name in names:
             src = os.path.join(staged, name)
@@ -560,27 +626,49 @@ def apply_update(install, staged):
             dst = os.path.join(install, name)
             if os.path.lexists(dst):
                 shutil.move(dst, os.path.join(backup, name))
+                entries.append(("existing", name))
+            else:
+                entries.append(("new", name))
             if os.path.isdir(src):
                 shutil.copytree(src, dst, symlinks=True)
             else:
                 shutil.copy2(src, dst)
-            moved.append(name)
         shipped = os.path.join(staged, "config.json")
+        config_path = os.path.join(install, "config.json")
         if (
-            not os.path.exists(os.path.join(install, "config.json"))
+            not os.path.lexists(config_path)
             and os.path.isfile(shipped)
             and not os.path.islink(shipped)
         ):
-            shutil.copy2(shipped, os.path.join(install, "config.json"))
+            entries.append(("new", "config.json"))
+            shutil.copy2(shipped, config_path)
         write_install_receipt(install, "upgrade")
-    except UpdateError:
-        _restore(install, backup, moved)
+    except Exception as exc:
+        failures = _restore(install, backup, entries)
+        if failures:
+            reason = (
+                str(exc)
+                if isinstance(exc, UpdateError)
+                else "%s: %s" % (type(exc).__name__, exc)
+            )
+            note = _write_recovery_note(install, backup, entries, failures, reason)
+            message = (
+                "替换安装文件失败，回退不完整；备份保留在 %s。失败原因：%s；回退失败：%s"
+                % (backup, reason, "；".join(failures))
+            )
+            if note:
+                message += "；恢复说明已保存到 %s" % note
+            error = UpdateError(message)
+            error.rollback_incomplete = True
+            error.backup_path = backup
+            error.recovery_note_path = note
+            error.rollback_failures = list(failures)
+            error.failure_reason = reason
+            raise error from exc
         shutil.rmtree(backup, ignore_errors=True)
-        raise
-    except Exception:
-        _restore(install, backup, moved)
-        shutil.rmtree(backup, ignore_errors=True)
-        raise UpdateError("替换安装文件失败，已恢复原来的文件。")
+        if isinstance(exc, UpdateError):
+            raise
+        raise UpdateError("替换安装文件失败，已恢复原来的文件。") from exc
     else:
         shutil.rmtree(backup, ignore_errors=True)
 
@@ -655,6 +743,70 @@ def relaunch_app(install):
     )
 
 
+_RECOVERY_DIALOG_SCRIPT = (
+    "on run argv\n"
+    "    set dialogText to item 1 of argv\n"
+    "    set dialogTitle to item 2 of argv\n"
+    '    display dialog dialogText with title dialogTitle buttons {"好"} default button "好"\n'
+    "end run\n"
+)
+
+
+def show_recovery_dialog(install, backup, note_path, reason=None, failures=None):
+    """在 macOS 上用系统原生对话框显示恢复失败与备份位置。
+
+    路径和错误文本只通过 argv 传给固定 AppleScript，不拼进脚本。
+    提示失败时返回 False，不抛出，不改变备份或错误语义。
+    """
+    try:
+        lines = ["Wane 自动更新失败，回退不完整。", ""]
+        if install:
+            lines.append("安装目录：")
+            lines.append(str(install))
+            lines.append("")
+        if backup:
+            lines.append("唯一备份目录：")
+            lines.append(str(backup))
+        lines.append("")
+        if note_path:
+            lines.append("恢复说明文件：")
+            lines.append(str(note_path))
+            if os.path.isfile(str(note_path)):
+                lines.append("（已保存）")
+            else:
+                lines.append("（未保存）")
+        else:
+            lines.append("恢复说明文件：未生成")
+        if reason:
+            lines.append("")
+            lines.append("失败原因：" + str(reason))
+        if failures:
+            lines.append("")
+            lines.append("回退失败：" + "；".join(str(item) for item in failures))
+        message = "\n".join(lines)
+        completed = subprocess.run(
+            ["/usr/bin/osascript", "-e", _RECOVERY_DIALOG_SCRIPT, message, "Wane 更新失败恢复"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+        )
+        return getattr(completed, "returncode", 1) == 0
+    except Exception:
+        return False
+
+
+def _invoke_recovery_dialog(exc, install):
+    """后台恢复不完整时调用唯一恢复提示函数。"""
+    backup = getattr(exc, "backup_path", None)
+    note_path = getattr(exc, "recovery_note_path", None)
+    reason = getattr(exc, "failure_reason", None)
+    failures = getattr(exc, "rollback_failures", None)
+    try:
+        return show_recovery_dialog(install, backup, note_path, reason=reason, failures=failures)
+    except Exception:
+        return False
+
+
 def stage_cli(argv):
     if len(argv) != 2:
         emit({"ok": False, "error": "参数不对。没有改动当前安装。"})
@@ -697,8 +849,15 @@ def apply_cli(argv):
             return 1
     try:
         apply_update(install, staged)
-    except UpdateError:
-        if relaunch:
+    except UpdateError as exc:
+        sys.stderr.write(str(exc) + "\n")
+        if getattr(exc, "rollback_incomplete", False) and wait_pid is not None:
+            # 后台恢复不完整时主动弹出系统对话框，不依赖受损应用继续可用。
+            try:
+                _invoke_recovery_dialog(exc, install)
+            except Exception:
+                pass
+        if relaunch and not getattr(exc, "rollback_incomplete", False):
             relaunch_app(install)
         return 1
     if relaunch:
@@ -901,6 +1060,14 @@ def self_test():
     )
 
     _test_update_flow(expect)
+    try:
+        _test_apply_rollback(expect)
+    except Exception as exc:
+        expect(False, "apply rollback tests raised %r" % (exc,))
+    try:
+        _test_recovery_prompt(expect)
+    except Exception as exc:
+        expect(False, "recovery prompt tests raised %r" % (exc,))
 
     if failures:
         for item in failures:
@@ -1157,6 +1324,390 @@ def _test_stage_and_apply(expect):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _test_apply_rollback(expect):
+    import contextlib
+    import io
+
+    root = tempfile.mkdtemp(prefix="quota-rollback-test-")
+    saved_tempdir = tempfile.tempdir
+    tempfile.tempdir = root
+    real_copytree = shutil.copytree
+    real_copy2 = shutil.copy2
+    real_move = shutil.move
+    real_rmtree = shutil.rmtree
+    real_replace = os.replace
+
+    def fixture(label, with_config=True):
+        base = os.path.join(root, label)
+        install = os.path.join(base, "install")
+        staged = os.path.join(base, "staged")
+        os.makedirs(install)
+        _write_release_tree(install, b"old-binary")
+        with open(os.path.join(install, "quota.1m.sh"), "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n# old\n")
+        with open(os.path.join(install, "config.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"keep": true}\n')
+        if not with_config:
+            os.remove(os.path.join(install, "config.json"))
+        cache = os.path.join(install, "cache")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "state.json"), "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        with open(os.path.join(install, "notes.txt"), "w", encoding="utf-8") as handle:
+            handle.write("mine\n")
+        _write_release_tree(staged, b"new-binary")
+        with open(os.path.join(staged, "quota.1m.sh"), "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n# new\n")
+        with open(os.path.join(staged, "INSTALL.txt"), "w", encoding="utf-8") as handle:
+            handle.write("new\n")
+        return install, staged
+
+    def layout(path):
+        dirs = []
+        files = []
+        for current, dirnames, filenames in os.walk(path):
+            for name in dirnames:
+                dirs.append(os.path.relpath(os.path.join(current, name), path))
+            for name in filenames:
+                files.append(os.path.relpath(os.path.join(current, name), path))
+        return sorted(dirs), sorted(files)
+
+    def backups():
+        return [
+            os.path.join(root, name)
+            for name in os.listdir(root)
+            if name.startswith("quota-update-backup-")
+        ]
+
+    def intercepted(install, staged, copytree=None, copy2=None, move=None, rmtree=None, replace=None):
+        patches = []
+        for module, name, replacement in (
+            (shutil, "copytree", copytree),
+            (shutil, "copy2", copy2),
+            (shutil, "move", move),
+            (shutil, "rmtree", rmtree),
+            (os, "replace", replace),
+        ):
+            if replacement is not None:
+                patches.append((module, name, getattr(module, name)))
+                setattr(module, name, replacement)
+        try:
+            try:
+                apply_update(install, staged)
+            except UpdateError as exc:
+                return exc
+            return None
+        finally:
+            for module, name, original in patches:
+                setattr(module, name, original)
+
+    def expect_restored(install, label, with_config=True, receipt=None):
+        dirs, files = layout(install)
+        expected_dirs = [
+            "Wane.app",
+            "Wane.app/Contents",
+            "Wane.app/Contents/MacOS",
+            "cache",
+            "lib",
+        ]
+        expected_files = [
+            "Wane.app/Contents/MacOS/wane",
+            "cache/state.json",
+            "lib/report.py",
+            "notes.txt",
+            "quota.1m.sh",
+        ]
+        if with_config:
+            expected_files.append("config.json")
+        if receipt is not None:
+            expected_files.append(INSTALL_RECEIPT_NAME)
+            expect(
+                open(os.path.join(install, INSTALL_RECEIPT_NAME), encoding="utf-8").read() == receipt,
+                label + ": receipt unchanged",
+            )
+        expect(dirs == expected_dirs, label + ": dirs restored, got %r" % (dirs,))
+        expect(sorted(files) == sorted(expected_files), label + ": files restored, got %r" % (files,))
+        expect(
+            open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read() == b"old-binary",
+            label + ": old binary content",
+        )
+        expect(
+            open(os.path.join(install, "lib", "report.py"), encoding="utf-8").read() == "# old-binary\n",
+            label + ": old lib content",
+        )
+        expect(
+            open(os.path.join(install, "quota.1m.sh"), encoding="utf-8").read() == "#!/bin/sh\n# old\n",
+            label + ": old script content",
+        )
+        expect(
+            open(os.path.join(install, "cache", "state.json"), encoding="utf-8").read() == "{}\n",
+            label + ": cache intact",
+        )
+        expect(
+            open(os.path.join(install, "notes.txt"), encoding="utf-8").read() == "mine\n",
+            label + ": user file intact",
+        )
+        if with_config:
+            expect(
+                open(os.path.join(install, "config.json"), encoding="utf-8").read() == '{"keep": true}\n',
+                label + ": config intact",
+            )
+
+    try:
+        install, staged = fixture("dir-partial")
+
+        def fail_copytree(src, dst, *args, **kwargs):
+            os.makedirs(dst)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("copytree injected")
+
+        exc = intercepted(install, staged, copytree=fail_copytree)
+        expect(
+            exc is not None and "已恢复原来的文件" in str(exc),
+            "dir partial failure reported rollback, got %r" % (exc,),
+        )
+        expect_restored(install, "dir partial")
+        expect(not backups(), "dir partial: backup cleaned")
+
+        install, staged = fixture("file-partial")
+
+        def fail_quota_copy2(src, dst, *args, **kwargs):
+            if dst.endswith("quota.1m.sh"):
+                with open(dst, "w", encoding="utf-8") as handle:
+                    handle.write("partial")
+                raise OSError("copy2 injected")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        exc = intercepted(install, staged, copy2=fail_quota_copy2)
+        expect(exc is not None, "file partial failure raises")
+        expect_restored(install, "file partial")
+        expect(not backups(), "file partial: backup cleaned")
+
+        install, staged = fixture("new-partial")
+
+        def fail_new_copy2(src, dst, *args, **kwargs):
+            if dst.endswith("INSTALL.txt"):
+                with open(dst, "w", encoding="utf-8") as handle:
+                    handle.write("partial")
+                raise OSError("new copy2 injected")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        exc = intercepted(install, staged, copy2=fail_new_copy2)
+        expect(exc is not None, "new file partial failure raises")
+        expect_restored(install, "new partial")
+        expect(not backups(), "new partial: backup cleaned")
+
+        install, staged = fixture("backup-fail")
+
+        def fail_backup_move(src, dst, *args, **kwargs):
+            if "quota-update-backup-" in dst and dst.endswith("quota.1m.sh"):
+                raise OSError("backup move injected")
+            return real_move(src, dst, *args, **kwargs)
+
+        exc = intercepted(install, staged, move=fail_backup_move)
+        expect(exc is not None, "backup failure raises")
+        expect_restored(install, "backup fail")
+        expect(not backups(), "backup fail: backup cleaned")
+
+        install, staged = fixture("config-fail", with_config=False)
+
+        def fail_config_copy2(src, dst, *args, **kwargs):
+            if dst.endswith("config.json"):
+                with open(dst, "w", encoding="utf-8") as handle:
+                    handle.write("partial")
+                raise OSError("config copy injected")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        exc = intercepted(install, staged, copy2=fail_config_copy2)
+        expect(exc is not None, "config backfill failure raises")
+        expect_restored(install, "config fail", with_config=False)
+        expect(not backups(), "config fail: backup cleaned")
+
+        install, staged = fixture("receipt-fail", with_config=False)
+
+        def fail_receipt_replace(src, dst, *args, **kwargs):
+            if dst.endswith(INSTALL_RECEIPT_NAME):
+                raise OSError("receipt replace injected")
+            return real_replace(src, dst, *args, **kwargs)
+
+        exc = intercepted(install, staged, replace=fail_receipt_replace)
+        expect(exc is not None, "receipt failure raises")
+        expect_restored(install, "receipt fail", with_config=False)
+        expect(
+            not os.path.exists(os.path.join(install, INSTALL_RECEIPT_NAME + ".tmp")),
+            "receipt fail: temp receipt cleaned",
+        )
+        expect(not backups(), "receipt fail: backup cleaned")
+
+        install, staged = fixture("receipt-preserve", with_config=True)
+        receipt_path = os.path.join(install, INSTALL_RECEIPT_NAME)
+        receipt_text = '{"version":1,"kind":"existing"}\n'
+        with open(receipt_path, "w", encoding="utf-8") as handle:
+            handle.write(receipt_text)
+        exc = intercepted(install, staged, replace=fail_receipt_replace)
+        expect(exc is not None, "receipt preserve failure raises")
+        expect_restored(install, "receipt preserve", with_config=True, receipt=receipt_text)
+        expect(not backups(), "receipt preserve: backup cleaned")
+
+        install, staged = fixture("restore-incomplete")
+
+        def fail_dir_copy(src, dst, *args, **kwargs):
+            os.makedirs(dst)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("copytree boom")
+
+        def fail_restore_dir(path, *args, **kwargs):
+            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
+                raise OSError("restore rmtree boom")
+            return real_rmtree(path, *args, **kwargs)
+
+        exc = intercepted(install, staged, copytree=fail_dir_copy, rmtree=fail_restore_dir)
+        expect(exc is not None, "incomplete rollback raises")
+        retained = backups()
+        expect(len(retained) == 1, "incomplete rollback keeps backup, got %r" % (retained,))
+        if retained:
+            backup_path = os.path.realpath(retained[0])
+            message = str(exc)
+            expect(backup_path in message, "incomplete rollback reports backup path: %s" % message)
+            expect("copytree boom" in message, "incomplete rollback reports original failure: %s" % message)
+            expect("restore rmtree boom" in message, "incomplete rollback reports restore failure: %s" % message)
+            expect("已恢复原来的文件" not in message, "incomplete rollback does not claim success")
+            saved_binary = os.path.join(backup_path, APP_DIR, "Contents", "MacOS", "wane")
+            expect(
+                os.path.isfile(saved_binary)
+                and open(saved_binary, "rb").read() == b"old-binary",
+                "incomplete rollback backup remains recoverable",
+            )
+            note_path = recovery_note_path(install)
+            expect(
+                os.path.isfile(note_path),
+                "incomplete rollback saves recovery note: %s" % note_path,
+            )
+            expect(
+                os.path.dirname(os.path.realpath(note_path))
+                == os.path.dirname(os.path.realpath(install))
+                and not os.path.realpath(note_path).startswith(
+                    os.path.realpath(install) + os.sep
+                ),
+                "recovery note is outside the damaged install directory",
+            )
+            expect(note_path in message, "incomplete rollback reports recovery note path")
+            if os.path.isfile(note_path):
+                note = open(note_path, encoding="utf-8").read()
+                expect(backup_path in note, "recovery note contains exact backup path: %s" % note)
+                expect(os.path.realpath(install) in note, "recovery note contains install path")
+                expect("回退不完整" in note, "recovery note explains incomplete rollback")
+                expect("copytree boom" in note, "recovery note contains original failure")
+                expect("restore rmtree boom" in note, "recovery note contains rollback failure")
+                expect("手动恢复步骤" in note, "recovery note contains manual recovery steps")
+            real_rmtree(backup_path, ignore_errors=True)
+
+        install, staged = fixture("cli-incomplete")
+
+        def fail_cli_copy(src, dst, *args, **kwargs):
+            os.makedirs(dst)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("copytree cli boom")
+
+        def fail_cli_restore(path, *args, **kwargs):
+            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
+                raise OSError("restore cli boom")
+            return real_rmtree(path, *args, **kwargs)
+
+        saved_copytree = shutil.copytree
+        saved_rmtree = shutil.rmtree
+        shutil.copytree = fail_cli_copy
+        shutil.rmtree = fail_cli_restore
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                code = apply_cli([install, staged])
+        finally:
+            shutil.copytree = saved_copytree
+            shutil.rmtree = saved_rmtree
+        expect(code == 1, "apply_cli fails on incomplete rollback, got %r" % (code,))
+        retained = backups()
+        expect(len(retained) == 1, "apply_cli keeps backup on incomplete rollback, got %r" % (retained,))
+        if retained:
+            backup_path = os.path.realpath(retained[0])
+            expect(backup_path in stderr.getvalue(), "apply_cli reports backup path: %r" % (stderr.getvalue(),))
+            note_path = recovery_note_path(install)
+            expect(
+                os.path.isfile(note_path) and backup_path in open(note_path, encoding="utf-8").read(),
+                "apply_cli saves recovery note with backup path",
+            )
+            real_rmtree(backup_path, ignore_errors=True)
+
+        install, staged = fixture("background-incomplete")
+
+        def fail_bg_copy(src, dst, *args, **kwargs):
+            os.makedirs(dst)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("copytree background boom")
+
+        def fail_bg_restore(path, *args, **kwargs):
+            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
+                raise OSError("restore background boom")
+            return real_rmtree(path, *args, **kwargs)
+
+        saved_detach = globals()["detach"]
+        saved_wait = globals()["wait_until_dead"]
+        saved_relaunch = globals()["relaunch_app"]
+        saved_stderr = sys.stderr
+        relaunched = []
+
+        def discard_stderr():
+            sys.stderr = io.StringIO()
+
+        def record_relaunch(path):
+            relaunched.append(path)
+
+        shutil.copytree = fail_bg_copy
+        shutil.rmtree = fail_bg_restore
+        globals()["detach"] = discard_stderr
+        globals()["wait_until_dead"] = lambda pid, timeout: True
+        globals()["relaunch_app"] = record_relaunch
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
+        finally:
+            sys.stderr = saved_stderr
+            globals()["detach"] = saved_detach
+            globals()["wait_until_dead"] = saved_wait
+            globals()["relaunch_app"] = saved_relaunch
+            shutil.copytree = saved_copytree
+            shutil.rmtree = saved_rmtree
+        expect(code == 1, "background apply fails on incomplete rollback, got %r" % (code,))
+        expect(stderr.getvalue() == "", "background stderr is discarded: %r" % (stderr.getvalue(),))
+        expect(not relaunched, "incomplete rollback does not relaunch the damaged app: %r" % (relaunched,))
+        retained = backups()
+        expect(len(retained) == 1, "background keeps backup on incomplete rollback, got %r" % (retained,))
+        if retained:
+            backup_path = os.path.realpath(retained[0])
+            note_path = recovery_note_path(install)
+            expect(os.path.isfile(note_path), "background saves recovery note: %s" % note_path)
+            if os.path.isfile(note_path):
+                note = open(note_path, encoding="utf-8").read()
+                expect(backup_path in note, "background recovery note contains exact backup path")
+                expect("copytree background boom" in note, "background recovery note contains original failure")
+                expect("restore background boom" in note, "background recovery note contains rollback failure")
+                expect("回退不完整" in note, "background recovery note explains incomplete rollback")
+            real_rmtree(backup_path, ignore_errors=True)
+    finally:
+        shutil.copytree = real_copytree
+        shutil.copy2 = real_copy2
+        shutil.move = real_move
+        shutil.rmtree = real_rmtree
+        os.replace = real_replace
+        tempfile.tempdir = saved_tempdir
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def _test_wait_pid(expect, root):
     import signal
     import subprocess
@@ -1220,6 +1771,241 @@ def _test_fake_macho(expect):
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
+
+def _test_recovery_prompt(expect):
+    import contextlib
+    import io
+    import subprocess
+
+    root = tempfile.mkdtemp(prefix="quota-recovery-prompt-test-")
+    saved_tempdir = tempfile.tempdir
+    tempfile.tempdir = root
+    real_copytree = shutil.copytree
+    real_copy2 = shutil.copy2
+    real_move = shutil.move
+    real_rmtree = shutil.rmtree
+    real_replace = os.replace
+    saved_run = subprocess.run
+
+    def fixture(label, special=False):
+        base = os.path.join(root, label)
+        install_name = "install dir" if not special else 'weird "path" with spaces\nand newline'
+        install = os.path.join(base, install_name)
+        staged = os.path.join(base, "staged")
+        os.makedirs(install)
+        os.makedirs(staged)
+        _write_release_tree(install, b"old-binary")
+        with open(os.path.join(install, "quota.1m.sh"), "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n# old\n")
+        with open(os.path.join(install, "config.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"keep": true}\n')
+        cache = os.path.join(install, "cache")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "state.json"), "w", encoding="utf-8") as handle:
+            handle.write("{}\n")
+        with open(os.path.join(install, "notes.txt"), "w", encoding="utf-8") as handle:
+            handle.write("mine\n")
+        _write_release_tree(staged, b"new-binary")
+        with open(os.path.join(staged, "quota.1m.sh"), "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n# new\n")
+        with open(os.path.join(staged, "INSTALL.txt"), "w", encoding="utf-8") as handle:
+            handle.write("new\n")
+        return install, staged
+
+    class FakeCompleted:
+        def __init__(self, returncode=0):
+            self.returncode = returncode
+
+    try:
+        # 正常升级路径回归：应成功替换、无备份、无恢复提示。
+        install, staged = fixture("normal")
+        code = apply_cli([install, staged])
+        expect(code == 0, "normal upgrade returns 0, got %r" % (code,))
+        expect(
+            open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read() == b"new-binary",
+            "normal upgrade replaces binary",
+        )
+        expect(
+            not [name for name in os.listdir(root) if name.startswith("quota-update-backup-")],
+            "normal upgrade cleans backup",
+        )
+
+        # 特殊字符路径：后台恢复不完整时，对话框 argv 必须原样携带路径，脚本固定。
+        install, staged = fixture("special", special=True)
+
+        def fail_copy(src, dst, *args, **kwargs):
+            os.makedirs(dst, exist_ok=True)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("copytree boom")
+
+        def fail_restore(path, *args, **kwargs):
+            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
+                raise OSError("restore boom")
+            return real_rmtree(path, *args, **kwargs)
+
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append((list(cmd), dict(kwargs)))
+            return FakeCompleted(0)
+
+        saved_detach = globals()["detach"]
+        saved_wait = globals()["wait_until_dead"]
+        saved_relaunch = globals()["relaunch_app"]
+        shutil.copytree = fail_copy
+        shutil.rmtree = fail_restore
+        def discard_stderr():
+            sys.stderr = io.StringIO()
+        globals()["detach"] = discard_stderr
+        globals()["wait_until_dead"] = lambda pid, timeout: True
+        globals()["relaunch_app"] = lambda path: (_ for _ in ()).throw(AssertionError("must not relaunch"))
+        subprocess.run = fake_run
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
+        finally:
+            subprocess.run = saved_run
+            shutil.copytree = real_copytree
+            shutil.rmtree = real_rmtree
+            globals()["detach"] = saved_detach
+            globals()["wait_until_dead"] = saved_wait
+            globals()["relaunch_app"] = saved_relaunch
+
+        expect(code == 1, "special-path incomplete returns 1, got %r" % (code,))
+        expect(stderr.getvalue() == "", "background stderr discarded, got %r" % (stderr.getvalue(),))
+        retained = [os.path.join(root, name) for name in os.listdir(root) if name.startswith("quota-update-backup-")]
+        expect(len(retained) == 1, "special-path keeps one backup, got %r" % (retained,))
+        expect(len(calls) == 1, "special-path invokes dialog once, got %r" % (calls,))
+        if calls:
+            argv, kwargs = calls[0]
+            expect(argv[0] == "/usr/bin/osascript", "dialog uses system osascript, got %r" % (argv,))
+            expect(argv[1] == "-e", "dialog passes script via -e, got %r" % (argv,))
+            expect(argv[2] == _RECOVERY_DIALOG_SCRIPT, "dialog uses fixed script, got %r" % (argv,))
+            expect(argv[3] == calls[0][0][3], "dialog message is an argv, got %r" % (argv,))
+            expect(install in argv[3], "dialog argv contains install path, got %r" % (argv,))
+            expect(os.path.realpath(retained[0]) in argv[3], "dialog argv contains backup path, got %r" % (argv,))
+            note_path = recovery_note_path(install)
+            expect(note_path in argv[3], "dialog argv contains note path, got %r" % (argv,))
+            expect("shell" not in argv[2].lower(), "script is fixed, got %r" % (argv[2],))
+        if retained:
+            real_rmtree(retained[0], ignore_errors=True)
+
+        # 说明文件不可写：仍弹框并报告未生成/未保存状态。
+        install, staged = fixture("note-unwritable")
+        note_path = recovery_note_path(install)
+        os.makedirs(os.path.dirname(note_path), exist_ok=True)
+        # 让主路径和回退路径都不可写：把父目录设为只读。
+        parent = os.path.dirname(note_path)
+        old_mode = os.stat(parent).st_mode
+        os.chmod(parent, 0o555)
+        calls = []
+
+        def fail_copy2(src, dst, *args, **kwargs):
+            if dst.endswith("quota.1m.sh") is False and dst.endswith("INSTALL.txt"):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "w", encoding="utf-8") as handle:
+                    handle.write("partial")
+                raise OSError("new file boom")
+            return real_copy2(src, dst, *args, **kwargs)
+
+        # Simpler: force recovery note failure by patching _write_recovery_note.
+        saved_write_note = globals().get("_write_recovery_note")
+        globals()["_write_recovery_note"] = lambda *a, **k: None
+        shutil.copytree = fail_copy if False else real_copytree
+        # inject directory partial failure via copytree
+        def fail_dir(src, dst, *args, **kwargs):
+            os.makedirs(dst, exist_ok=True)
+            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
+                handle.write("partial")
+            raise OSError("dir boom")
+
+        def fail_restore2(path, *args, **kwargs):
+            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
+                raise OSError("restore boom")
+            return real_rmtree(path, *args, **kwargs)
+
+        shutil.copytree = fail_dir
+        shutil.rmtree = fail_restore2
+        def discard_stderr():
+            sys.stderr = io.StringIO()
+        globals()["detach"] = discard_stderr
+        globals()["wait_until_dead"] = lambda pid, timeout: True
+        globals()["relaunch_app"] = lambda path: None
+        subprocess.run = fake_run
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
+        finally:
+            subprocess.run = saved_run
+            shutil.copytree = real_copytree
+            shutil.rmtree = real_rmtree
+            globals()["detach"] = saved_detach
+            globals()["wait_until_dead"] = saved_wait
+            globals()["relaunch_app"] = saved_relaunch
+            if saved_write_note is not None:
+                globals()["_write_recovery_note"] = saved_write_note
+            os.chmod(parent, old_mode)
+
+        expect(code == 1, "note-unwritable incomplete returns 1, got %r" % (code,))
+        retained = [os.path.join(root, name) for name in os.listdir(root) if name.startswith("quota-update-backup-")]
+        expect(len(retained) == 1, "note-unwritable keeps one backup, got %r" % (retained,))
+        expect(len(calls) >= 1, "note-unwritable invokes dialog, got %r" % (calls,))
+        if calls:
+            argv = calls[-1][0]
+            expect("未生成" in argv[3] or "未保存" in argv[3], "dialog reports missing note, got %r" % (argv,))
+        if retained:
+            real_rmtree(retained[0], ignore_errors=True)
+
+        # 提示本身失败/超时：保留唯一备份、不启动受损应用、不掩盖原错误。
+        install, staged = fixture("dialog-failure")
+        calls = []
+
+        def timeout_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            raise subprocess.TimeoutExpired(cmd, 120)
+
+        shutil.copytree = fail_dir
+        shutil.rmtree = fail_restore2
+        def discard_stderr():
+            sys.stderr = io.StringIO()
+        globals()["detach"] = discard_stderr
+        globals()["wait_until_dead"] = lambda pid, timeout: True
+        globals()["relaunch_app"] = lambda path: (_ for _ in ()).throw(AssertionError("must not relaunch"))
+        subprocess.run = timeout_run
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(stderr):
+                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
+        finally:
+            subprocess.run = saved_run
+            shutil.copytree = real_copytree
+            shutil.rmtree = real_rmtree
+            globals()["detach"] = saved_detach
+            globals()["wait_until_dead"] = saved_wait
+            globals()["relaunch_app"] = saved_relaunch
+            if saved_write_note is not None:
+                globals()["_write_recovery_note"] = saved_write_note
+
+        expect(code == 1, "dialog-failure incomplete returns 1, got %r" % (code,))
+        retained = [os.path.join(root, name) for name in os.listdir(root) if name.startswith("quota-update-backup-")]
+        expect(len(retained) == 1, "dialog-failure keeps one backup, got %r" % (retained,))
+        note_path = recovery_note_path(install)
+        note_text = open(note_path, encoding="utf-8").read() if os.path.isfile(note_path) else ""
+        expect("dir boom" in note_text or "restore boom" in note_text, "dialog-failure preserves original error, got %r" % (note_text,))
+        if retained:
+            real_rmtree(retained[0], ignore_errors=True)
+    finally:
+        subprocess.run = saved_run
+        shutil.copytree = real_copytree
+        shutil.copy2 = real_copy2
+        shutil.move = real_move
+        shutil.rmtree = real_rmtree
+        os.replace = real_replace
+        tempfile.tempdir = saved_tempdir
+        shutil.rmtree(root, ignore_errors=True)
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
