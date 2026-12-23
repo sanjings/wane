@@ -609,6 +609,12 @@ bash native/build.sh
 
 **重新生成 README 预览图** → 改 `native/make_preview.swift`（只用完全合成的演示数据），在仓库根目录按该文件头的 `swiftc -O -D PREVIEW` 命令编译后运行，输出到 `docs/preview.png`。加 `--commandcode-shots <目录>` 可额外输出 Command Code 的设置、引导、详情和菜单栏亮/暗截图。离屏渲染，不启动 App，也不创建真实菜单栏项。
 
+**本地开发身份（可选）** → 为避免每次重建后 bundle id 还原导致菜单栏记录卡死/消失，可在单次构建时覆盖身份：
+```bash
+APP_BUNDLE_ID=dev.sanjings.wane.local bash native/build.sh
+```
+未设置时保持默认正式身份 `dev.sanjings.quotabar`，不会修改仓库内跟踪的 `native/Info.plist`。非法值会被拒绝并以非 0 退出。恢复默认只需不设置该变量重新构建；发行打包（`native/package.sh`）与发布流程固定使用默认正式身份，不受该变量影响。
+
 **重新生成图标** → 改 `native/make_icon.swift`（深色 squircle、白色月牙与光晕参数在文件里），然后在仓库根目录执行与「快速开始」相同的三步。`build.sh` 不会调用 `iconutil`，只拷贝已经生成的 `native/AppIcon.icns`：
 
 ```bash
