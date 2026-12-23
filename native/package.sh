@@ -58,7 +58,7 @@ ROOT_NAME="Wane-${ZIP_VERSION}-macos"
 DEST="$stage/$ROOT_NAME"
 mkdir -p "$DEST/lib"
 
-APP_OUTPUT="$DEST/$APP_NAME.app" APP_VERSION="$ZIP_VERSION" bash "$NATIVE/build.sh"
+env -u APP_BUNDLE_ID APP_OUTPUT="$DEST/$APP_NAME.app" APP_VERSION="$ZIP_VERSION" bash "$NATIVE/build.sh"
 
 cp "$BASE_DIR/quota.1m.sh" "$DEST/quota.1m.sh"
 cp "$BASE_DIR/lib/report.py" "$DEST/lib/report.py"
