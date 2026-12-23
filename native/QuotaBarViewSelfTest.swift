@@ -210,5 +210,33 @@ struct QuotaBarViewSelfTestMain {
                    "缩窄后项内未命中菜单栏视图")
         try expect(hit(item, x: errorWidth + 4, y: 11) as? QuotaBarView == nil,
                    "缩窄后项外不应继续命中菜单栏视图")
+
+        // 7. 空列不请求零宽，采用现有占位显示。
+        let emptyItem = try makeSyntheticStatusItem(width: 50)
+        setContentAndWidth(.columns([]), on: emptyItem)
+        let emptyWidth = emptyItem.bar.intrinsicContentSize.width
+        try expect(emptyWidth > 0, "空列宽度应大于 0: \(emptyWidth)")
+        let placeholderItem = try makeSyntheticStatusItem(width: 50)
+        setContentAndWidth(.placeholder("额度 --"), on: placeholderItem)
+        try expect(emptyWidth == placeholderItem.bar.intrinsicContentSize.width,
+                   "空列应采用占位宽度: empty=\(emptyWidth) placeholder=\(placeholderItem.bar.intrinsicContentSize.width)")
+
+        // 单个字段为空的列也不得请求零宽。
+        let blankColumnItem = try makeSyntheticStatusItem(width: 50)
+        setContentAndWidth(.columns([QuotaColumn(label: "", value: "")]), on: blankColumnItem)
+        try expect(blankColumnItem.bar.intrinsicContentSize.width > 0,
+                   "空白列宽度应大于 0: \(blankColumnItem.bar.intrinsicContentSize.width)")
+
+        // 8. 空列与非空列切换时宽度与显示正常。
+        setContentAndWidth(.columns([]), on: blankColumnItem)
+        let beforeSwitch = blankColumnItem.bar.intrinsicContentSize.width
+        setContentAndWidth(.columns(columns), on: blankColumnItem)
+        let afterSwitch = blankColumnItem.bar.intrinsicContentSize.width
+        try expect(afterSwitch > beforeSwitch,
+                   "空列切换到非空列应变宽: before=\(beforeSwitch) after=\(afterSwitch)")
+        setContentAndWidth(.columns([]), on: blankColumnItem)
+        let backToEmpty = blankColumnItem.bar.intrinsicContentSize.width
+        try expect(backToEmpty == beforeSwitch,
+                   "非空列切回空列应恢复占位宽度: \(backToEmpty) != \(beforeSwitch)")
     }
 }

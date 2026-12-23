@@ -73,8 +73,14 @@ final class QuotaBarView: NSView {
         case .placeholder(let text), .error(let text):
             width = textWidth(text, font: singleFont)
         case .columns(let cols):
-            width = cols.map(columnWidth).reduce(0, +)
-                + columnGap * CGFloat(max(cols.count - 1, 0))
+            if cols.isEmpty {
+                width = textWidth("额度 --", font: singleFont)
+            } else {
+                let columnsWidth = cols.map(columnWidth).reduce(0, +)
+                    + columnGap * CGFloat(max(cols.count - 1, 0))
+                width = columnsWidth > 0 ? columnsWidth
+                    : textWidth("额度 --", font: singleFont)
+            }
         }
         return NSSize(width: ceil(width), height: NSView.noIntrinsicMetric)
     }
@@ -119,6 +125,14 @@ final class QuotaBarView: NSView {
     }
 
     private func drawColumns(_ cols: [QuotaColumn]) {
+        let hasVisibleText = cols.contains { col in
+            !col.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !col.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard hasVisibleText else {
+            drawSingleLine("额度 --")
+            return
+        }
         // draw(at:) 的点 = 该行 baseline 起点（y 自底向上，已离屏实测确认）。
         // 垂直锚点 = 标签墨水顶距（像素实测 Stats 同一菜单栏截图：
         // 标签顶距 7.5pt）；数值基线 = 标签基线 - 大写高 - rowGap
