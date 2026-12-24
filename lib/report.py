@@ -107,8 +107,10 @@ COMMANDCODE_WINDOWS = (
 SOURCE_ORDER_DEFAULT = ("codex", "claude", "agy", "cursor", "deepseek", "commandcode")
 
 # Codex CLI 会话记录目录：订阅额度数据（rate_limits）写在 rollout jsonl 里，
-# 每个 turn 结束刷新一次。纯本地文件解析，无网络请求。
+# 每个 turn 结束刷新一次。归档后的会话会移到 archived_sessions，两处都要扫。
+# 纯本地文件解析，无网络请求。
 CODEX_SESSIONS_DIR = os.path.join(HOME, ".codex", "sessions")
+CODEX_ARCHIVED_SESSIONS_DIR = os.path.join(HOME, ".codex", "archived_sessions")
 # 只跑未改过的官方 agy。登录和请求都留在 agy 里，这里不读 OAuth。
 AGY_TIMEOUT = 30
 AGY_LABELS = (
@@ -1413,20 +1415,25 @@ def newest_codex_limits(files):
 
 
 def fetch_codex():
-    """扫描 ~/.codex/sessions 下最近修改的 rollout jsonl，
+    """扫描 ~/.codex/sessions 与 ~/.codex/archived_sessions 下最近修改的 rollout jsonl，
     取时间戳最新的一条有效 rate_limits（订阅登录直连时才非 null）。"""
-    if not os.path.isdir(CODEX_SESSIONS_DIR):
+    roots = [
+        path for path in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR)
+        if os.path.isdir(path)
+    ]
+    if not roots:
         raise RuntimeError("未找到 ~/.codex/sessions，请确认已安装 Codex CLI")
     files = []
-    for dirpath, _, filenames in os.walk(CODEX_SESSIONS_DIR):
-        for name in filenames:
-            if not name.endswith(".jsonl"):
-                continue
-            path = os.path.join(dirpath, name)
-            try:
-                files.append((os.path.getmtime(path), path))
-            except OSError:
-                continue
+    for base in roots:
+        for dirpath, _, filenames in os.walk(base):
+            for name in filenames:
+                if not name.endswith(".jsonl"):
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    files.append((os.path.getmtime(path), path))
+                except OSError:
+                    continue
     if not files:
         raise RuntimeError("~/.codex/sessions 下没有会话记录")
     files.sort(reverse=True)
@@ -6095,7 +6102,7 @@ def _expect_commandcode(expect):
 
 def self_test():
     """不联网、不读 Keychain。覆盖未配置、关闭数据源，以及单源失败不影响其它列。"""
-    global HOME
+    global HOME, CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR
     failures = []
 
     def expect(condition, message):
@@ -6193,6 +6200,44 @@ def self_test():
     expect(at_both == both_mtime,
            "都缺时间戳时应以文件 mtime 补齐快照时间：%r" % (at_both,))
     shutil.rmtree(codex_dir)
+
+    # 归档会话也必须参与扫描，否则会话移入 archived_sessions 后额度会停更。
+    old_sessions_dir = CODEX_SESSIONS_DIR
+    old_archived_dir = CODEX_ARCHIVED_SESSIONS_DIR
+    sessions_root = tempfile.mkdtemp()
+    archived_root = tempfile.mkdtemp()
+    try:
+        now = int(time.time())
+        future_reset = now + 3600
+
+        def codex_record(ts, pct):
+            return json.dumps({
+                "timestamp": ts,
+                "payload": {"rate_limits": {
+                    "primary": {"used_percent": pct, "resets_at": future_reset},
+                }},
+            }) + "\n"
+
+        old_path = os.path.join(sessions_root, "old.jsonl")
+        with open(old_path, "w", encoding="utf-8") as handle:
+            handle.write(codex_record("2026-12-23T08:06:54.024Z", 51))
+        archived_ts = now - 1
+        archived_path = os.path.join(archived_root, "archived.jsonl")
+        with open(archived_path, "w", encoding="utf-8") as handle:
+            handle.write(codex_record(
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(archived_ts)), 7))
+        os.utime(old_path, (now - 3600, now - 3600))
+        os.utime(archived_path, (archived_ts, archived_ts))
+        CODEX_SESSIONS_DIR = sessions_root
+        CODEX_ARCHIVED_SESSIONS_DIR = archived_root
+        got = fetch_codex()
+        expect(got["primaryPct"] == 7.0 and got["snapshotAt"] == archived_ts,
+               "归档会话里的新额度不能被忽略：%r" % (got,))
+    finally:
+        CODEX_SESSIONS_DIR = old_sessions_dir
+        CODEX_ARCHIVED_SESSIONS_DIR = old_archived_dir
+        shutil.rmtree(sessions_root)
+        shutil.rmtree(archived_root)
 
     expect(claude_bucket({"utilization": None, "resets_at": "2026-01-01T00:00:00Z"}) is None,
            "缺失的百分比不能当成 0")
