@@ -2620,12 +2620,31 @@ def latest_ts(*sources):
     return max(stamps) if stamps else None
 
 
+def _auth_expired_reason(text):
+    """确认是 401/403 或明确的凭据过期时，详情短结论统一为「登录已过期」。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if any(token in text for token in ("未配置", "密钥为空", "权限")):
+        return None
+    if "没有返回额度数据" in text:
+        return None
+    if any(token in text for token in (
+            "HTTP 401", "HTTP 403", "登录已过期", "token 已失效",
+            "密钥已失效", "密钥无效或已失效", "token 无效或已过期")):
+        return "登录已过期"
+    return None
+
+
 def short_reason(text):
     """把错误文案压成一行短标签：去掉数据源名字前缀，并截到括号或分句之前。
 
     用于「xxx 不可用 · 未配置 token」这类标题行——保留诊断信息但不占一整行。
     """
     text = (text or "").strip()
+    expired = _auth_expired_reason(text)
+    if expired:
+        return expired
     # 去掉数据源名字：避免「Cursor 不可用 · 未配置 Cursor token」这种重复
     text = text.replace("Cursor ", "").replace("DeepSeek ", "").replace("Claude ", "")
     text = text.replace("Antigravity ", "").replace("Command Code ", "")
@@ -4203,6 +4222,97 @@ def _expect_disabled_sources(expect):
         sys.argv = old_argv
         sys.stdout = old_stdout
         shutil.rmtree(tmp)
+
+
+def _expect_auth_expired_status(expect):
+    """401/403 归 invalid 且详情短结论为「登录已过期」；网络/429 不误判，换密钥解锁。"""
+    for raw in (
+            "Claude 密钥已失效（登录已过期或已退出）",
+            "Cursor token 已失效（到期或在 Cursor 里重新登录过）",
+            "DeepSeek 密钥已失效（可能被删除或重建）：见 README「配置 DeepSeek 密钥」",
+            "Command Code 密钥无效或已失效（HTTP 401）",
+            "Command Code 密钥无效或已失效（HTTP 403）",
+            "HTTP 403"):
+        expect(short_reason(raw) == "登录已过期",
+               "确认 401/403 的详情短结论应为「登录已过期」：%s -> %s"
+               % (raw, short_reason(raw)))
+    for raw, shown in (
+            ("HTTP 429", "HTTP 429"),
+            ("请求超时", "请求超时"),
+            ("未配置密钥", "未配置密钥"),
+            ("Claude 密钥已失效（接口没有返回额度数据）", "密钥已失效"),
+            ("没有订阅用量权限（Invalid authorization）", "没有订阅用量权限")):
+        expect(short_reason(raw) == shown,
+               "非 401/403 的详情短结论不应改成登录已过期：%s -> %s"
+               % (raw, short_reason(raw)))
+
+    expect(credential_status_entry("svc", has_cred=True, err="HTTP 401")
+           == {"status": "invalid", "service": "svc"}, "401 应归 invalid")
+    expect(credential_status_entry("svc", has_cred=True, err="HTTP 403")
+           == {"status": "invalid", "service": "svc"}, "403 应归 invalid")
+    expect(credential_status_entry(
+        "svc", has_cred=True, circuit={"status": 403, "credId": "c1", "error": "x"},
+        current_cid="c1")["status"] == "invalid", "403 熔断且同凭据应归 invalid")
+    for err in ("请求超时", "HTTP 429", "网络不可达（timed out）"):
+        expect(credential_status_entry("svc", has_cred=True, err=err)["status"]
+               == "configured", "网络类错误不归 invalid：%s" % err)
+
+    enabled_cfg = deep_merge(DEFAULT_CONFIG, {"commandcode": {"menu": False, "detail": False}})
+    enabled_states = build_credential_states(
+        enabled_cfg,
+        cursor=None, cursor_err="请求超时",
+        deepseek=None, deepseek_err="HTTP 429",
+        claude=None, claude_err="Claude 密钥已失效（登录已过期或已退出）",
+        cred_ids={"claude": "cid-cl", "cursor": "cid-cu", "deepseek": "cid-ds"},
+        state={"guardrails": {"claude": {"circuit": {
+            "status": 401, "credId": "cid-cl", "error": "HTTP 401"}}}})
+    expect(enabled_states.get("claude", {}).get("status") == "invalid",
+           "401 熔断应归 invalid：%r" % (enabled_states.get("claude"),))
+    expect(enabled_states.get("cursor", {}).get("status") == "configured",
+           "超时应保持 configured：%r" % (enabled_states.get("cursor"),))
+    expect(enabled_states.get("deepseek", {}).get("status") == "configured",
+           "429 应保持 configured：%r" % (enabled_states.get("deepseek"),))
+    expect("commandcode" not in enabled_states,
+           "关闭的 Command Code 不应出现在 credentials")
+
+    future = int(time.time()) + 3600
+    codex = {"primaryPct": 4, "secondaryPct": 60, "ts": 100}
+    claude_ok = {
+        "session": {"pct": 12, "resetsAt": future},
+        "week": {"pct": 34, "resetsAt": future},
+        "models": [], "extra": None, "error": None, "ts": 100,
+    }
+    cursor_ok = {"modelsPct": 10, "otherPct": 20, "totalPct": 15, "ts": 100}
+    deepseek_ok = {"total": "30", "currency": "CNY", "available": True,
+                   "granted": "1", "toppedUp": "29", "error": None, "ts": 100}
+    agy = {"ts": 100, "buckets": []}
+    detail_cfg = deep_merge(DEFAULT_CONFIG, {"agy": {"menu": False, "detail": False}})
+    detail = build_payload(
+        detail_cfg, cursor_ok, None, False, deepseek_ok, None, False,
+        codex, None, False, None, "Claude 密钥已失效（登录已过期或已退出）", False,
+        agy, None, False)
+    claude_section = _menu_sections(detail["menu"])[1]
+    expect(_empty_title_ok(claude_section[0], "Claude 不可用", "登录已过期")
+           and len(claude_section) == 3,
+           "Claude 401 详情短结论应为登录已过期且不增加行：%r" % (claude_section,))
+
+    now = time.time()
+    unlock_state = {"guardrails": {"claude": {"circuit": {
+        "status": 401, "credId": "old-cid", "error": "HTTP 401"}}}}
+    refreshed_calls = {"n": 0}
+
+    def refreshed():
+        refreshed_calls["n"] += 1
+        return {"ts": now, "credId": "new-cid", "session": {"pct": 21.0},
+                "week": None, "models": [], "extra": None, "error": None}
+
+    ready, err, _, _ = resolve_guarded(
+        "claude", True, refreshed, None, False, unlock_state,
+        current_cid="new-cid", now=now)
+    expect(refreshed_calls["n"] == 1 and err is None
+           and ready["session"]["pct"] == 21.0
+           and _read_circuit(unlock_state, "claude") is None,
+           "更换凭据后应解除 401 熔断并重新取数")
 
 
 def _expect_guardrails(expect):
@@ -6802,6 +6912,7 @@ def self_test():
 
     _expect_guardrails(expect)
     _expect_disabled_sources(expect)
+    _expect_auth_expired_status(expect)
     _expect_source_order(expect)
     _expect_empty_states(expect)
     _expect_menu_detail(expect)

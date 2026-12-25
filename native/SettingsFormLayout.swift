@@ -196,7 +196,7 @@ enum SettingsFormLayout {
             switch self {
             case .configured: return "已配置"
             case .missing: return "未配置"
-            case .invalid: return "已失效"
+            case .invalid: return "登录已过期"
             }
         }
     }

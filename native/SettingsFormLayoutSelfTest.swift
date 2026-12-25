@@ -106,8 +106,8 @@ extension SettingsFormLayout {
         }
         if CredentialStatus.configured.badgeText != "已配置"
             || CredentialStatus.missing.badgeText != "未配置"
-            || CredentialStatus.invalid.badgeText != "已失效" {
-            throw SettingsFormLayoutTestFailure(description: "凭据状态胶囊文案不对")
+            || CredentialStatus.invalid.badgeText != "登录已过期" {
+            throw SettingsFormLayoutTestFailure(description: "凭据状态胶囊文案不对（401/403 应为登录已过期）")
         }
         if credentialButtonTitle(for: .claude, status: .missing) != "配置密钥…"
             || credentialButtonTitle(for: .claude, status: .configured) != "更换密钥…"
