@@ -326,6 +326,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var payload: Payload?
     private var isFetching = false
+    private let fetchProcessLock = NSLock()
+    private var activeFetchProcess: Process?
     /// 比当前构建新的正式 Release。没有，或这次没问成，就是 nil。
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
@@ -427,8 +429,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         isFetching = true
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Self.runScript(manual: manual)
-            DispatchQueue.main.async {
+            guard let self else { return }
+            let result = self.runScript(manual: manual)
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isFetching = false
                 if let result {
@@ -441,7 +444,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func runScript(manual: Bool = false) -> Payload? {
+    private func runScript(manual: Bool = false) -> Payload? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: scriptPath)
         process.arguments = manual ? ["--json", "--manual"] : ["--json"]
@@ -457,12 +460,34 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             return nil
         }
 
+        fetchProcessLock.lock()
+        activeFetchProcess = process
+        fetchProcessLock.unlock()
+        defer {
+            fetchProcessLock.lock()
+            if activeFetchProcess === process {
+                activeFetchProcess = nil
+            }
+            fetchProcessLock.unlock()
+        }
+
         // 先读满再等待退出，避免大输出把管道缓冲写满造成死锁
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else { return nil }
         return try? JSONDecoder().decode(Payload.self, from: data)
+    }
+
+    /// 退出时终止当前抓取的脚本进程，避免留下 Wane 拉起的 python3 子进程。
+    func applicationWillTerminate(_ notification: Notification) {
+        fetchProcessLock.lock()
+        let process = activeFetchProcess
+        activeFetchProcess = nil
+        fetchProcessLock.unlock()
+        if let process, process.isRunning {
+            process.terminate()
+        }
     }
 
     // MARK: 版本提示（与额度刷新无关）
@@ -552,7 +577,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 url: notice.url)
             return
         }
-        isInstallingUpdate = true
+        setInstallingUpdate(true)
         let script = scriptPath
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let staged = ReleaseCheck.stage(scriptPath: script, zip: zip, sha: sha)
@@ -560,13 +585,18 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 switch staged {
                 case .failed(let message):
-                    self.isInstallingUpdate = false
+                    self.setInstallingUpdate(false)
                     self.showMessage("更新失败", message + "\n额度显示不受影响。", style: .warning)
                 case .ready(let root):
                     self.confirmInstall(notice, staged: root, install: install)
                 }
             }
         }
+    }
+
+    private func setInstallingUpdate(_ installing: Bool) {
+        isInstallingUpdate = installing
+        SettingsWindowController.updateInstallingState(installing)
     }
 
     private func confirmInstall(_ notice: ReleaseNotice, staged: URL, install: URL) {
@@ -578,16 +608,17 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
         guard response == .alertFirstButtonReturn else {
-            isInstallingUpdate = false
+            setInstallingUpdate(false)
             discardStage(staged)
             return
         }
         guard beginSwap(install: install, staged: staged) else {
-            isInstallingUpdate = false
+            setInstallingUpdate(false)
             discardStage(staged)
             showMessage("无法开始安装", "没有退出，也没有改动当前安装。\n额度显示不受影响。", style: .warning)
             return
         }
+        setInstallingUpdate(false)
         NSApp.terminate(nil)
     }
 
@@ -741,6 +772,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 },
                 environmentStatus: { source in
                     Self.environmentStatus(for: source)
+                },
+                onQuit: {
+                    NSApp.terminate(nil)
+                },
+                isInstallingUpdate: { [weak self] in
+                    self?.isInstallingUpdate ?? false
                 },
                 autoStartPresentation: { [weak self] in
                     guard let self else { return .statusOnly(.notFound) }

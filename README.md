@@ -36,6 +36,13 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 
 点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机没有 Codex 会话，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
 
+## v0.4.4 更新
+
+- 设置窗口底部新增「退出 Wane」按钮，点击直接退出并放弃未保存的修改；安装更新期间该按钮禁用并提示稍候。
+- ChatGPT 额度扫描同时读取归档会话（`~/.codex/archived_sessions`）。
+- 菜单栏空数据列保留占位宽度，不再被压成零宽。
+- 本地构建可选 `APP_BUNDLE_ID` 覆盖单次构建的 bundle id，便于多份副本并存。
+
 ---
 
 ## 从 Release 安装
@@ -59,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 | 参数 | 环境变量 | 说明 |
 |---|---|---|
 | `--install-dir DIR` | `WANE_INSTALL_DIR` | 安装目录，默认 `~/Applications/Wane` |
-| `--version VERSION` | `WANE_VERSION` | 指定正式版本，如 `0.4.3` 或 `v0.4.3`；默认最新正式 Release |
+| `--version VERSION` | `WANE_VERSION` | 指定正式版本，如 `0.4.4` 或 `v0.4.4`；默认最新正式 Release |
 | `--zip FILE` | `WANE_ZIP` | 使用本地 zip 替代在线下载，默认找同名 `.sha256` |
 | `--sha256 FILE` | `WANE_SHA256` | 指定本地校验文件，配合 `--zip` 使用 |
 | `--no-open` | `WANE_NO_OPEN=1` | 安装后不自动打开 `Wane.app` |
@@ -68,7 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --install-dir "$HOME/Applications/Wane"
-curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --zip ./Wane-0.4.3-macos.zip
+curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --zip ./Wane-0.4.4-macos.zip
 ```
 
 ### 手动安装（备选）
@@ -78,7 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json`，还有 `INSTALL.txt`。菜单栏程序负责显示和系统通知，取数仍由这些脚本完成。`lib/notify.py` 决定这一轮要不要发额度预警。`lib/release_check.py` 用来询问有没有新版本；设置里打开「允许立即安装」后，也用它下载并校验安装包。按下面的顺序安装即可；zip 里的 `INSTALL.txt` 是同一套说明的短版。
 
 1. **下载 zip**。在上面的 Release 页面下载 `Wane-<版本>-macos.zip`。同页的 `.sha256` 是 `shasum -a 256` 的结果，用来核对文件，可以不做。
-2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.4.3-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
+2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.4.4-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
 3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套安装位置与打开方式：实际路径、Gatekeeper、菜单栏无 Dock、配置文件，以及开机自启加哪一份。
 4. **去掉隔离属性**。这个包是 `codesign --sign -` 的 ad-hoc 签名，没有 Apple Developer ID，也没有公证。从浏览器下载后 Gatekeeper 会拦截，常见提示是「无法验证开发者」或「已损坏」。在解压目录打开「终端」，执行：
 
@@ -146,7 +153,7 @@ security add-generic-password -U -s commandcode-api-key -a "$USER" -w # Command 
 
 **开机自启**：默认关闭，安装、升级和首次打开都不会自动开启或注销。macOS 13 及以后：在「设置 Settings」顶部的「开机时启动」手动打开；等待系统允许时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以把 `native/Wane.app`（或从 Release 安装目录里的那一份，见上文第 6 步）加进登录项，不要加另一份拷贝。macOS 12：该开关禁用，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置中实际显示 Wane 已开启（或允许）才算已自启，未确认前不要视为已开启；失败提示会按系统实际状态回读。
 
-**退出**：菜单栏点开 → 按 Esc 收起菜单，或
+**退出**：菜单栏点开 → 按 Esc 收起菜单，或在「设置 Settings」窗口底部点「退出 Wane」（未保存的修改不会写入），或
 
 ```bash
 pkill -f "Wane.app/Contents/MacOS/wane"
@@ -652,15 +659,15 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 
 发布分为手动构建候选和独立手动发布两步。两条工作流都只支持 `workflow_dispatch`，推送标签不会自动构建、覆盖或发布 Release。
 
-构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.4.3`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
+构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.4.4`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
 
 工作流会校验提交在 `main` 历史中、两项 CI 检查在该提交成功、`native/Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion` 与 tag 版本一致，以及同名标签或 Release（含 Draft）不存在。通过后从指定提交执行 `bash native/package.sh`，生成 zip 与 `.sha256`，创建绑定该提交的未公开 Draft Release。它不推送标签，也不覆盖已有标签或 Release；重复触发同名标签会被拒绝。
 
 本地打出同一个 zip：
 
 ```bash
-APP_VERSION=0.4.3 bash native/package.sh
-# 产物：dist/Wane-0.4.3-macos.zip 与同名的 .sha256
+APP_VERSION=0.4.4 bash native/package.sh
+# 产物：dist/Wane-0.4.4-macos.zip 与同名的 .sha256
 ```
 
 `package.sh` 把 `.app` 写到临时目录，不覆盖 `native/Wane.app`。日常改完 Swift 仍用 `bash native/build.sh`。
