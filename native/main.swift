@@ -328,6 +328,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var isFetching = false
     private let fetchProcessLock = NSLock()
     private var activeFetchProcess: Process?
+    private var isTerminating = false
     /// 比当前构建新的正式 Release。没有，或这次没问成，就是 nil。
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
@@ -461,6 +462,13 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
 
         fetchProcessLock.lock()
+        if isTerminating {
+            fetchProcessLock.unlock()
+            if process.isRunning {
+                process.terminate()
+            }
+            return nil
+        }
         activeFetchProcess = process
         fetchProcessLock.unlock()
         defer {
@@ -482,6 +490,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     /// 退出时终止当前抓取的脚本进程，避免留下 Wane 拉起的 python3 子进程。
     func applicationWillTerminate(_ notification: Notification) {
         fetchProcessLock.lock()
+        isTerminating = true
         let process = activeFetchProcess
         activeFetchProcess = nil
         fetchProcessLock.unlock()
