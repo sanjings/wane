@@ -627,7 +627,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             showMessage("无法开始安装", "没有退出，也没有改动当前安装。\n额度显示不受影响。", style: .warning)
             return
         }
-        setInstallingUpdate(false)
+        // 成功开始替换后保持更新中状态直到进程退出；避免退出过程中重新允许退出/重复安装。
         NSApp.terminate(nil)
     }
 
