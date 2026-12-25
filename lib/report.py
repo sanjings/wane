@@ -2620,12 +2620,31 @@ def latest_ts(*sources):
     return max(stamps) if stamps else None
 
 
+def _auth_expired_reason(text):
+    """确认是 401/403 或明确的凭据过期时，详情短结论统一为「登录已过期」。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    if any(token in text for token in ("未配置", "密钥为空", "权限")):
+        return None
+    if "没有返回额度数据" in text:
+        return None
+    if any(token in text for token in (
+            "HTTP 401", "HTTP 403", "登录已过期", "token 已失效",
+            "密钥已失效", "密钥无效或已失效", "token 无效或已过期")):
+        return "登录已过期"
+    return None
+
+
 def short_reason(text):
     """把错误文案压成一行短标签：去掉数据源名字前缀，并截到括号或分句之前。
 
     用于「xxx 不可用 · 未配置 token」这类标题行——保留诊断信息但不占一整行。
     """
     text = (text or "").strip()
+    expired = _auth_expired_reason(text)
+    if expired:
+        return expired
     # 去掉数据源名字：避免「Cursor 不可用 · 未配置 Cursor token」这种重复
     text = text.replace("Cursor ", "").replace("DeepSeek ", "").replace("Claude ", "")
     text = text.replace("Antigravity ", "").replace("Command Code ", "")
@@ -2675,6 +2694,10 @@ def build_credential_states(cfg, cursor=None, cursor_err=None,
     )
     out = {}
     for key, service, err, data in specs:
+        menu, detail = source_places(
+            cfg, key, default=(key != "commandcode"))
+        if not (menu or detail):
+            continue
         has_cred = (cred_ids[key] is not None) if key in cred_ids else None
         current_cid = cred_ids.get(key)
         circuit = _read_circuit(state, key) if state is not None else None
@@ -4029,6 +4052,267 @@ def _expect_source_order(expect):
     expect(_detail_source_sequence(custom_payload["menu"])
            == ["deepseek", "cursor", "codex", "claude", "agy"],
            "自定义详情顺序不对：%s" % _detail_source_sequence(custom_payload["menu"]))
+
+
+def _expect_disabled_sources(expect):
+    """禁用源不读钥匙串、省略 credentials[key]；启用源仍查询并保留熔断记录。"""
+    import io
+    import shutil
+    import tempfile
+
+    disabled_cfg = deep_merge(DEFAULT_CONFIG, {
+        "claude": {"menu": False, "detail": False},
+        "cursor": {"menu": False, "detail": False},
+        "deepseek": {"menu": False, "detail": False},
+        "commandcode": {"menu": False, "detail": False},
+    })
+    guard_state = {"guardrails": {
+        "claude": {"circuit": {"status": 401, "credId": "cid-cl", "error": "HTTP 401"}},
+        "cursor": {"circuit": {"status": 403, "credId": "cid-cu", "error": "HTTP 403"}},
+        "deepseek": {"circuit": {"status": 401, "credId": "cid-ds", "error": "HTTP 401"}},
+        "commandcode": {"circuit": {"status": 403, "credId": "cid-cc", "error": "HTTP 403"}},
+    }}
+    before = json.dumps(guard_state, sort_keys=True)
+    omitted = build_credential_states(
+        disabled_cfg,
+        cursor=None, cursor_err="请求超时",
+        deepseek=None, deepseek_err="HTTP 429",
+        claude=None, claude_err="Claude 密钥已失效（登录已过期或已退出）",
+        commandcode=None, commandcode_err="Command Code 密钥无效或已失效（HTTP 401）",
+        cred_ids={"claude": "cid-cl", "cursor": "cid-cu",
+                  "deepseek": "cid-ds", "commandcode": "cid-cc"},
+        state=guard_state)
+    expect(omitted == {}, "禁用源应省略 credentials[key]：%r" % (omitted,))
+    expect(json.dumps(guard_state, sort_keys=True) == before,
+           "省略禁用源凭据状态不应删除 guardrails 熔断记录")
+
+    future = int(time.time()) + 3600
+    tmp = tempfile.mkdtemp()
+    old_config, old_state = CONFIG_PATH, STATE_PATH
+    old_cache, old_history = CACHE_DIR, HISTORY_DIR
+    old_argv, old_stdout = sys.argv, sys.stdout
+    old_run = subprocess.run
+    old_http = globals()["http_json"]
+    try:
+        cfg_path = os.path.join(tmp, "config.json")
+        cache_dir = os.path.join(tmp, "cache")
+        state_path = os.path.join(cache_dir, "state.json")
+        history_dir = os.path.join(cache_dir, "history")
+        os.makedirs(cache_dir, exist_ok=True)
+        all_off = {name: {"menu": False, "detail": False} for name in
+                   ("codex", "claude", "agy", "cursor", "deepseek", "commandcode")}
+        with open(cfg_path, "w", encoding="utf-8") as handle:
+            json.dump(all_off, handle)
+        seed = {"guardrails": {
+            "claude": {"circuit": {"status": 401, "credId": "cid-cl", "error": "HTTP 401"}},
+            "cursor": {"circuit": {"status": 403, "credId": "cid-cu", "error": "HTTP 403"}},
+            "deepseek": {"circuit": {"status": 401, "credId": "cid-ds", "error": "HTTP 401"}},
+            "commandcode": {"circuit": {"status": 403, "credId": "cid-cc", "error": "HTTP 403"}},
+        }}
+        with open(state_path, "w", encoding="utf-8") as handle:
+            json.dump(seed, handle)
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        globals()["CONFIG_PATH"] = cfg_path
+        globals()["STATE_PATH"] = state_path
+        globals()["CACHE_DIR"] = cache_dir
+        globals()["HISTORY_DIR"] = history_dir
+        subprocess.run = fake_run
+        globals()["http_json"] = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("六源全关不应发网络请求"))
+        sys.argv = ["report.py"]
+        out = io.StringIO()
+        sys.stdout = out
+        main()
+        payload = json.loads(out.getvalue())
+        expect(calls == [], "六源全关不得调用 security 查询钥匙串：%r" % (calls,))
+        expect(payload.get("credentials") == {},
+               "六源全关时 credentials 应为空：%r" % (payload.get("credentials"),))
+        with open(state_path, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        expect(saved.get("guardrails") == seed["guardrails"],
+               "六源全关刷新后应保留 guardrails 熔断记录：%r"
+               % (saved.get("guardrails"),))
+
+        enabled_cfg = {
+            "codex": {"menu": False, "detail": False},
+            "agy": {"menu": False, "detail": False},
+            "commandcode": {"menu": False, "detail": False},
+            "cursor": {"menu": True, "detail": True},
+            "claude": {"menu": True, "detail": True},
+            "deepseek": {"menu": True, "detail": True},
+        }
+        cursor_token = "a.b.c"
+        claude_key = "sk-ant-sid01-test-token"
+        deepseek_key = "sk-test-deepseek"
+        secrets = {
+            "cursor-access-token": cursor_token,
+            "claude-session-key": claude_key,
+            "deepseek-api-key": deepseek_key,
+        }
+        now = time.time()
+        state_seed = {
+            "cursor": {
+                "ts": now, "credId": cred_id(cursor_token),
+                "modelsPct": 12.0, "otherPct": 34.0, "totalPct": 20.0,
+                "grok": None, "tokenExp": None, "error": None,
+            },
+            "claude": {
+                "ts": now, "credId": cred_id(claude_key),
+                "session": {"pct": 10.0, "resetsAt": future}, "week": None,
+                "models": [], "extra": None, "error": None,
+            },
+            "deepseek": {
+                "ts": now, "credId": cred_id(deepseek_key),
+                "total": "10.00", "currency": "CNY", "available": True,
+                "granted": "0.00", "toppedUp": "10.00", "error": None,
+            },
+            "guardrails": {"commandcode": {"circuit": {
+                "status": 403, "credId": "cid-cc", "error": "HTTP 403"}}},
+        }
+        with open(cfg_path, "w", encoding="utf-8") as handle:
+            json.dump(enabled_cfg, handle)
+        with open(state_path, "w", encoding="utf-8") as handle:
+            json.dump(state_seed, handle)
+        calls.clear()
+
+        def fake_enabled_run(command, **kwargs):
+            calls.append(list(command))
+            service = command[command.index("-s") + 1] if "-s" in command else ""
+            secret = secrets.get(service)
+            if secret is None:
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout=secret + "\n", stderr="")
+
+        subprocess.run = fake_enabled_run
+        out = io.StringIO()
+        sys.stdout = out
+        main()
+        payload = json.loads(out.getvalue())
+        expect(any("cursor-access-token" in c and "-w" in c for c in calls),
+               "启用 Cursor 仍应调用 security -w：%r" % (calls,))
+        expect(any("claude-session-key" in c and "-w" in c for c in calls),
+               "启用 Claude 仍应调用 security -w：%r" % (calls,))
+        expect(any("deepseek-api-key" in c and "-w" in c for c in calls),
+               "启用 DeepSeek 仍应调用 security -w：%r" % (calls,))
+        expect(not any("commandcode" in " ".join(c) for c in calls),
+               "禁用 Command Code 不应查询钥匙串：%r" % (calls,))
+        creds = payload.get("credentials") or {}
+        expect(all(creds.get(k, {}).get("status") == "configured"
+                   for k in ("cursor", "claude", "deepseek")),
+               "启用源凭据状态应为 configured：%r" % (creds,))
+        expect("commandcode" not in creds,
+               "禁用源不应出现在 credentials：%r" % (creds,))
+        with open(state_path, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        expect(saved.get("guardrails", {}).get("commandcode")
+               == state_seed["guardrails"]["commandcode"],
+               "禁用源熔断记录应保留：%r" % (saved.get("guardrails"),))
+    finally:
+        subprocess.run = old_run
+        globals()["http_json"] = old_http
+        globals()["CONFIG_PATH"] = old_config
+        globals()["STATE_PATH"] = old_state
+        globals()["CACHE_DIR"] = old_cache
+        globals()["HISTORY_DIR"] = old_history
+        sys.argv = old_argv
+        sys.stdout = old_stdout
+        shutil.rmtree(tmp)
+
+
+def _expect_auth_expired_status(expect):
+    """401/403 归 invalid 且详情短结论为「登录已过期」；网络/429 不误判，换密钥解锁。"""
+    for raw in (
+            "Claude 密钥已失效（登录已过期或已退出）",
+            "Cursor token 已失效（到期或在 Cursor 里重新登录过）",
+            "DeepSeek 密钥已失效（可能被删除或重建）：见 README「配置 DeepSeek 密钥」",
+            "Command Code 密钥无效或已失效（HTTP 401）",
+            "Command Code 密钥无效或已失效（HTTP 403）",
+            "HTTP 403"):
+        expect(short_reason(raw) == "登录已过期",
+               "确认 401/403 的详情短结论应为「登录已过期」：%s -> %s"
+               % (raw, short_reason(raw)))
+    for raw, shown in (
+            ("HTTP 429", "HTTP 429"),
+            ("请求超时", "请求超时"),
+            ("未配置密钥", "未配置密钥"),
+            ("Claude 密钥已失效（接口没有返回额度数据）", "密钥已失效"),
+            ("没有订阅用量权限（Invalid authorization）", "没有订阅用量权限")):
+        expect(short_reason(raw) == shown,
+               "非 401/403 的详情短结论不应改成登录已过期：%s -> %s"
+               % (raw, short_reason(raw)))
+
+    expect(credential_status_entry("svc", has_cred=True, err="HTTP 401")
+           == {"status": "invalid", "service": "svc"}, "401 应归 invalid")
+    expect(credential_status_entry("svc", has_cred=True, err="HTTP 403")
+           == {"status": "invalid", "service": "svc"}, "403 应归 invalid")
+    expect(credential_status_entry(
+        "svc", has_cred=True, circuit={"status": 403, "credId": "c1", "error": "x"},
+        current_cid="c1")["status"] == "invalid", "403 熔断且同凭据应归 invalid")
+    for err in ("请求超时", "HTTP 429", "网络不可达（timed out）"):
+        expect(credential_status_entry("svc", has_cred=True, err=err)["status"]
+               == "configured", "网络类错误不归 invalid：%s" % err)
+
+    enabled_cfg = deep_merge(DEFAULT_CONFIG, {"commandcode": {"menu": False, "detail": False}})
+    enabled_states = build_credential_states(
+        enabled_cfg,
+        cursor=None, cursor_err="请求超时",
+        deepseek=None, deepseek_err="HTTP 429",
+        claude=None, claude_err="Claude 密钥已失效（登录已过期或已退出）",
+        cred_ids={"claude": "cid-cl", "cursor": "cid-cu", "deepseek": "cid-ds"},
+        state={"guardrails": {"claude": {"circuit": {
+            "status": 401, "credId": "cid-cl", "error": "HTTP 401"}}}})
+    expect(enabled_states.get("claude", {}).get("status") == "invalid",
+           "401 熔断应归 invalid：%r" % (enabled_states.get("claude"),))
+    expect(enabled_states.get("cursor", {}).get("status") == "configured",
+           "超时应保持 configured：%r" % (enabled_states.get("cursor"),))
+    expect(enabled_states.get("deepseek", {}).get("status") == "configured",
+           "429 应保持 configured：%r" % (enabled_states.get("deepseek"),))
+    expect("commandcode" not in enabled_states,
+           "关闭的 Command Code 不应出现在 credentials")
+
+    future = int(time.time()) + 3600
+    codex = {"primaryPct": 4, "secondaryPct": 60, "ts": 100}
+    claude_ok = {
+        "session": {"pct": 12, "resetsAt": future},
+        "week": {"pct": 34, "resetsAt": future},
+        "models": [], "extra": None, "error": None, "ts": 100,
+    }
+    cursor_ok = {"modelsPct": 10, "otherPct": 20, "totalPct": 15, "ts": 100}
+    deepseek_ok = {"total": "30", "currency": "CNY", "available": True,
+                   "granted": "1", "toppedUp": "29", "error": None, "ts": 100}
+    agy = {"ts": 100, "buckets": []}
+    detail_cfg = deep_merge(DEFAULT_CONFIG, {"agy": {"menu": False, "detail": False}})
+    detail = build_payload(
+        detail_cfg, cursor_ok, None, False, deepseek_ok, None, False,
+        codex, None, False, None, "Claude 密钥已失效（登录已过期或已退出）", False,
+        agy, None, False)
+    claude_section = _menu_sections(detail["menu"])[1]
+    expect(_empty_title_ok(claude_section[0], "Claude 不可用", "登录已过期")
+           and len(claude_section) == 3,
+           "Claude 401 详情短结论应为登录已过期且不增加行：%r" % (claude_section,))
+
+    now = time.time()
+    unlock_state = {"guardrails": {"claude": {"circuit": {
+        "status": 401, "credId": "old-cid", "error": "HTTP 401"}}}}
+    refreshed_calls = {"n": 0}
+
+    def refreshed():
+        refreshed_calls["n"] += 1
+        return {"ts": now, "credId": "new-cid", "session": {"pct": 21.0},
+                "week": None, "models": [], "extra": None, "error": None}
+
+    ready, err, _, _ = resolve_guarded(
+        "claude", True, refreshed, None, False, unlock_state,
+        current_cid="new-cid", now=now)
+    expect(refreshed_calls["n"] == 1 and err is None
+           and ready["session"]["pct"] == 21.0
+           and _read_circuit(unlock_state, "claude") is None,
+           "更换凭据后应解除 401 熔断并重新取数")
 
 
 def _expect_guardrails(expect):
@@ -6627,6 +6911,8 @@ def self_test():
         shutil.rmtree(probe)
 
     _expect_guardrails(expect)
+    _expect_disabled_sources(expect)
+    _expect_auth_expired_status(expect)
     _expect_source_order(expect)
     _expect_empty_states(expect)
     _expect_menu_detail(expect)
@@ -6691,14 +6977,19 @@ def main():
     def provider_cred_id(key):
         if key in cred_ids:
             return cred_ids[key]
-        if key == "cursor":
-            cid = current_cred_id(read_cursor_token)
-        elif key == "claude":
-            cid = current_cred_id(
-                lambda: read_claude_key(claude_service_name(cfg)))
-        elif key == "deepseek":
-            service = cfg["deepseek"]["keychainService"]
-            cid = current_cred_id(lambda: read_deepseek_key(service))
+        if key in ("cursor", "claude", "deepseek"):
+            menu, detail = source_places(cfg, key)
+            if menu or detail:
+                if key == "cursor":
+                    cid = current_cred_id(read_cursor_token)
+                elif key == "claude":
+                    cid = current_cred_id(
+                        lambda: read_claude_key(claude_service_name(cfg)))
+                else:
+                    service = cfg["deepseek"]["keychainService"]
+                    cid = current_cred_id(lambda: read_deepseek_key(service))
+            else:
+                cid = None
         elif key == "commandcode":
             menu, detail = source_places(cfg, "commandcode", default=False)
             if menu or detail:

@@ -106,8 +106,8 @@ extension SettingsFormLayout {
         }
         if CredentialStatus.configured.badgeText != "已配置"
             || CredentialStatus.missing.badgeText != "未配置"
-            || CredentialStatus.invalid.badgeText != "已失效" {
-            throw SettingsFormLayoutTestFailure(description: "凭据状态胶囊文案不对")
+            || CredentialStatus.invalid.badgeText != "登录已过期" {
+            throw SettingsFormLayoutTestFailure(description: "凭据状态胶囊文案不对（401/403 应为登录已过期）")
         }
         if credentialButtonTitle(for: .claude, status: .missing) != "配置密钥…"
             || credentialButtonTitle(for: .claude, status: .configured) != "更换密钥…"
@@ -168,8 +168,9 @@ extension SettingsFormLayout {
     }
 
     private static func expectQuitAndActionRow() throws {
-        if quitTitle != "退出 Wane" || updateInstallingStatus != "正在安装更新，请稍候" {
-            throw SettingsFormLayoutTestFailure(description: "退出按钮和更新中提示文案不对")
+        if quitTitle != "退出 Wane" || updateInstallingStatus != "正在安装更新，请稍候"
+            || configErrorHelp != "没有改动文件。修好 config.json 后关掉窗口再打开。" {
+            throw SettingsFormLayoutTestFailure(description: "退出按钮、更新中提示或配置兜底说明文案不对")
         }
         let normal = quitControlState(isInstallingUpdate: false)
         if normal.title != quitTitle || !normal.isEnabled || normal.statusOverride != nil

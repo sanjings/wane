@@ -47,6 +47,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var actionRightGroup: NSStackView?
     private var statusAboveRow: NSStackView?
     private var statusMaxWidthConstraint: NSLayoutConstraint?
+    private var fallbackQuitButton: NSButton?
     private static var shared: SettingsWindowController?
 
     static func show(
@@ -154,6 +155,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stack.spacing = 8
         let inset = CGFloat(SettingsFormLayout.actionRowHorizontalInset)
         stack.edgeInsets = NSEdgeInsets(top: 16, left: inset, bottom: 16, right: inset)
+        let contentWidth = CGFloat(SettingsFormLayout.actionRowContentWidth())
 
         do {
             let root = try ConfigStore.load(from: configPath)
@@ -194,7 +196,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             let note = wrappingLabel(SettingsFormLayout.saveHelp, size: 12, color: .secondaryLabelColor)
             stack.addArrangedSubview(note)
 
-            let contentWidth = CGFloat(SettingsFormLayout.actionRowContentWidth())
             let statusAbove = NSStackView()
             statusAbove.orientation = .horizontal
             statusAbove.alignment = .centerY
@@ -234,9 +235,31 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         } catch {
             stack.addArrangedSubview(wrappingLabel(error.localizedDescription, size: 13, color: .labelColor))
             stack.addArrangedSubview(wrappingLabel(
-                "没有改动文件。修好 config.json 后关掉窗口再打开。",
+                SettingsFormLayout.configErrorHelp,
                 size: 12,
                 color: .secondaryLabelColor))
+            let quit = NSButton(
+                title: SettingsFormLayout.quitTitle,
+                target: self,
+                action: #selector(quitClicked))
+            quit.bezelStyle = .rounded
+            quit.setAccessibilityLabel(SettingsFormLayout.quitTitle)
+            quit.identifier = NSUserInterfaceItemIdentifier("settings.quit")
+            quit.cell?.wraps = false
+            quit.cell?.lineBreakMode = .byClipping
+            quit.setContentHuggingPriority(.required, for: .horizontal)
+            quit.setContentCompressionResistancePriority(.required, for: .horizontal)
+            fallbackQuitButton = quit
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let bottom = NSStackView(views: [quit, spacer])
+            bottom.orientation = .horizontal
+            bottom.alignment = .centerY
+            bottom.spacing = CGFloat(SettingsFormLayout.actionRowSpacing)
+            bottom.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+            stack.addArrangedSubview(bottom)
+            applyQuitState(SettingsFormLayout.quitControlState(isInstallingUpdate: installingUpdate), to: quit)
         }
 
         mount(stack)
@@ -268,10 +291,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard installingUpdate != installing else { return }
         installingUpdate = installing
         let state = SettingsFormLayout.quitControlState(isInstallingUpdate: installing)
-        controls?.quitButton.title = state.title
-        controls?.quitButton.isEnabled = state.isEnabled
-        controls?.quitButton.toolTip = state.toolTip
-        controls?.quitButton.setAccessibilityHelp(state.accessibilityHelp ?? "")
+        applyQuitState(state, to: controls?.quitButton)
+        applyQuitState(state, to: fallbackQuitButton)
         if let override = state.statusOverride {
             statusBeforeUpdate = controls?.status.stringValue ?? ""
             setStatus(override)
@@ -280,6 +301,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             statusBeforeUpdate = nil
             setStatus(previous)
         }
+    }
+
+    private func applyQuitState(_ state: SettingsFormLayout.QuitControlState, to button: NSButton?) {
+        button?.title = state.title
+        button?.isEnabled = state.isEnabled
+        button?.toolTip = state.toolTip
+        button?.setAccessibilityHelp(state.accessibilityHelp ?? "")
     }
 
     private func setStatus(_ text: String) {

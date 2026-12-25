@@ -328,6 +328,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var isFetching = false
     private let fetchProcessLock = NSLock()
     private var activeFetchProcess: Process?
+    private var isTerminating = false
     /// 比当前构建新的正式 Release。没有，或这次没问成，就是 nil。
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
@@ -461,6 +462,13 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
 
         fetchProcessLock.lock()
+        if isTerminating {
+            fetchProcessLock.unlock()
+            if process.isRunning {
+                process.terminate()
+            }
+            return nil
+        }
         activeFetchProcess = process
         fetchProcessLock.unlock()
         defer {
@@ -482,6 +490,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     /// 退出时终止当前抓取的脚本进程，避免留下 Wane 拉起的 python3 子进程。
     func applicationWillTerminate(_ notification: Notification) {
         fetchProcessLock.lock()
+        isTerminating = true
         let process = activeFetchProcess
         activeFetchProcess = nil
         fetchProcessLock.unlock()
@@ -618,7 +627,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             showMessage("无法开始安装", "没有退出，也没有改动当前安装。\n额度显示不受影响。", style: .warning)
             return
         }
-        setInstallingUpdate(false)
+        // 成功开始替换后保持更新中状态直到进程退出；避免退出过程中重新允许退出/重复安装。
         NSApp.terminate(nil)
     }
 
