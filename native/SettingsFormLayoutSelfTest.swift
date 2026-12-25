@@ -168,8 +168,9 @@ extension SettingsFormLayout {
     }
 
     private static func expectQuitAndActionRow() throws {
-        if quitTitle != "退出 Wane" || updateInstallingStatus != "正在安装更新，请稍候" {
-            throw SettingsFormLayoutTestFailure(description: "退出按钮和更新中提示文案不对")
+        if quitTitle != "退出 Wane" || updateInstallingStatus != "正在安装更新，请稍候"
+            || configErrorHelp != "没有改动文件。修好 config.json 后关掉窗口再打开。" {
+            throw SettingsFormLayoutTestFailure(description: "退出按钮、更新中提示或配置兜底说明文案不对")
         }
         let normal = quitControlState(isInstallingUpdate: false)
         if normal.title != quitTitle || !normal.isEnabled || normal.statusOverride != nil

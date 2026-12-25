@@ -27,6 +27,7 @@ enum SettingsFormLayout {
     static let saveAndCloseTitle = "保存并关闭"
     static let quitTitle = "退出 Wane"
     static let updateInstallingStatus = "正在安装更新，请稍候"
+    static let configErrorHelp = "没有改动文件。修好 config.json 后关掉窗口再打开。"
 
     /// 底部操作行：左右各留 20pt 内边距，两个按钮组之间至少留 24pt。
     static let actionRowHorizontalInset: Double = 20
