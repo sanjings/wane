@@ -13,6 +13,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let credentialStatus: (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus
     private let onConfigureCredential: (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void
     private let environmentStatus: (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus
+    private let onQuit: () -> Void
+    private let isInstallingUpdate: () -> Bool
     private let autoStartPresentation: () -> AutoStartPresentation
     private let onAutoStartChange: (Bool) -> AutoStartPresentation
     private let initialGuideSource: OnboardingGuide.Source?
@@ -40,6 +42,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var guideConfirmed: Set<OnboardingGuide.Source> = []
     private var reopenGuideButton: NSButton?
     private var didScrollToStart = false
+    private var installingUpdate = false
+    private var statusBeforeUpdate: String?
+    private var actionRightGroup: NSStackView?
+    private var statusAboveRow: NSStackView?
+    private var statusMaxWidthConstraint: NSLayoutConstraint?
     private static var shared: SettingsWindowController?
 
     static func show(
@@ -50,6 +57,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         credentialStatus: @escaping (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus,
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
+        onQuit: @escaping () -> Void,
+        isInstallingUpdate: @escaping () -> Bool,
         autoStartPresentation: @escaping () -> AutoStartPresentation,
         onAutoStartChange: @escaping (Bool) -> AutoStartPresentation
     ) {
@@ -57,6 +66,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             existing.refreshAutoStartFromSystem()
+            existing.setInstallingUpdate(isInstallingUpdate())
             if let source = initialGuideSource {
                 existing.presentGuide(focus: source)
             }
@@ -70,6 +80,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             credentialStatus: credentialStatus,
             onConfigureCredential: onConfigureCredential,
             environmentStatus: environmentStatus,
+            onQuit: onQuit,
+            isInstallingUpdate: isInstallingUpdate,
             autoStartPresentation: autoStartPresentation,
             onAutoStartChange: onAutoStartChange)
         shared = controller
@@ -86,6 +98,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         credentialStatus: @escaping (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus,
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
+        onQuit: @escaping () -> Void,
+        isInstallingUpdate: @escaping () -> Bool,
         autoStartPresentation: @escaping () -> AutoStartPresentation,
         onAutoStartChange: @escaping (Bool) -> AutoStartPresentation,
         onboardingStore: OnboardingGuide.Store = OnboardingGuide.Store()
@@ -97,6 +111,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.credentialStatus = credentialStatus
         self.onConfigureCredential = onConfigureCredential
         self.environmentStatus = environmentStatus
+        self.onQuit = onQuit
+        self.isInstallingUpdate = isInstallingUpdate
         self.autoStartPresentation = autoStartPresentation
         self.onAutoStartChange = onAutoStartChange
         self.onboardingStore = onboardingStore
@@ -136,7 +152,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        let inset = CGFloat(SettingsFormLayout.actionRowHorizontalInset)
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: inset, bottom: 16, right: inset)
 
         do {
             let root = try ConfigStore.load(from: configPath)
@@ -149,6 +166,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 target: self,
                 applyAction: #selector(applyClicked),
                 saveCloseAction: #selector(saveCloseClicked),
+                quitAction: #selector(quitClicked),
                 checkAction: #selector(checkClicked))
             self.controls = controls
             installAutoStart(into: stack)
@@ -175,11 +193,44 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             }
             let note = wrappingLabel(SettingsFormLayout.saveHelp, size: 12, color: .secondaryLabelColor)
             stack.addArrangedSubview(note)
-            let bottom = NSStackView(views: [controls.applyButton, controls.saveCloseButton, controls.status])
+
+            let contentWidth = CGFloat(SettingsFormLayout.actionRowContentWidth())
+            let statusAbove = NSStackView()
+            statusAbove.orientation = .horizontal
+            statusAbove.alignment = .centerY
+            statusAbove.spacing = 0
+            statusAbove.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+            statusAbove.isHidden = true
+            statusAboveRow = statusAbove
+            stack.addArrangedSubview(statusAbove)
+
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            spacer.widthAnchor.constraint(
+                greaterThanOrEqualToConstant: CGFloat(SettingsFormLayout.actionRowMinSideGap)).isActive = true
+
+            let rightGroup = NSStackView(views: [
+                controls.status, controls.applyButton, controls.saveCloseButton,
+            ])
+            rightGroup.orientation = .horizontal
+            rightGroup.alignment = .centerY
+            rightGroup.spacing = CGFloat(SettingsFormLayout.actionRowSpacing)
+            rightGroup.setContentHuggingPriority(.required, for: .horizontal)
+            rightGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
+            actionRightGroup = rightGroup
+
+            let bottom = NSStackView(views: [controls.quitButton, spacer, rightGroup])
             bottom.orientation = .horizontal
             bottom.alignment = .centerY
-            bottom.spacing = 12
+            bottom.spacing = CGFloat(SettingsFormLayout.actionRowSpacing)
+            bottom.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
             stack.addArrangedSubview(bottom)
+
+            let maxWidth = controls.status.widthAnchor.constraint(lessThanOrEqualToConstant: contentWidth)
+            maxWidth.isActive = true
+            statusMaxWidthConstraint = maxWidth
+            updateStatusPlacement()
         } catch {
             stack.addArrangedSubview(wrappingLabel(error.localizedDescription, size: 13, color: .labelColor))
             stack.addArrangedSubview(wrappingLabel(
@@ -189,6 +240,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
 
         mount(stack)
+        updateStatusPlacement()
+        setInstallingUpdate(isInstallingUpdate())
     }
 
     @objc private func applyClicked() {
@@ -197,6 +250,90 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func saveCloseClicked() {
         finish(after: .saveAndClose)
+    }
+
+    @objc private func quitClicked() {
+        guard SettingsFormLayout.quitAction(isInstallingUpdate: installingUpdate) == .quitWithoutSaving else {
+            return
+        }
+        onQuit()
+    }
+
+    /// 外部更新状态变化时同步到底部操作行；安装结束恢复可用并清掉更新提示。
+    static func updateInstallingState(_ installing: Bool) {
+        shared?.setInstallingUpdate(installing)
+    }
+
+    private func setInstallingUpdate(_ installing: Bool) {
+        guard installingUpdate != installing else { return }
+        installingUpdate = installing
+        let state = SettingsFormLayout.quitControlState(isInstallingUpdate: installing)
+        controls?.quitButton.title = state.title
+        controls?.quitButton.isEnabled = state.isEnabled
+        controls?.quitButton.toolTip = state.toolTip
+        controls?.quitButton.setAccessibilityHelp(state.accessibilityHelp ?? "")
+        if let override = state.statusOverride {
+            statusBeforeUpdate = controls?.status.stringValue ?? ""
+            setStatus(override)
+        } else {
+            let previous = statusBeforeUpdate ?? ""
+            statusBeforeUpdate = nil
+            setStatus(previous)
+        }
+    }
+
+    private func setStatus(_ text: String) {
+        guard let controls else { return }
+        if installingUpdate && text != SettingsFormLayout.updateInstallingStatus {
+            statusBeforeUpdate = text
+            controls.status.stringValue = SettingsFormLayout.updateInstallingStatus
+        } else {
+            controls.status.stringValue = text
+        }
+        updateStatusPlacement()
+    }
+
+    private func updateStatusPlacement() {
+        guard let controls, let rightGroup = actionRightGroup, let statusAbove = statusAboveRow else { return }
+        let status = controls.status
+        let contentWidth = CGFloat(SettingsFormLayout.actionRowContentWidth())
+        let text = status.stringValue
+        let font = status.font ?? .systemFont(ofSize: 12)
+        let measured = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 2
+        let placement = SettingsFormLayout.actionRowStatusPlacement(
+            contentWidth: Double(contentWidth),
+            quitWidth: Double(controls.quitButton.fittingSize.width),
+            applyWidth: Double(controls.applyButton.fittingSize.width),
+            saveCloseWidth: Double(controls.saveCloseButton.fittingSize.width),
+            statusWidth: text.isEmpty ? 0 : Double(measured))
+        switch placement {
+        case .inline(let maxWidth):
+            if status.superview !== rightGroup {
+                statusAbove.removeArrangedSubview(status)
+                status.removeFromSuperview()
+                rightGroup.insertArrangedSubview(status, at: 0)
+            }
+            statusAbove.isHidden = true
+            status.maximumNumberOfLines = 1
+            status.lineBreakMode = .byTruncatingTail
+            status.setContentHuggingPriority(.required, for: .horizontal)
+            statusMaxWidthConstraint?.constant = CGFloat(maxWidth)
+            status.isHidden = text.isEmpty
+        case .aboveRow:
+            if status.superview !== statusAbove {
+                rightGroup.removeArrangedSubview(status)
+                status.removeFromSuperview()
+                statusAbove.addArrangedSubview(status)
+            }
+            statusAbove.isHidden = text.isEmpty
+            status.maximumNumberOfLines = 0
+            status.lineBreakMode = .byWordWrapping
+            status.preferredMaxLayoutWidth = contentWidth
+            status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            statusMaxWidthConstraint?.constant = contentWidth
+            status.isHidden = text.isEmpty
+        }
+        resizeDocument()
     }
 
     /// 「应用」停在窗口里。「保存并关闭」只在写入成功后关闭。
@@ -276,9 +413,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         if fetchClamped {
             controls.cacheFetch.stringValue = ConfigStore.formatNumber(clampedFetch)
-            controls.status.stringValue = "已保存（网络缓存已钳制为 \(ConfigStore.minimumCacheFetchSeconds) 秒）"
+            setStatus("已保存（网络缓存已钳制为 \(ConfigStore.minimumCacheFetchSeconds) 秒）")
         } else {
-            controls.status.stringValue = "已保存，下一轮刷新生效。"
+            setStatus("已保存，下一轮刷新生效。")
         }
         activeDeepSeekService = service
         activeClaudeService = claudeService
@@ -940,9 +1077,17 @@ private final class SettingsControls {
     let updateStatus: NSTextField
     let applyButton: NSButton
     let saveCloseButton: NSButton
+    let quitButton: NSButton
     let status: NSTextField
 
-    init(form: ConfigStore.Form, target: AnyObject, applyAction: Selector, saveCloseAction: Selector, checkAction: Selector) {
+    init(
+        form: ConfigStore.Form,
+        target: AnyObject,
+        applyAction: Selector,
+        saveCloseAction: Selector,
+        quitAction: Selector,
+        checkAction: Selector
+    ) {
         cursorMenu = checkbox("菜单栏", on: form.cursorMenu)
         cursorDetail = checkbox("详情", on: form.cursorDetail)
         codexMenu = checkbox("菜单栏", on: form.codexMenu)
@@ -977,11 +1122,21 @@ private final class SettingsControls {
         saveCloseButton = NSButton(title: SettingsFormLayout.saveAndCloseTitle, target: target, action: saveCloseAction)
         saveCloseButton.bezelStyle = .rounded
         saveCloseButton.keyEquivalent = "\r"
-        status = NSTextField(labelWithString: form.cacheFetchClamped
+        quitButton = NSButton(title: SettingsFormLayout.quitTitle, target: target, action: quitAction)
+        quitButton.bezelStyle = .rounded
+        quitButton.setAccessibilityLabel(SettingsFormLayout.quitTitle)
+        quitButton.identifier = NSUserInterfaceItemIdentifier("settings.quit")
+        for button in [applyButton, saveCloseButton, quitButton] {
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        status = NSTextField(wrappingLabelWithString: form.cacheFetchClamped
             ? "网络缓存已按最低 \(ConfigStore.minimumCacheFetchSeconds) 秒读取"
             : "")
         status.font = .systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
+        status.identifier = NSUserInterfaceItemIdentifier("settings.status")
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
     func menuButton(_ source: SettingsFormLayout.SourceID) -> NSButton {
@@ -1440,6 +1595,8 @@ extension SettingsWindowController {
             credentialStatus: { kind, _ in credentialStatuses[kind] ?? .missing },
             onConfigureCredential: { _, _, done in done(false) },
             environmentStatus: { _ in .missing },
+            onQuit: {},
+            isInstallingUpdate: { false },
             autoStartPresentation: autoStartPresentation,
             onAutoStartChange: onAutoStartChange,
             onboardingStore: store)

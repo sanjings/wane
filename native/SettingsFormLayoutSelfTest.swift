@@ -25,6 +25,7 @@ extension SettingsFormLayout {
         try expectSections()
         try expectCopy()
         try expectCloseBehavior()
+        try expectQuitAndActionRow()
         try expectHeightFitsLaptop()
     }
 
@@ -163,6 +164,63 @@ extension SettingsFormLayout {
         }
         if !shouldCloseWindow(after: .saveAndClose, succeeded: true) {
             throw SettingsFormLayoutTestFailure(description: "「保存并关闭」只在写入成功后关闭")
+        }
+    }
+
+    private static func expectQuitAndActionRow() throws {
+        if quitTitle != "退出 Wane" || updateInstallingStatus != "正在安装更新，请稍候" {
+            throw SettingsFormLayoutTestFailure(description: "退出按钮和更新中提示文案不对")
+        }
+        let normal = quitControlState(isInstallingUpdate: false)
+        if normal.title != quitTitle || !normal.isEnabled || normal.statusOverride != nil
+            || normal.toolTip != nil || normal.accessibilityHelp != nil {
+            throw SettingsFormLayoutTestFailure(description: "正常状态下退出按钮应可用且不带更新提示")
+        }
+        let installing = quitControlState(isInstallingUpdate: true)
+        if installing.title != quitTitle || installing.isEnabled
+            || installing.statusOverride != updateInstallingStatus
+            || installing.toolTip != updateInstallingStatus
+            || installing.accessibilityHelp != updateInstallingStatus {
+            throw SettingsFormLayoutTestFailure(description: "安装更新期间应禁用退出并按原文提示")
+        }
+        if quitAction(isInstallingUpdate: false) != .quitWithoutSaving
+            || quitAction(isInstallingUpdate: true) != .ignore {
+            throw SettingsFormLayoutTestFailure(description: "正常时退出应直接放弃草稿，更新中应忽略")
+        }
+
+        let contentWidth = actionRowContentWidth()
+        if contentWidth != 400 {
+            throw SettingsFormLayoutTestFailure(description: "440pt 窗宽扣掉左右 20pt 后应剩 400pt")
+        }
+        let quitWidth = 92.0
+        let applyWidth = 60.0
+        let saveCloseWidth = 108.0
+        let minimumWidth = actionRowMinimumWidth(
+            quitWidth: quitWidth, applyWidth: applyWidth, saveCloseWidth: saveCloseWidth)
+        if minimumWidth > contentWidth {
+            throw SettingsFormLayoutTestFailure(description: "三按钮与 24pt 最小间距应能放进 400pt")
+        }
+        if minimumWidth != quitWidth + 24 + applyWidth + saveCloseWidth + 8 {
+            throw SettingsFormLayoutTestFailure(description: "操作行最小宽度应保留 24pt 左右间距和 8pt 按钮间距")
+        }
+        let expectedInlineMax = contentWidth - quitWidth - 24 - applyWidth - saveCloseWidth - 16
+        if actionRowStatusPlacement(
+            contentWidth: contentWidth, quitWidth: quitWidth, applyWidth: applyWidth,
+            saveCloseWidth: saveCloseWidth, statusWidth: 40) != .inline(maxWidth: expectedInlineMax) {
+            throw SettingsFormLayoutTestFailure(description: "短状态文字应留在右侧按钮组内")
+        }
+        if actionRowStatusPlacement(
+            contentWidth: contentWidth, quitWidth: quitWidth, applyWidth: applyWidth,
+            saveCloseWidth: saveCloseWidth, statusWidth: expectedInlineMax) != .inline(maxWidth: expectedInlineMax) {
+            throw SettingsFormLayoutTestFailure(description: "刚好放下的状态文字不应被挪走")
+        }
+        if actionRowStatusPlacement(
+            contentWidth: contentWidth, quitWidth: quitWidth, applyWidth: applyWidth,
+            saveCloseWidth: saveCloseWidth, statusWidth: expectedInlineMax + 1) != .aboveRow {
+            throw SettingsFormLayoutTestFailure(description: "超长状态文字应挪到操作行上方，不能挤压按钮")
+        }
+        if quitWidth + 24 + 40 + 8 + applyWidth + 8 + saveCloseWidth > contentWidth {
+            throw SettingsFormLayoutTestFailure(description: "行内状态文字与按钮组不应挤占两侧 24pt 间距")
         }
     }
 

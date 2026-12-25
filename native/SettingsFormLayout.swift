@@ -25,6 +25,80 @@ enum SettingsFormLayout {
 
     static let applyTitle = "应用"
     static let saveAndCloseTitle = "保存并关闭"
+    static let quitTitle = "退出 Wane"
+    static let updateInstallingStatus = "正在安装更新，请稍候"
+
+    /// 底部操作行：左右各留 20pt 内边距，两个按钮组之间至少留 24pt。
+    static let actionRowHorizontalInset: Double = 20
+    static let actionRowSpacing: Double = 8
+    static let actionRowMinSideGap: Double = 24
+
+    static func actionRowContentWidth(windowWidth: Double = windowWidth) -> Double {
+        windowWidth - actionRowHorizontalInset * 2
+    }
+
+    /// 状态文字放到操作行上方时，三按钮加最小左右间距仍需要的最小宽度。
+    static func actionRowMinimumWidth(
+        quitWidth: Double,
+        applyWidth: Double,
+        saveCloseWidth: Double,
+        spacing: Double = actionRowSpacing,
+        minSideGap: Double = actionRowMinSideGap
+    ) -> Double {
+        quitWidth + minSideGap + applyWidth + saveCloseWidth + spacing
+    }
+
+    enum ActionRowStatusPlacement: Equatable {
+        case inline(maxWidth: Double)
+        case aboveRow
+    }
+
+    /// 状态文字较短时留在右侧按钮组内，并限制最大宽度；
+    /// 放不下时挪到操作行上方，绝不压缩按钮或两侧间距。
+    static func actionRowStatusPlacement(
+        contentWidth: Double,
+        quitWidth: Double,
+        applyWidth: Double,
+        saveCloseWidth: Double,
+        statusWidth: Double,
+        spacing: Double = actionRowSpacing,
+        minSideGap: Double = actionRowMinSideGap
+    ) -> ActionRowStatusPlacement {
+        let inlineMaxWidth = contentWidth
+            - quitWidth - minSideGap - applyWidth - saveCloseWidth - spacing * 2
+        if inlineMaxWidth > 0 && statusWidth <= inlineMaxWidth {
+            return .inline(maxWidth: inlineMaxWidth)
+        }
+        return .aboveRow
+    }
+
+    struct QuitControlState: Equatable {
+        var title: String
+        var isEnabled: Bool
+        var statusOverride: String?
+        var toolTip: String?
+        var accessibilityHelp: String?
+    }
+
+    /// 安装更新期间禁用「退出 Wane」，标题不变，并在状态位和辅助提示里说明原因。
+    static func quitControlState(isInstallingUpdate: Bool) -> QuitControlState {
+        QuitControlState(
+            title: quitTitle,
+            isEnabled: !isInstallingUpdate,
+            statusOverride: isInstallingUpdate ? updateInstallingStatus : nil,
+            toolTip: isInstallingUpdate ? updateInstallingStatus : nil,
+            accessibilityHelp: isInstallingUpdate ? updateInstallingStatus : nil)
+    }
+
+    enum QuitAction: Equatable {
+        case ignore
+        case quitWithoutSaving
+    }
+
+    /// 退出不弹确认、不写入草稿；安装更新期间忽略手动退出。
+    static func quitAction(isInstallingUpdate: Bool) -> QuitAction {
+        isInstallingUpdate ? .ignore : .quitWithoutSaving
+    }
 
     static let notificationHelp = "达到预警、危险，或余额低于阈值时各提醒一次。同一重置周期不重复。关掉后不再发送。"
     static let credentialHelp = "密钥仅写入本机钥匙串，不保存在配置文件中；更换后会立即校验并刷新，无需点击「应用」。"
