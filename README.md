@@ -167,7 +167,7 @@ pkill -f "Wane.app/Contents/MacOS/wane"
 
 | 项目 | 获取方式 | 凭证 | 说明 |
 |---|---|---|---|
-| ChatGPT 额度 | **本地解析** `~/.codex/sessions` 与 `~/.codex/archived_sessions` 会话记录 | 无需（订阅登录态由 Codex CLI 维护） | 无网络请求；数据随 Codex 任务结束更新 |
+| ChatGPT 额度 | **官方 `codex app-server`** 的 `account/rateLimits/read`（本机已安装官方 Codex CLI） | 无需（订阅登录态由 Codex CLI 维护） | 无 Wane 自写 HTTP；低频查询，锁屏/休眠时跳过 |
 | Cursor 双池额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage` | macOS Keychain，service = `cursor-access-token`（**需手动配置一次**） | 月度 Models / Others。未公开接口，已做容错 |
 | Grok Bot 一周额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus` | 与 Cursor 同一条 Keychain token，不另配 | 旧套餐上的独立一周额度。有已用百分比时，菜单栏在 Models / Others 后再加一格。下拉里放在「重置倒计时」之后，自带「重置时间 · 倒计时」。没有额度或请求失败时省略，不影响 Cursor 双池 |
 | DeepSeek 余额 | `api.deepseek.com/user/balance`（官方公开接口） | macOS Keychain 中的 API Key | |
