@@ -376,6 +376,7 @@ private enum CommandCodeShots {
         let controller = SettingsWindowController.preview(
             configPath: config.file.path,
             guideFocus: guideFocus,
+            codexStatus: "正常",
             credentialStatuses: statuses)
         guard let view = controller.window?.contentView else {
             fatalError("设置窗口离屏视图创建失败")

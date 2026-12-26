@@ -1038,6 +1038,7 @@ extension SettingsWindowController {
     static func preview(
         configPath: String,
         guideFocus: OnboardingGuide.Source? = nil,
+        codexStatus: String,
         credentialStatuses: [SettingsFormLayout.CredentialKind: SettingsFormLayout.CredentialStatus] = [:],
         firstOpen: Bool = false,
         autoStartPresentation: @escaping () -> AutoStartPresentation = { .statusOnly(.notRegistered) },
@@ -1053,7 +1054,8 @@ extension SettingsWindowController {
             onSaved: {}, onCheckUpdate: { $0("") },
             credentialStatus: { kind, _ in credentialStatuses[kind] ?? .missing },
             onConfigureCredential: { _, _, done in done(false) },
-            environmentStatus: { _ in .missing }, onQuit: {}, isInstallingUpdate: { false },
+            codexStatus: codexStatus, recheck: {},
+            environmentStatus: { $0 == .codex && codexStatus == "正常" ? .configured : .missing }, onQuit: {}, isInstallingUpdate: { false },
             autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange, onboardingStore: store)
         defaults.removePersistentDomain(forName: suite)
         return ctrl
