@@ -34,14 +34,13 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 
 账号没有这笔独立额度，或这一次没有拿到已用百分比时，这两行不出现，菜单栏标签保持「Cursor」，只显示两格百分比。菜单上写「Grok Bot」，不写协议名 Sand。下拉菜单里 ChatGPT 区块的标题是「ChatGPT」。
 
-点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机没有 Codex 会话，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
+点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机未登录 Codex，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
 
 ## v0.4.4 更新
 
 - 设置窗口底部新增「退出 Wane」按钮，点击直接退出并放弃未保存的修改；安装更新期间该按钮禁用并提示稍候。`config.json` 损坏时设置兜底页底部同样提供该按钮，点击直接退出且不写回原文件；安装更新成功后到进程退出前保持更新中禁用态。
 - 在设置里关闭的数据源不再查询钥匙串（也不会触发 `security ... -w`）；重新启用后恢复查询，已有熔断记录保留。
 - 接口 401/403 的凭据失败在设置里统一显示「登录已过期」，下拉详情短结论也显示「登录已过期」；断网、超时和 429 不归为失效。
-- ChatGPT 额度扫描同时读取归档会话（`~/.codex/archived_sessions`）。
 - 菜单栏空数据列保留占位宽度，不再被压成零宽。
 - 本地构建可选 `APP_BUNDLE_ID` 覆盖单次构建的 bundle id，便于多份副本并存。
 
@@ -98,7 +97,7 @@ zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/re
 5. **打开 `.app`**。再双击 `Wane.app`，或执行 `open "/解压目录/Wane.app"`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；只完成解压或安装、还没有打开时，不要当作已在运行。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
 6. **开机自启（可选，仅手动）**。安装或首次打开都不会自动开启，也不会自动注销。macOS 13 及以后：在 Wane 设置顶部的「开机时启动」手动打开；系统要求批准时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以按旧方式把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 12：该开关禁用并提示版本条件，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置里实际显示 Wane 已开启（或允许），才算已自启；未确认前不要视为已开启。
 
-配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机没有 Codex 会话时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
+配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机未登录 Codex时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
 
 要求：macOS 12 或更新，以及本机有 `/usr/bin/python3`（安装 Xcode 命令行工具后就有）。手动构建工作流 `release.yml` 在 `macos-latest` 上打出来的是 **arm64** 可执行文件。Intel Mac 跑不了这个包，请按下面的「快速开始」在本机编译。
 
@@ -150,7 +149,7 @@ security add-generic-password -U -s commandcode-api-key -a "$USER" -w # Command 
 > ```
 >
 > 只有向上找 `quota.1m.sh` 失败时才会读 `WANE_HOME`。
-> ChatGPT 额度不用配凭证，读的是本机 Codex CLI 会话；Cursor / DeepSeek / Claude / Command Code 的凭证说明见下文。Grok Bot 不另配凭证，和 Cursor 共用 `cursor-access-token`。Claude 用的是 claude.ai 的 `sessionKey`，不是 Claude Code 的 OAuth，也不是 API Key。Command Code 只读 Keychain 中配置的 API Key，不读取命令行登录文件（如 `~/.commandcode/auth.json`）。
+> ChatGPT 额度不用配凭证，由本机官方 Codex CLI 查询；Cursor / DeepSeek / Claude / Command Code 的凭证说明见下文。Grok Bot 不另配凭证，和 Cursor 共用 `cursor-access-token`。Claude 用的是 claude.ai 的 `sessionKey`，不是 Claude Code 的 OAuth，也不是 API Key。Command Code 只读 Keychain 中配置的 API Key，不读取命令行登录文件（如 `~/.commandcode/auth.json`）。
 > 凭证只进本机 Keychain，边界见 [SECURITY.md](SECURITY.md)。
 
 **开机自启**：默认关闭，安装、升级和首次打开都不会自动开启或注销。macOS 13 及以后：在「设置 Settings」顶部的「开机时启动」手动打开；等待系统允许时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以把 `native/Wane.app`（或从 Release 安装目录里的那一份，见上文第 6 步）加进登录项，不要加另一份拷贝。macOS 12：该开关禁用，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置中实际显示 Wane 已开启（或允许）才算已自启，未确认前不要视为已开启；失败提示会按系统实际状态回读。
@@ -167,7 +166,7 @@ pkill -f "Wane.app/Contents/MacOS/wane"
 
 | 项目 | 获取方式 | 凭证 | 说明 |
 |---|---|---|---|
-| ChatGPT 额度 | **本地解析** `~/.codex/sessions` 与 `~/.codex/archived_sessions` 会话记录 | 无需（订阅登录态由 Codex CLI 维护） | 无网络请求；数据随 Codex 任务结束更新 |
+| ChatGPT 额度 | **官方 `codex app-server`** 的 `account/rateLimits/read`（本机已安装官方 Codex CLI） | 无需（订阅登录态由 Codex CLI 维护） | 无 Wane 自写 HTTP；低频查询，锁屏/休眠时跳过 |
 | Cursor 双池额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage` | macOS Keychain，service = `cursor-access-token`（**需手动配置一次**） | 月度 Models / Others。未公开接口，已做容错 |
 | Grok Bot 一周额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus` | 与 Cursor 同一条 Keychain token，不另配 | 旧套餐上的独立一周额度。有已用百分比时，菜单栏在 Models / Others 后再加一格。下拉里放在「重置倒计时」之后，自带「重置时间 · 倒计时」。没有额度或请求失败时省略，不影响 Cursor 双池 |
 | DeepSeek 余额 | `api.deepseek.com/user/balance`（官方公开接口） | macOS Keychain 中的 API Key | |
@@ -190,9 +189,9 @@ Keychain 里的 `Cursor Safe Storage` 不碰。
 **Cursor 请求不会触发 token 刷新**：程序只用不换，避免 refresh token 轮转把
 Cursor 登录态踢掉。若在 Cursor 里退出登录/重新登录，旧 token 会失效，需重新配置。
 
-**ChatGPT 数据的边界**：额度数据（`rate_limits`）只在 Codex 任务结束时写入本地
-会话文件，不是实时接口——不用 Codex 时数据停留在最后一次任务；窗口重置时刻
-过后由本地推断归零显示。需 ChatGPT 订阅登录 + 官方直连（经代理/路由时该字段为空）。
+**ChatGPT 数据的边界**。请先在官方 Codex CLI 中使用 ChatGPT 订阅账号登录。Wane 通过本机短进程查询，登录和网络请求由 CLI 处理。每次尝试前记录时间，默认 5 分钟一次。锁屏、睡眠或无法确定当前会话时暂停，单次脚本回退不重复查询。缺失或过期的窗口显示 `--`，旧版缓存自动失效，历史记录保留。
+
+未登录、401、403 或无法判断的拒绝会暂停自动查询，重启后仍有效。登录后在设置的 ChatGPT 行点「重新检测」，仅成功后恢复。手动操作间隔至少 10 秒，不能绕过 429 的 15、30、60 分钟退避。
 
 **Command Code 数据的边界**：只用授权 API Key 以只读 GET 访问 `api.commandcode.ai`，
 不读取命令行 CLI 登录文件或缓存，不调用未批准的 `/v1/usage/summary`。
@@ -238,7 +237,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `commandcode.enabled` | `false` | 同上。没有 `menu` 和 `detail` 时两处都跟着它；关闭或没有 Key 时不发任何网络请求 |
 | `commandcode.keychainService` | `commandcode-api-key` | Keychain 条目的服务名 |
 | `display.cacheSeconds.fetch` | `300` | 网络类数据源的缓存秒数（最低 60 秒，低于 60 秒会被自动钳制） |
-| `display.cacheSeconds.local` | `20` | 本地类数据源（ChatGPT）的缓存秒数 |
+| `codex.cliPath` | 自动查找 | 可指定官方 codex 可执行文件的绝对路径。显式路径无效时停止查找 |
 | `display.showBars` | `true` | 下拉菜单中是否显示进度条 |
 | `display.barWidth` | `8` | 进度条格数 |
 | `display.sourceOrder` | `["codex", "claude", "agy", "cursor", "deepseek", "commandcode"]` | 数据源顺序：ChatGPT、Claude、Antigravity、Cursor、DeepSeek、Command Code。设置里拖动手柄调整，点「应用」或「保存并关闭」后写入。菜单栏多列、下拉详情和「用量面板」子菜单都按这个顺序；用量面板没有 Antigravity。Grok Bot 仍在 Cursor 块内。缺省或非法项按这个默认顺序补全；旧配置没有 `commandcode` 时自动补在末尾 |
@@ -248,16 +247,15 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `update.auto` | `false` | 为 true 时，菜单里的新版本可以下载、校验，确认后替换当前 Release 目录。默认关闭，只打开 Release 页面 |
 
 **刷新节奏**：App 每 60 秒调用一次取数脚本；网络类（Cursor 双池与 Grok Bot、DeepSeek、Claude、Antigravity、Command Code）由 300 秒
-缓存挡住不重复发请求。Command Code 关闭或没有 Key 时零网络请求。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档缓存。Antigravity 到点才运行一次官方 `agy --print /usage`，超时 30 秒。本地类（ChatGPT）每次重读（成本≈0）。新增数据源只需在
-`lib/report.py` 中决定归 fetch 还是 local 档。
+缓存挡住不重复发请求。Command Code 关闭或没有 Key 时零网络请求。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档缓存。Antigravity 到点才运行一次官方 `agy --print /usage`，超时 30 秒。ChatGPT 按上次尝试计时，自动查询间隔限制在 300 至 600 秒。
 
-**手动刷新**：点「手动刷新」时无视普通缓存 TTL，立即重取已启用的数据源（本地 ChatGPT 每次重扫，网络类也真正请求，不再返回旧缓存）。为避免误触引发风控，网络类数据源有 10 秒防连点：10 秒内再次手动刷新只显示已有结果、不重复发请求。
+**手动刷新**：点「手动刷新」时无视普通缓存 TTL，立即重取已启用的数据源。为避免误触引发风控，网络类数据源有 10 秒防连点：10 秒内再次手动刷新只显示已有结果、不重复发请求。
 
 **防风控机制**：为避免在凭据失效、风控拦截或限流期间高频重打未公开接口，程序内置四项保护：
 
 - **401 / 403 同凭据熔断**：Claude、Cursor、DeepSeek、Command Code 返回 HTTP 401 或 403（含 Cloudflare / 风控 403）时，会在 `cache/state.json` 记录熔断状态与当前凭据的 SHA-256 指纹（不保存凭据原文）。熔断期间后台定时刷新会跳过该数据源的远程请求并维持原有错误提示；更换凭据，或点击「手动刷新」/ 通过配置弹窗重新验证后解除并重新请求。
-- **429 指数退避**：网络数据源返回 HTTP 429 时进入冷却期，按 15 分钟 → 30 分钟 → 60 分钟（封顶）指数退避；若响应带有合法 `Retry-After`（秒数或 HTTP 日期），取较大值并同样以 60 分钟封顶。冷却期内跳过远程请求并继续用缓存降级展示，成功取数后重置退避计数；「手动刷新」可绕过退避尝试一次。
-- **手动刷新 10 秒防连点**：网络类数据源在 10 秒内连续手动刷新时只返回已有结果，不重复发请求；本地 ChatGPT 不受此限，每次手动刷新都重新扫描本地会话文件。
+- **429 指数退避**：网络数据源返回 HTTP 429 时进入冷却期，按 15 分钟 → 30 分钟 → 60 分钟（封顶）指数退避；若响应带有合法 `Retry-After`（秒数或 HTTP 日期），取较大值并同样以 60 分钟封顶。冷却期内跳过远程请求并继续用缓存降级展示，成功取数后重置退避计数；除 ChatGPT 外，「手动刷新」可绕过退避尝试一次。
+- **手动刷新 10 秒防连点**：网络类数据源在 10 秒内连续手动刷新时只返回已有结果，不重复发请求，ChatGPT 同样受限。
 - **抓取缓存最低 60 秒**：`display.cacheSeconds.fetch` 默认 300 秒，无论在 `config.json` 还是设置面板中都强制不低于 60 秒，设置面板低于 60 秒时会显式提示并钳制为 60 秒。
 
 ### Command Code 额度与配置
@@ -498,11 +496,9 @@ open "$PROJ/native/Wane.app"
 保存前会先验证，通过后用 `security add-generic-password -U` 覆盖原来那条（服务名 `cursor-access-token`）。
 额度数字还在时，点「Token 有效至 … · 更换 token」这一整行。接口已经 401 时，点「配置 Cursor token」。
 
-**显示 `ChatGPT 不可用 · …`**
+**ChatGPT 显示 `--`**
 
-原因接在标题后面。常见原因：未安装 Codex CLI / 本机会话中无额度数据。需在 Codex CLI 用
-ChatGPT 订阅账号登录并直连官方（走本地代理/路由时额度字段不下发），
-跑一次任务后即可显示。这一项没有单独的配置入口。
+查看标题下的状态。安装并登录官方 Codex CLI 后可在设置里重新检测。请求受限、离线或超时时请等待自动重试，有可用快照时会标明时间。
 
 **显示 `DeepSeek 不可用 · 未配置密钥`**
 
@@ -685,7 +681,7 @@ APP_VERSION=0.4.4 bash native/package.sh
 ## 说明
 
 Cursor 的额度接口（月度双池，以及 Grok Bot 周额度 `GetSandUsageStatus`）为**未公开的逆向接口**，可能随上游版本变更而失效；
-ChatGPT 的额度数据依赖 Codex CLI 的本地会话记录格式，同样可能随版本变更；
+ChatGPT 的额度数据依赖 Codex CLI 的 app-server 协议，同样可能随版本变更；
 Claude 的订阅用量来自 claude.ai 用量页的未公开接口（`/api/organizations/{uuid}/usage`），同样可能变更。它不是 Admin API，也不是预付费余额；
 DeepSeek 余额接口为官方公开接口。Antigravity 额度来自本机官方 `agy --print /usage`，每 5 分钟一次。Command Code 接口路径、字段、认证头与错误体已用授权 Key 只读核对通过（需固定自定义 User-Agent 避免 urllib 默认 UA 被 Cloudflare 403，无需 `orgId`/`whoami`），取消状态不影响月结时间显示，真实 Keychain / 真机 UI / 通知待真机验证；套餐月度上限表来自官方 CLI v1.96.2，需随官方调整维护。程序已对字段做容错处理，取不到时降级显示而非崩溃。
 

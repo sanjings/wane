@@ -35,8 +35,7 @@
   },
   "display": {
     "cacheSeconds": {
-      "fetch": 300,
-      "local": 20
+      "fetch": 300
     },
     "showBars": true,
     "barWidth": 8,

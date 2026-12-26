@@ -110,6 +110,14 @@ private final class ReportWorker {
         if frame.last != 0x0A { frame.append(0x0A) }
 
         for attempt in 0..<2 {
+            if attempt > 0, var request = try? JSONSerialization.jsonObject(with: jsonLine) as? [String: Any],
+               request["cmd"] as? String == "refresh" {
+                request.removeValue(forKey: "codexPermit")
+                request.removeValue(forKey: "recoverCodex")
+                guard let retry = try? JSONSerialization.data(withJSONObject: request) else { return nil }
+                frame = retry
+                frame.append(10)
+            }
             guard !isTerminated else { return nil }
             guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
                 return nil
@@ -264,6 +272,7 @@ private struct MenuEntry: Decodable {
 private struct CredentialEntry: Decodable { let status: String; let service: String }
 
 private struct Payload: Decodable {
+    let codexStatus: String?
     let stale: Bool
     let columns: [ColumnPayload]
     let menu: [MenuEntry]
@@ -272,11 +281,12 @@ private struct Payload: Decodable {
     let credentials: [String: CredentialEntry]?
 
     private enum CodingKeys: String, CodingKey {
-        case stale, columns, menu, alerts, notificationsEnabled, credentials
+        case codexStatus, stale, columns, menu, alerts, notificationsEnabled, credentials
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        codexStatus = try? c.decode(String.self, forKey: .codexStatus)
         stale = try c.decode(Bool.self, forKey: .stale)
         columns = try c.decode([ColumnPayload].self, forKey: .columns)
         menu = try c.decode([MenuEntry].self, forKey: .menu)
@@ -377,6 +387,19 @@ private final class MenuInfoRowView: NSView {
 
 // MARK: - 应用主体
 
+private struct SessionGate {
+    var onConsole = false
+    var locked = false
+    var asleep = false
+    var allowed: Bool { onConsole && !locked && !asleep }
+
+    mutating func observe(_ session: [String: Any]?) {
+        onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) == true
+        // Unlocked console sessions normally omit the screen-lock key.
+        locked = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+}
+
 final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let barView = QuotaBarView()
@@ -388,6 +411,10 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private let fetchProcessLock = NSLock()
     private var activeFetchProcess: Process?
     private var isTerminating = false
+    private var gate = SessionGate()
+    private var permit: URL?
+    private var pendingRefresh = false
+    private var pendingCheck = false
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
     private var isInstallingUpdate = false
@@ -404,7 +431,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
         setContent(.placeholder("额度 --"))
         QuotaNotifier.install()
-        refresh()
 
         timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer!, forMode: .common)
@@ -413,6 +439,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         releaseTimer = Timer(timeInterval: releaseCheckInterval, repeats: true) { [weak self] _ in self?.checkForRelease() }
         RunLoop.main.add(releaseTimer!, forMode: .common)
 
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLocked), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenUnlocked), name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+
+        checkSession()
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(appearanceChanged),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
@@ -433,20 +467,58 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let payload { apply(payload) }
     }
 
+    private func revoke() {
+        if let permit { try? FileManager.default.removeItem(at: permit) }
+        permit = nil
+    }
+
+    private func checkSession() {
+        gate.observe(CGSessionCopyCurrentDictionary() as? [String: Any])
+        if gate.allowed { refresh() } else { revoke() }
+    }
+
+    @objc private func screenLocked() { gate.locked = true; revoke() }
+    @objc private func screenUnlocked() { checkSession() }
+    @objc private func systemWillSleep() { gate.asleep = true; revoke() }
+    @objc private func systemDidWake() {
+        gate.asleep = false
+        if !gate.locked { checkSession() }
+    }
+    @objc private func sessionResigned() { gate.onConsole = false; revoke() }
+    @objc private func sessionActive() { checkSession() }
+
     // MARK: 数据刷新
 
     @objc func refresh() { refresh(manual: false) }
     @objc private func manualRefresh() { refresh(manual: true) }
 
-    private func refresh(manual: Bool) {
-        guard !isFetching else { return }
+    private func refresh(manual: Bool, recover: Bool = false) {
+        guard gate.allowed else { SettingsWindowController.updateCodex(payload?.codexStatus); return }
+        guard !isFetching else {
+            pendingRefresh = true
+            pendingCheck = pendingCheck || recover
+            return
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        permit = FileManager.default.createFile(atPath: url.path, contents: nil) ? url : nil
+        let path = permit?.path ?? ""
         isFetching = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let result = self.runScript(manual: manual)
+            let result = self.runScript(manual: manual, path: path, recover: recover)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.revoke()
                 self.isFetching = false
+                if !self.pendingCheck { SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus) }
+                defer {
+                    if self.pendingRefresh {
+                        let check = self.pendingCheck
+                        self.pendingRefresh = false
+                        self.pendingCheck = false
+                        self.refresh(manual: false, recover: check)
+                    }
+                }
                 if let result {
                     self.payload = result
                     self.apply(result)
@@ -457,9 +529,10 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runScript(manual: Bool = false) -> Payload? {
-        // 优先走常驻 worker（~1ms 热路径，带 45s 超时且可被 shutdown() 即刻中断），失败回退一次性脚本。
-        let cmd = Data("{\"cmd\":\"refresh\",\"manual\":\(manual ? "true" : "false")}".utf8)
+    private func runScript(manual: Bool, path: String, recover: Bool) -> Payload? {
+        guard let cmd = try? JSONSerialization.data(withJSONObject: [
+            "cmd": "refresh", "manual": manual, "codexPermit": path, "recoverCodex": recover
+        ]) else { return nil }
         if let data = worker.request(cmd, timeout: 45),
            let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
             return decoded
@@ -496,6 +569,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        revoke()
         fetchProcessLock.lock()
         isTerminating = true
         let proc = activeFetchProcess
@@ -686,9 +760,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                     guard let self else { done(false); return }
                     done(self.configureCredential(Self.spec(for: kind), service: svc))
                 },
-                environmentStatus: { source in
+                codexStatus: self?.payload?.codexStatus,
+                recheck: { [weak self] in self?.refresh(manual: false, recover: true) },
+                environmentStatus: { [weak self] source in
                     switch source {
-                    case .codex, .agy: return OnboardingGuide.Environment.configured(source) ? .configured : .missing
+                    case .codex: return self?.payload?.codexStatus == "正常" ? .configured : .missing
+                    case .agy: return OnboardingGuide.Environment.configured(source) ? .configured : .missing
                     default: return .missing
                     }
                 },
@@ -996,6 +1073,42 @@ do {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p.path)
         return p.path
     }
+
+    var gate = SessionGate()
+    gate.observe(nil)
+    precondition(!gate.allowed)
+    // Independent fixture from CGSession.h, not the SDK symbol's spelling.
+    let unlocked = ["kCGSSessionOnConsoleKey": true]
+    gate.observe(unlocked)
+    precondition(gate.allowed)
+    gate.observe(["kCGSSessionOnConsoleKey": false])
+    precondition(!gate.allowed)
+    gate.observe(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true])
+    precondition(!gate.allowed)
+    gate.asleep = true
+    gate.asleep = false
+    precondition(!gate.allowed)
+    gate.observe(unlocked)
+    precondition(gate.allowed)
+    gate.asleep = true
+    precondition(!gate.allowed)
+    precondition(MenuDetailLayout.meterOrigin(percentRight: nil) + MenuDetailLayout.defaultMeterPoints
+        + MenuRowMetrics.leadingInset + MenuRowMetrics.trailingInset == 340)
+
+    let retryScript = try writeScript("retry.sh", """
+    #!/bin/sh
+    read line
+    case "$line" in
+        *codexPermit*) exit 1 ;;
+        *) echo "$line" ;;
+    esac
+    """)
+    let retryWorker = ReportWorker(scriptPath: retryScript)
+    let request = Data(#"{"cmd":"refresh","codexPermit":"test","recoverCodex":true}"#.utf8)
+    let response = retryWorker.request(request, timeout: 3)
+    precondition(response != nil && String(decoding: response!, as: UTF8.self).contains("refresh"))
+    precondition(!String(decoding: response!, as: UTF8.self).contains("recoverCodex"))
+    retryWorker.shutdown()
 
     // 1. 31s 慢请求期间 shutdown() 必须 <1s 打断阻塞读；同时 tryRequest 非阻塞立即返回 nil。
     let slow = try writeScript("slow.sh", "#!/bin/sh\nread line\n/bin/sleep 31\necho '{\"ok\":true}'\n")

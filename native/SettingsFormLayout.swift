@@ -235,7 +235,6 @@ enum SettingsFormLayout {
         case claudeService
         case commandcodeService
         case cacheFetch
-        case cacheLocal
         case configPath
     }
 
@@ -260,7 +259,7 @@ enum SettingsFormLayout {
             title: "高级",
             advanced: true,
             rows: [.advancedHint, .deepseekService, .claudeService, .commandcodeService,
-                   .cacheFetch, .cacheLocal, .configPath]),
+                   .cacheFetch, .configPath]),
     ]
 
     enum SaveAction: Equatable {
@@ -298,11 +297,28 @@ enum SettingsFormLayout {
         case .claudeService: return "Claude 钥匙串服务名"
         case .commandcodeService: return "Command Code 钥匙串服务名"
         case .cacheFetch: return "网络缓存（秒）"
-        case .cacheLocal: return "本地缓存（秒）"
         case .configPath: return "配置文件"
         case .source, .credential, .commandcodeHelp, .credentialHelp, .notifications, .notificationHelp, .showBars,
              .autoUpdate, .updateHelp, .checkUpdate, .updateStatus, .advancedHint:
             return ""
         }
+    }
+}
+
+extension SettingsFormLayout {
+    static func codexGuidance(_ status: String) -> String {
+        switch status {
+        case "未安装 Codex": return "请安装 Codex，登录后重新检测"
+        case "已安装，待登录", "未登录 Codex": return "请在 Codex 登录 ChatGPT 后重新检测"
+        case "登录已过期": return "登录已过期，请在 Codex 重新登录后检测"
+        case "请重新登录 Codex": return "请在 Codex 重新登录后检测"
+        case "暂时离线": return "暂时离线，请检查网络，稍后自动重试"
+        case "刷新超时": return "刷新超时，稍后自动重试"
+        default: return status
+        }
+    }
+
+    static func canCheckCodex(_ status: String) -> Bool {
+        ["未安装 Codex", "已安装，待登录", "未登录 Codex", "登录已过期", "请重新登录 Codex"].contains(status)
     }
 }
