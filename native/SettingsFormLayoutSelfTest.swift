@@ -22,6 +22,10 @@ extension SettingsFormLayout {
     }
 
     private static func runSelfTest() throws {
+        for status in ["未安装 Codex", "未登录 Codex", "登录已过期"] { precondition(canCheckCodex(status)) }
+        for status in ["正常", "请求受限，稍后自动重试", "暂时离线", "刷新超时", "正在检测…"] {
+            precondition(!canCheckCodex(status))
+        }
         try expectSections()
         try expectCopy()
         try expectCloseBehavior()

@@ -25,6 +25,32 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var formScroll: NSScrollView?
     private var advancedContainer: NSStackView?
     private var advancedDisclosure: NSButton?
+    private var checkingGuide = false
+    private let recheck: () -> Void
+    private var codexStatus: String
+    private let codexLabel = NSTextField(labelWithString: "")
+    private lazy var detect = NSButton(title: "重新检测", target: self, action: #selector(checkCodex))
+
+    static func updateCodex(_ status: String?) {
+        guard let ctrl = shared else { return }
+        ctrl.codexStatus = status ?? "暂时离线"
+        ctrl.renderCodex()
+        if ctrl.checkingGuide && status == "正常" { ctrl.advanceGuide(after: .codex) }
+        ctrl.checkingGuide = false
+    }
+
+    private func renderCodex() {
+        codexLabel.stringValue = codexStatus
+        detect.isEnabled = SettingsFormLayout.canCheckCodex(codexStatus)
+        if guideSession?.current == .codex { renderGuide(); resizeDocument() }
+    }
+
+    @objc private func checkCodex() {
+        codexStatus = "正在检测…"
+        renderCodex()
+        recheck()
+    }
+
     private var sourceOrderList: SourceOrderListView?
     private var credentialRows: [SettingsFormLayout.CredentialKind: CredentialSettingsRow] = [:]
     private var activeServices: [SettingsFormLayout.CredentialKind: String] = [
@@ -57,6 +83,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onCheckUpdate: @escaping (@escaping (String) -> Void) -> Void,
         credentialStatus: @escaping (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus,
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
+        codexStatus: String?, recheck: @escaping () -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
         onQuit: @escaping () -> Void,
         isInstallingUpdate: @escaping () -> Bool,
@@ -75,6 +102,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             configPath: configPath, initialGuideSource: initialGuideSource,
             onSaved: onSaved, onCheckUpdate: onCheckUpdate,
             credentialStatus: credentialStatus, onConfigureCredential: onConfigureCredential,
+            codexStatus: codexStatus, recheck: recheck,
             environmentStatus: environmentStatus, onQuit: onQuit, isInstallingUpdate: isInstallingUpdate,
             autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange)
         shared = ctrl
@@ -90,6 +118,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onCheckUpdate: @escaping (@escaping (String) -> Void) -> Void,
         credentialStatus: @escaping (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus,
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
+        codexStatus: String?, recheck: @escaping () -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
         onQuit: @escaping () -> Void,
         isInstallingUpdate: @escaping () -> Bool,
@@ -103,6 +132,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.onCheckUpdate = onCheckUpdate
         self.credentialStatus = credentialStatus
         self.onConfigureCredential = onConfigureCredential
+        self.recheck = recheck
+        self.codexStatus = codexStatus ?? (OnboardingGuide.Environment.codexConfigured() ? "已安装，待登录" : "未安装 Codex")
         self.environmentStatus = environmentStatus
         self.onQuit = onQuit
         self.isInstallingUpdate = isInstallingUpdate
@@ -160,7 +191,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             for section in SettingsFormLayout.sections where !section.advanced {
                 if section.title == "数据源" {
                     let list = SourceOrderListView()
-                    for s in form.sourceOrder { list.addSourceRow(sourceRow(s, menu: c.menuButton(s), detail: c.detailButton(s))) }
+                    for s in form.sourceOrder {
+                        let row = sourceRow(s, menu: c.menuButton(s), detail: c.detailButton(s))
+                        if s == .codex {
+                            let top = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: row.arrangedSubviews)
+                            row.orientation = .vertical
+                            row.alignment = .leading
+                            row.addArrangedSubview(top)
+                            codexLabel.textColor = .secondaryLabelColor
+                            row.addArrangedSubview(makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [codexLabel, detect]))
+                            renderCodex()
+                        }
+                        list.addSourceRow(row)
+                    }
                     sourceOrderList = list
                     addSection(stack, title: section.title, rows: [list])
                 } else {
@@ -300,8 +343,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             let width = requireNumber(c.barWidth, row: .barWidth),
             let warn = requireNumber(c.warn, row: .warn),
             let danger = requireNumber(c.danger, row: .danger),
-            let fetch = requireNumber(c.cacheFetch, row: .cacheFetch),
-            let local = requireNumber(c.cacheLocal, row: .cacheLocal)
+            let fetch = requireNumber(c.cacheFetch, row: .cacheFetch)
         else { return (false, false) }
         guard warn.doubleValue <= danger.doubleValue else {
             showAlert("「预警」阈值不能大于「危险」阈值。")
@@ -317,7 +359,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             places: places,
             keychainService: dsSvc, claudeKeychainService: clSvc, commandcodeKeychainService: ccSvc,
             lowBalanceThreshold: low, showBars: c.showBars.state == .on, barWidth: width,
-            cacheFetch: clampedFetch, cacheLocal: local, warn: warn, danger: danger,
+            cacheFetch: clampedFetch, warn: warn, danger: danger,
             autoUpdate: c.autoUpdate.state == .on, notificationsEnabled: c.notifications.state == .on,
             sourceOrder: sourceOrderList?.currentOrder ?? SettingsFormLayout.defaultSourceOrder)
         do {
@@ -502,13 +544,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         title.identifier = NSUserInterfaceItemIdentifier("onboarding.source")
         content.addArrangedSubview(title)
 
-        for (h, body) in [("为什么需要", source.why), ("怎么获得", source.how), ("填入后立即验证", source.verify)] {
+        for (h, body) in [("为什么需要", source.why), ("怎么获得", source.how), (source == .codex ? "检查登录状态" : "填入后立即验证", source.verify)] {
             let l = NSTextField(labelWithString: h); l.font = .systemFont(ofSize: 11, weight: .semibold); l.textColor = .secondaryLabelColor
             content.addArrangedSubview(l); content.setCustomSpacing(2, after: l)
             content.addArrangedSubview(wrappingLabel(body, size: 12, color: .labelColor, maxWidth: 368))
         }
         let st = guideStatus(for: source)
-        let stLabel = NSTextField(labelWithString: "当前状态：\(st.badgeText)")
+        let description = source == .codex ? OnboardingGuide.codexDescription(codexStatus) : st.badgeText
+        let stLabel = NSTextField(labelWithString: "当前状态：\(description)")
         stLabel.font = .systemFont(ofSize: 12); stLabel.textColor = .secondaryLabelColor
         stLabel.identifier = NSUserInterfaceItemIdentifier("onboarding.status")
         content.addArrangedSubview(stLabel)
@@ -517,8 +560,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             n.identifier = NSUserInterfaceItemIdentifier("onboarding.notice")
             content.addArrangedSubview(n)
         }
-        let primaryTitle = source.credentialKind != nil ? (st == .missing ? "配置并立即验证" : "更换并立即验证") : "立即验证"
+        let primaryTitle = source == .codex ? "重新检测" : source.credentialKind != nil ? (st == .missing ? "配置并立即验证" : "更换并立即验证") : "立即验证"
         let primary = NSButton(title: primaryTitle, target: self, action: #selector(guidePrimaryClicked))
+        primary.isEnabled = source != .codex || codexStatus != "正在检测…"
         primary.bezelStyle = .rounded; primary.identifier = NSUserInterfaceItemIdentifier("onboarding.primary")
         let skip = NSButton(title: "跳过此步", target: self, action: #selector(guideSkipClicked))
         skip.bezelStyle = .rounded; skip.identifier = NSUserInterfaceItemIdentifier("onboarding.skip")
@@ -551,10 +595,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             }
             return
         }
+        if source == .codex { checkingGuide = true; checkCodex(); return }
         if environmentStatus(source) == .configured { advanceGuide(after: source); return }
-        guideNotice = source == .codex
-            ? "还没找到本地会话目录：请先安装并登录 Codex CLI，完成一次对话后再验证，或跳过此步。"
-            : "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
+        guideNotice = "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
         renderGuide(); resizeDocument()
     }
 
@@ -635,7 +678,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case .claudeService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.claudeService)
         case .commandcodeService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.commandcodeService)
         case .cacheFetch: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.cacheFetch)
-        case .cacheLocal: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.cacheLocal)
         case .configPath: return pathRow(SettingsFormLayout.fieldLabel(for: row), configPath)
         }
     }
@@ -706,7 +748,7 @@ private final class GuideCardView: NSStackView {
 
 private final class SettingsControls {
     let sourceButtons: [SettingsFormLayout.SourceID: (menu: NSButton, detail: NSButton)]
-    let service, claudeService, commandcodeService, lowBalance, barWidth, warn, danger, cacheFetch, cacheLocal, updateStatus, status: NSTextField
+    let service, claudeService, commandcodeService, lowBalance, barWidth, warn, danger, cacheFetch, updateStatus, status: NSTextField
     let showBars, autoUpdate, notifications, checkButton, applyButton, saveCloseButton, quitButton: NSButton
 
     init(form: ConfigStore.Form, target: AnyObject, applyAction: Selector, saveCloseAction: Selector, quitAction: Selector, checkAction: Selector) {
@@ -727,7 +769,6 @@ private final class SettingsControls {
         cacheFetch = editor(ConfigStore.formatNumber(form.cacheFetch))
         cacheFetch.placeholderString = "最低 \(ConfigStore.minimumCacheFetchSeconds) 秒"
         cacheFetch.toolTip = "最低 \(ConfigStore.minimumCacheFetchSeconds) 秒，默认 \(ConfigStore.defaultCacheFetchSeconds) 秒"
-        cacheLocal = editor(ConfigStore.formatNumber(form.cacheLocal))
         autoUpdate = checkbox("允许立即安装新版本", on: form.autoUpdate)
         notifications = checkbox("超过阈值时发出系统通知", on: form.notificationsEnabled)
         checkButton = NSButton(title: "检查更新", target: target, action: checkAction); checkButton.bezelStyle = .rounded

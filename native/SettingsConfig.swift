@@ -100,7 +100,6 @@ enum ConfigStore {
         var barWidth: NSNumber
         var cacheFetch: NSNumber
         var cacheFetchClamped: Bool = false
-        var cacheLocal: NSNumber
         var warn: NSNumber
         var danger: NSNumber
         var autoUpdate: Bool
@@ -162,7 +161,6 @@ enum ConfigStore {
                 barWidth: ConfigStore.readNumber(display?["barWidth"], default: 8),
                 cacheFetch: clamped.value,
                 cacheFetchClamped: clamped.clamped,
-                cacheLocal: ConfigStore.readNumber(cache?["local"], default: 20),
                 warn: ConfigStore.readNumber(thresholds?["warn"], default: 50),
                 danger: ConfigStore.readNumber(thresholds?["danger"], default: 80),
                 autoUpdate: ConfigStore.readBool((root["update"] as? NSDictionary)?["auto"], default: false),
@@ -189,7 +187,6 @@ enum ConfigStore {
             display["sourceOrder"] = SettingsFormLayout.normalizeSourceOrder(sourceOrder.map(\.rawValue)).map(\.rawValue)
             let cache = ConfigStore.child("cacheSeconds", in: display)
             cache["fetch"] = ConfigStore.clampCacheFetch(cacheFetch).value
-            cache["local"] = cacheLocal
             let thresholds = ConfigStore.child("thresholds", in: root)
             thresholds["warn"] = warn
             thresholds["danger"] = danger

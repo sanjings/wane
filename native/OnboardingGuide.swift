@@ -66,7 +66,7 @@ enum OnboardingGuide {
         var verify: String {
             switch self {
             case .codex:
-                return "点「重新检测」检查本机是否已安装官方 Codex CLI：未安装 / 已安装待登录 / 就绪。"
+                return "登录后点「重新检测」查看额度。"
             case .claude:
                 return "填入后点「配置并立即验证」：先向 claude.ai 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有密钥。"
             case .agy:
@@ -200,16 +200,9 @@ enum OnboardingGuide {
 
     /// 本机环境检查。只查本地文件/可执行文件，不发网络请求。
     enum Environment {
-        static func codexSessionsPath(home: String = NSHomeDirectory()) -> String {
-            (home as NSString).appendingPathComponent(".codex/sessions")
-        }
-
         static func codexSearchPaths(home: String = NSHomeDirectory()) -> [String] {
-            return [
-                (home as NSString).appendingPathComponent(".local/bin"),
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-            ]
+            let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            return paths.filter { $0.hasPrefix("/") } + ["/opt/homebrew/bin", "/usr/local/bin", home + "/.local/bin"]
         }
 
         static func codexExecutable(searchPaths: [String]) -> String? {
@@ -260,6 +253,16 @@ enum OnboardingGuide {
             case .claude, .cursor, .deepseek, .commandcode:
                 return false
             }
+        }
+    }
+}
+
+extension OnboardingGuide {
+    static func codexDescription(_ status: String) -> String {
+        switch status {
+        case "正常": return "就绪"
+        case "未登录 Codex", "登录已过期", "请重新登录 Codex": return "已安装，待登录"
+        default: return status
         }
     }
 }

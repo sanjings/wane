@@ -28,6 +28,9 @@ extension OnboardingGuide {
     }
 
     private static func runSelfTest() throws {
+        precondition(codexDescription("正常") == "就绪")
+        precondition(codexDescription("未登录 Codex") == "已安装，待登录")
+        precondition(codexDescription("未安装 Codex") == "未安装 Codex")
         try expectCopyAndOrder()
         try expectAutoShowConditions()
         try expectSkipAllFinishes()
@@ -217,7 +220,7 @@ extension OnboardingGuide {
                    "可执行的 agy 应被找到")
         try expect(Environment.configured(.agy, home: root.path, agyPaths: [bin.path]),
                    "环境检查应覆盖 Antigravity")
-        try expect(Environment.configured(.codex, home: root.path),
+        try expect(Environment.configured(.codex, home: root.path, codexPaths: [binDir.path]),
                    "环境检查应覆盖 ChatGPT")
         try expect(!Environment.configured(.cursor, home: root.path)
                        && !Environment.configured(.deepseek, home: root.path)
