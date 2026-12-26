@@ -111,6 +111,9 @@ SOURCE_ORDER_DEFAULT = ("codex", "claude", "agy", "cursor", "deepseek", "command
 # 纯本地文件解析，无网络请求。
 CODEX_SESSIONS_DIR = os.path.join(HOME, ".codex", "sessions")
 CODEX_ARCHIVED_SESSIONS_DIR = os.path.join(HOME, ".codex", "archived_sessions")
+# Codex 服务端在同一计费窗口内返回的 resets_at 有数秒抖动（实测 ±1–24s）。
+# 以锚点判断是否同一窗口，避免抖动记录把更高百分比反向覆盖。
+CODEX_RESET_JITTER_SECONDS = 120
 # 只跑未改过的官方 agy。登录和请求都留在 agy 里，这里不读 OAuth。
 AGY_TIMEOUT = 30
 AGY_LABELS = (
@@ -1394,11 +1397,13 @@ def newest_codex_limits(files):
 
     只接受 limit_id 为 None 或 "codex" 的记录，忽略 premium 等其它额度桶。
     primary（5h）与 secondary（周）分别按各自的 resets_at 窗口合并：
-    更新的 resets_at 窗口覆盖旧窗口，同一窗口内取最大的 used_percent，
-    避免并发会话跨文件乱序落盘时覆盖掉更高百分比；某条记录缺 secondary
+    每个逻辑窗口以首个遇到的 resets_at 为锚点（不随抖动漂移），相差不超过
+    CODEX_RESET_JITTER_SECONDS 视为同一窗口并取最大 used_percent，相差超过
+    容差时更新的 resets_at 覆盖旧窗口、更早的忽略。同一窗口展示的 resets_at
+    跟随该窗口最新有效时间戳（缺失时按 mtime、行序回退）。某条记录缺 secondary
     时保留已选中的周窗口。没有 resets_at 的异常/旧记录退回原有逻辑：
     合法时间戳优先，都缺时间戳时按文件 mtime、再按同文件行序取新。
-    snapshotAt 取对应窗口结果中最新有效时间戳，缺失时退回文件 mtime。
+    snapshotAt 取对应窗口最新有效时间戳，缺失时退回文件 mtime。
     没有可用额度时返回 (None, None)。
     """
     windows = {
@@ -1449,24 +1454,36 @@ def newest_codex_limits(files):
                                 }
                             continue
                         current = state["reset"]
-                        if current is None or reset > current["reset"]:
+                        if (current is None
+                                or reset - current["anchorReset"]
+                                > CODEX_RESET_JITTER_SECONDS):
                             state["reset"] = {
-                                "reset": reset,
+                                "anchorReset": reset,
                                 "pct": pct,
                                 "rl": window,
-                                "validEpoch": epoch,
-                                "latestMtime": mtime,
+                                "latest": {
+                                    "epoch": epoch,
+                                    "mtime": mtime,
+                                    "order": order,
+                                    "reset": reset,
+                                },
                             }
-                        elif reset == current["reset"]:
+                        elif (current["anchorReset"] - reset
+                                > CODEX_RESET_JITTER_SECONDS):
+                            continue
+                        else:
                             if pct > current["pct"]:
                                 current["pct"] = pct
                                 current["rl"] = window
-                            if epoch is not None and (
-                                    current["validEpoch"] is None
-                                    or epoch > current["validEpoch"]):
-                                current["validEpoch"] = epoch
-                            if mtime > current["latestMtime"]:
-                                current["latestMtime"] = mtime
+                            latest = current["latest"]
+                            if _codex_legacy_record_newer(
+                                    epoch, mtime, order, latest):
+                                latest.update({
+                                    "epoch": epoch,
+                                    "mtime": mtime,
+                                    "order": order,
+                                    "reset": reset,
+                                })
         except OSError:
             continue
     merged = {}
@@ -1476,10 +1493,12 @@ def newest_codex_limits(files):
         reset = state["reset"]
         legacy = state["legacy"]
         if reset is not None:
-            merged[kind] = reset["rl"]
-            snapshot = reset["validEpoch"]
+            merged_rl = dict(reset["rl"])
+            merged_rl["resets_at"] = reset["latest"]["reset"]
+            merged[kind] = merged_rl
+            snapshot = reset["latest"]["epoch"]
             if snapshot is None:
-                snapshot = reset["latestMtime"]
+                snapshot = reset["latest"]["mtime"]
         elif legacy is not None:
             merged[kind] = legacy["rl"]
             snapshot = legacy["epoch"]
@@ -6624,6 +6643,126 @@ def _expect_codex_window_merge(expect):
         expect(merged5 and merged5["primary"]["used_percent"] == 11
                and merged5["secondary"]["used_percent"] == 2,
                "缺少 limit_id 的旧记录应按 codex 接受：%r" % (merged5,))
+
+        # B1：同窗口 resets_at 有 ±1/+24s 抖动，按锚点合并且对扫描顺序对称。
+        for jitter in (1, 24):
+            low_early = (
+                "low-early.jsonl",
+                record(iso(t1), {"limit_id": "codex",
+                                 "primary": {"used_percent": 64,
+                                             "resets_at": reset_5h + jitter},
+                                 "secondary": {"used_percent": 10,
+                                               "resets_at": reset_week + jitter}}),
+                t1)
+            high_late = (
+                "high-late.jsonl",
+                record(iso(t2), {"limit_id": "codex",
+                                 "primary": {"used_percent": 91,
+                                             "resets_at": reset_5h},
+                                 "secondary": {"used_percent": 16,
+                                               "resets_at": reset_week}}),
+                t2)
+            _dir_j, files_j = make_case("jitter-%d" % jitter,
+                                        [low_early, high_late])
+            for order_name, ordered in (
+                    ("mtime-desc", files_j),
+                    ("reversed", list(reversed(files_j)))):
+                merged_j, _at_j = newest_codex_limits(ordered)
+                expect(
+                    merged_j
+                    and merged_j["primary"]["used_percent"] == 91
+                    and merged_j["primary"]["resets_at"] == reset_5h
+                    and merged_j["secondary"]["used_percent"] == 16
+                    and merged_j["secondary"]["resets_at"] == reset_week,
+                    "抖动 +%ds (%s) 应保留高百分比并展示最新 resets_at：%r"
+                    % (jitter, order_name, merged_j))
+
+        # 展示的 resets_at 跟随窗口最新有效 epoch，不随最高百分比记录漂移。
+        high_early = (
+            "high-early.jsonl",
+            record(iso(t1), {"limit_id": "codex",
+                             "primary": {"used_percent": 91,
+                                         "resets_at": reset_5h + 24},
+                             "secondary": {"used_percent": 16,
+                                           "resets_at": reset_week + 24}}),
+            t1)
+        low_late = (
+            "low-late.jsonl",
+            record(iso(t2), {"limit_id": "codex",
+                             "primary": {"used_percent": 64,
+                                         "resets_at": reset_5h},
+                             "secondary": {"used_percent": 10,
+                                           "resets_at": reset_week}}),
+            t2)
+        _dir_d, files_d = make_case("jitter-latest-reset",
+                                    [high_early, low_late])
+        for order_name, ordered in (
+                ("mtime-desc", files_d),
+                ("reversed", list(reversed(files_d)))):
+            merged_d, _at_d = newest_codex_limits(ordered)
+            expect(
+                merged_d
+                and merged_d["primary"]["used_percent"] == 91
+                and merged_d["primary"]["resets_at"] == reset_5h
+                and merged_d["secondary"]["used_percent"] == 16
+                and merged_d["secondary"]["resets_at"] == reset_week,
+                "同窗口展示 resets_at 应取最新有效 epoch（%s）：%r"
+                % (order_name, merged_d))
+
+        # 无时间戳时展示 resets_at 按 mtime/行序兜底取最新。
+        _dir_o, files_o = make_case("jitter-order", [
+            ("same.jsonl",
+             record(None, {"limit_id": "codex",
+                           "primary": {"used_percent": 91,
+                                       "resets_at": reset_5h + 24},
+                           "secondary": {"used_percent": 16,
+                                         "resets_at": reset_week + 24}})
+             + record(None, {"limit_id": "codex",
+                             "primary": {"used_percent": 64,
+                                         "resets_at": reset_5h},
+                             "secondary": {"used_percent": 10,
+                                           "resets_at": reset_week}}),
+             t3),
+        ])
+        merged_o, at_o = newest_codex_limits(files_o)
+        expect(merged_o and merged_o["primary"]["used_percent"] == 91
+               and merged_o["primary"]["resets_at"] == reset_5h
+               and merged_o["secondary"]["used_percent"] == 16
+               and merged_o["secondary"]["resets_at"] == reset_week
+               and at_o == t3,
+               "无时间戳时展示 resets_at 应按行序取最新并保留高百分比：%r"
+               % (merged_o,))
+
+        # 跨窗口 base + 5*3600 仍覆盖带抖动的旧窗口，与扫描顺序无关。
+        cross_old = (
+            "old-jitter.jsonl",
+            record(iso(t2), {"limit_id": "codex",
+                             "primary": {"used_percent": 91,
+                                         "resets_at": reset_5h + 24},
+                             "secondary": {"used_percent": 16,
+                                           "resets_at": reset_week + 24}}),
+            t2)
+        cross_new = (
+            "new-window.jsonl",
+            record(iso(t1), {"limit_id": "codex",
+                             "primary": {"used_percent": 5,
+                                         "resets_at": reset_5h + 5 * 3600},
+                             "secondary": {"used_percent": 3,
+                                           "resets_at": reset_week + 5 * 3600}}),
+            t1)
+        _dir_c, files_c = make_case("jitter-window", [cross_old, cross_new])
+        for order_name, ordered in (
+                ("mtime-desc", files_c),
+                ("reversed", list(reversed(files_c)))):
+            merged_c, _at_c = newest_codex_limits(ordered)
+            expect(
+                merged_c
+                and merged_c["primary"]["used_percent"] == 5
+                and merged_c["primary"]["resets_at"] == reset_5h + 5 * 3600
+                and merged_c["secondary"]["used_percent"] == 3
+                and merged_c["secondary"]["resets_at"] == reset_week + 5 * 3600,
+                "跨窗口 +5h 应覆盖抖动旧窗口（%s）：%r"
+                % (order_name, merged_c))
     finally:
         CODEX_SESSIONS_DIR = old_sessions
         CODEX_ARCHIVED_SESSIONS_DIR = old_archived
