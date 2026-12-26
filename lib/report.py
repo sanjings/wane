@@ -24,7 +24,6 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 STATE_PATH = os.path.join(CACHE_DIR, "state.json")
-CODEX_INDEX_PATH = os.path.join(CACHE_DIR, "codex-index.json")
 HISTORY_DIR = os.path.join(CACHE_DIR, "history")
 
 CURSOR_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
@@ -49,9 +48,6 @@ COMMANDCODE_PLAN_MONTHLY_CREDITS = {
 }
 COMMANDCODE_WINDOWS = (("fiveHour", "5小时额度"), ("weekly", "周额度"))
 SOURCE_ORDER_DEFAULT = ("codex", "claude", "agy", "cursor", "deepseek", "commandcode")
-CODEX_SESSIONS_DIR = os.path.join(HOME, ".codex", "sessions")
-CODEX_ARCHIVED_SESSIONS_DIR = os.path.join(HOME, ".codex", "archived_sessions")
-CODEX_RESET_JITTER_SECONDS = 120
 AGY_TIMEOUT = 30
 AGY_LABELS = (
     ("gemini-5h", "Gemini 5h"), ("gemini-weekly", "Gemini 7d"),
@@ -956,185 +952,6 @@ def claude_column_value(pcts):
 # --------------------------------------------------------------------------
 # ChatGPT Codex（增量索引扫描 + 顺序无关单调窗口合并）
 # --------------------------------------------------------------------------
-
-def apply_reset_inference(codex):
-    if not codex:
-        return codex
-    now, out = time.time(), dict(codex)
-    for pct_key, reset_key in (("primaryPct", "primaryResetsAt"), ("secondaryPct", "secondaryResetsAt")):
-        try:
-            resets_at = int(out.get(reset_key) or 0)
-        except (TypeError, ValueError):
-            resets_at = 0
-        out[reset_key] = resets_at
-        if resets_at and now > resets_at:
-            out[pct_key] = 0.0
-    return out
-
-
-def _codex_num(window, key):
-    return _finite_number(window.get(key)) if isinstance(window, dict) else None
-
-
-def _extract_codex_obs(path, mtime, index=None):
-    """按 (ino, mtime_ns, size) 增量提取单文件 rate_limits 观测，未变化文件 O(1) 跳过。"""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return {"primary": [], "secondary": []}
-    cached = index.get(path) if isinstance(index, dict) else None
-    if (isinstance(cached, dict) and cached.get("ino") == st.st_ino
-            and cached.get("mtime_ns") == st.st_mtime_ns and cached.get("size") == st.st_size):
-        return cached["obs"]
-
-    start_offset = 0
-    obs = {"primary": [], "secondary": []}
-    line_no = 0
-    if isinstance(cached, dict) and cached.get("ino") == st.st_ino and 0 < cached.get("offset", 0) <= st.st_size:
-        start_offset = cached["offset"]
-        obs = {"primary": list(cached["obs"]["primary"]), "secondary": list(cached["obs"]["secondary"])}
-        line_no = cached.get("line_no", 0)
-
-    new_offset = start_offset
-    try:
-        with open(path, "rb") as fh:
-            if start_offset:
-                fh.seek(start_offset)
-            while True:
-                raw = fh.readline()
-                if not raw:
-                    break
-                if not raw.endswith(b"\n"):
-                    # 避免把正在写入的半行计入 offset；仍然尝试解析一次
-                    end_pos = new_offset
-                else:
-                    end_pos = fh.tell()
-                if b'"rate_limits"' in raw:
-                    try:
-                        obj = json.loads(raw.decode("utf-8", errors="ignore"))
-                    except ValueError:
-                        new_offset = end_pos
-                        continue
-                    limits = (obj.get("payload") or {}).get("rate_limits")
-                    if isinstance(limits, dict) and limits.get("limit_id") in (None, "codex"):
-                        epoch = _epoch_from_iso(obj.get("timestamp") or "")
-                        line_no += 1
-                        for kind in ("primary", "secondary"):
-                            w = limits.get(kind)
-                            pct = _codex_num(w, "used_percent")
-                            if pct is None or pct < 0:
-                                continue
-                            reset_raw = _codex_num(w, "resets_at")
-                            reset = (int(reset_raw) if reset_raw.is_integer() else reset_raw) if (reset_raw is not None and reset_raw > 0) else None
-                            obs[kind].append({"reset": reset, "pct": pct, "epoch": epoch, "mtime": mtime, "order": line_no, "rl": w})
-                new_offset = end_pos
-    except OSError:
-        return obs
-
-    if isinstance(index, dict):
-        index[path] = {"ino": st.st_ino, "mtime_ns": st.st_mtime_ns, "size": st.st_size, "offset": new_offset, "line_no": line_no, "obs": obs}
-    return obs
-
-
-def _merge_codex_window(records):
-    """顺序无关的 1D 单链接聚类合并：同窗口（相邻 resets_at 差 <= 120s）取最大 pct。"""
-    with_reset = [r for r in records if r["reset"] is not None]
-    if with_reset:
-        with_reset.sort(key=lambda r: r["reset"])
-        # 从最高 resets_at 向左收集同一逻辑窗口簇（顺序完全无关、具交换律与结合律）
-        cluster = [with_reset[-1]]
-        for rec in reversed(with_reset[:-1]):
-            if cluster[-1]["reset"] - rec["reset"] <= CODEX_RESET_JITTER_SECONDS:
-                cluster.append(rec)
-            else:
-                break
-        best_pct = max(cluster, key=lambda r: (r["pct"], r["reset"]))
-        latest = max(cluster, key=lambda r: (
-            1 if r["epoch"] is not None else 0,
-            r["epoch"] if r["epoch"] is not None else -1.0,
-            r["mtime"],
-            r["reset"],
-        ))
-        merged_rl = dict(best_pct["rl"])
-        merged_rl["resets_at"] = latest["reset"]
-        snap = latest["epoch"] if latest["epoch"] is not None else latest["mtime"]
-        return merged_rl, snap
-    if not records:
-        return None, None
-    legacy = max(records, key=lambda r: (
-        1 if r["epoch"] is not None else 0,
-        r["epoch"] if r["epoch"] is not None else -1.0,
-        r["mtime"],
-        r["order"],
-    ))
-    return dict(legacy["rl"]), (legacy["epoch"] if legacy["epoch"] is not None else legacy["mtime"])
-
-
-def newest_codex_limits(files, index=None):
-    all_obs = {"primary": [], "secondary": []}
-    for mtime, path in files:
-        file_obs = _extract_codex_obs(path, mtime, index=index)
-        for kind in ("primary", "secondary"):
-            for rec in file_obs[kind]:
-                if rec["mtime"] != mtime:
-                    rec = dict(rec, mtime=mtime)
-                all_obs[kind].append(rec)
-    merged, snapshots = {}, []
-    for kind in ("primary", "secondary"):
-        rl, snap = _merge_codex_window(all_obs[kind])
-        if rl is not None:
-            merged[kind] = rl
-            if snap is not None:
-                snapshots.append(snap)
-    return (merged, max(snapshots) if snapshots else None) if merged else (None, None)
-
-
-def _scan_jsonl_files(roots):
-    files = []
-    stack = list(roots)
-    while stack:
-        cur = stack.pop()
-        try:
-            with os.scandir(cur) as it:
-                for entry in it:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        elif entry.name.endswith(".jsonl"):
-                            files.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    return files
-
-
-def fetch_codex(index=None):
-    roots = [p for p in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_SESSIONS_DIR) if os.path.isdir(p)]
-    if not roots:
-        raise RuntimeError("未找到 ~/.codex/sessions，请确认已安装 Codex CLI")
-    files = _scan_jsonl_files(roots)
-    if not files:
-        raise RuntimeError("~/.codex/sessions 下没有会话记录")
-    files.sort(reverse=True)
-    top = files[:30]
-    if isinstance(index, dict):
-        keep = {p for _, p in top}
-        for stale_p in [k for k in index if k not in keep]:
-            index.pop(stale_p, None)
-    best_rl, snapshot_epoch = newest_codex_limits(top, index=index)
-    if best_rl is None:
-        raise RuntimeError("Codex 会话中没有额度数据（需 ChatGPT 订阅登录且直连）")
-    primary, secondary = best_rl.get("primary") or {}, best_rl.get("secondary") or {}
-    return apply_reset_inference({
-        "ts": time.time(),
-        "snapshotAt": int(snapshot_epoch) if snapshot_epoch else 0,
-        "primaryPct": float(primary.get("used_percent") or 0.0),
-        "primaryResetsAt": int(primary.get("resets_at") or 0),
-        "secondaryPct": float(secondary.get("used_percent") or 0.0),
-        "secondaryResetsAt": int(secondary.get("resets_at") or 0),
-    })
-
 
 # --------------------------------------------------------------------------
 # Antigravity (agy CLI)
