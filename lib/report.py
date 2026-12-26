@@ -1019,10 +1019,14 @@ def raise_codex_error(error):
             r"codex account|chatgpt authentication required|not logged in", message, re.I):
         raise CodexRejected("未登录 Codex")
     if status is None and code == -32603:
-        match = re.match(r"^(?:failed to (?:fetch|read|get) (?:account )?rate limits: )?GET \S+ failed: (401|403|429)\b", message, re.I)
+        # Strip only the known wrapper. A response body may itself contain HTTP text.
+        detail = re.sub(r"^failed to (?:fetch|read|get) (?:(?:codex|account) )?rate limits: ",
+                        "", message, count=1, flags=re.I)
+        match = re.match(r"^GET \S+ failed: (401|403|429)\b", detail, re.I)
         if match:
             status = int(match[1])
-        elif re.match(r"^(?:failed to (?:fetch|read|get) (?:account )?rate limits: )?(?:error sending request|connection refused|network is unreachable|dns error)", message, re.I):
+        elif re.match(r"^(?:error sending request|connection refused|network is unreachable|dns error|"
+                      r"network error|error trying to connect|tcp connect error)\b", detail, re.I):
             raise ConnectionError()
     if status == 429:
         raise HttpStatusError(429, "请求受限，稍后自动重试")

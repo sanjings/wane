@@ -87,7 +87,7 @@ class CodexTest(unittest.TestCase):
     def tick(self, delta=0, mode="ok", manual=False, recover=False, permit=True):
         self.now += delta
         if isinstance(mode, int):
-            mode = json.dumps({"code": -32603, "message": "GET https://secret failed: %s body 401" % mode})
+            mode = json.dumps({"code": -32603, "message": "failed to fetch codex rate limits: GET https://secret failed: %s body 401" % mode})
         (self.root / "mode").write_text(mode)
         out = report.run_refresh(manual, self.ctx, recover, str(self.permit) if permit else None)
         self.assertNotIn("secret", json.dumps([out, report.load_state()]))
@@ -148,6 +148,8 @@ class CodexTest(unittest.TestCase):
             self.tick(900)
             out = self.tick(300, mode)
             self.assertEqual(out["columns"][0]["value"], "--")
+            if isinstance(mode, int):
+                self.assertEqual(out["codexStatus"], "登录已过期")
             self.assertNotIn("codex", report.load_state())
             cfg = self.ctx.get_config
             self.ctx = report.WorkerContext()
@@ -176,6 +178,36 @@ class CodexTest(unittest.TestCase):
             self.now += 1
         self.assertEqual(self.tick()["codexStatus"], "正常")
 
+    def test_official_network_failure_restart(self):
+        self.tick()
+        failure = json.dumps({"code": -32603, "message":
+            "failed to fetch codex rate limits: error sending request for url (https://secret) body 429"})
+        out = self.tick(300, failure)
+        self.assertEqual(out["codexStatus"], "暂时离线")
+        self.assertIn("95%", out["columns"][0]["value"])
+        self.assertFalse(out["alerts"])
+        cfg = self.ctx.get_config
+        self.ctx = report.WorkerContext()
+        self.ctx.get_config = cfg
+        out = self.tick(299)
+        self.assertEqual(out["codexStatus"], "暂时离线")
+        self.assertEqual(out["columns"][0]["value"], "--")
+        self.assertEqual(len(self.frames()), 6)
+        self.assertEqual(self.tick(1)["codexStatus"], "正常")
+        self.assertEqual(len(self.frames()), 9)
+
+    def test_unlock_due_sources(self):
+        self.cfg["agy"] = {"enabled": True}
+        with patch.object(report, "fetch_agy", side_effect=lambda: {"ts": self.now, "buckets": []}) as agy:
+            self.tick()
+            self.permit.unlink()
+            self.now += 300
+            self.permit.touch()
+            self.tick()
+            self.tick()
+            self.assertEqual(agy.call_count, 2)
+            self.assertEqual(len(self.frames()), 6)
+
     def test_status_and_sampling(self):
         with patch.object(report, "record_histories", wraps=report.record_histories) as history:
             out = self.tick()
@@ -195,7 +227,8 @@ class CodexTest(unittest.TestCase):
         self.assertNotIn("快照于", json.dumps(out, ensure_ascii=False))
 
     def test_redaction(self):
-        for msg in ("body GET https://secret failed: 401", "GET secret failed: 4290"):
+        for msg in ("body GET https://secret failed: 401", "GET secret failed: 4290",
+                    "failed to fetch codex rate limits: body GET https://secret failed: 429"):
             with self.assertRaises(report.CodexRejected):
                 report.raise_codex_error({"code": -32603, "message": msg})
         with self.assertRaises(report.HttpStatusError):
