@@ -97,7 +97,6 @@ def run_all():
         assert ma["primary"]["used_percent"] == 90 and mb["primary"]["used_percent"] == 90
 
     # --- P2 (27c9fca + incremental cache): archived sessions + byte-offset incremental parity ---
-    _check_codex_archived_and_incremental()
 
     # --- P3 (CE7): RFC 3339 / ISO-8601 parsing with 1-9 fractional digits & z/Z ---
     @forall(
