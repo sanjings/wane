@@ -1,8 +1,4 @@
-// 菜单「设置 Settings」打开的窗口。同时只保留一份；关掉之后再开会重新读文件。
-//
-// 分区、短说明和窗口高度见 SettingsFormLayout。内容放进滚动视图，
-// 窗口本身不超过屏幕可见区域，底部的「应用」「保存并关闭」靠滚动到达。
-// 「高级」默认折起，钥匙串服务名、缓存秒数和配置文件路径不排在首屏。
+// 设置窗口：分区表单、拖拽排序、凭据状态、首次引导、开机自启与退出入口。
 
 import Cocoa
 
@@ -19,6 +15,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let onAutoStartChange: (Bool) -> AutoStartPresentation
     private let initialGuideSource: OnboardingGuide.Source?
     private let onboardingStore: OnboardingGuide.Store
+
     private var controls: SettingsControls?
     private var autoStartGroup: NSStackView?
     private var autoStartSwitch: NSSwitch?
@@ -30,9 +27,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var advancedDisclosure: NSButton?
     private var sourceOrderList: SourceOrderListView?
     private var credentialRows: [SettingsFormLayout.CredentialKind: CredentialSettingsRow] = [:]
-    private var activeDeepSeekService = SettingsFormLayout.CredentialKind.deepseek.defaultService
-    private var activeClaudeService = SettingsFormLayout.CredentialKind.claude.defaultService
-    private var activeCommandcodeService = SettingsFormLayout.CredentialKind.commandcode.defaultService
+    private var activeServices: [SettingsFormLayout.CredentialKind: String] = [
+        .deepseek: SettingsFormLayout.CredentialKind.deepseek.defaultService,
+        .claude: SettingsFormLayout.CredentialKind.claude.defaultService,
+        .commandcode: SettingsFormLayout.CredentialKind.commandcode.defaultService,
+        .cursor: SettingsFormLayout.CredentialKind.cursor.defaultService,
+    ]
     private var guideInstalled = false
     private var guideGreeting: NSTextField?
     private var guideCard: GuideCardView?
@@ -66,28 +66,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if let existing = shared, existing.window?.isVisible == true {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            existing.refreshAutoStartFromSystem()
+            existing.applyAutoStart(existing.autoStartPresentation())
             existing.setInstallingUpdate(isInstallingUpdate())
-            if let source = initialGuideSource {
-                existing.presentGuide(focus: source)
-            }
+            if let source = initialGuideSource { existing.presentGuide(focus: source) }
             return
         }
-        let controller = SettingsWindowController(
-            configPath: configPath,
-            initialGuideSource: initialGuideSource,
-            onSaved: onSaved,
-            onCheckUpdate: onCheckUpdate,
-            credentialStatus: credentialStatus,
-            onConfigureCredential: onConfigureCredential,
-            environmentStatus: environmentStatus,
-            onQuit: onQuit,
-            isInstallingUpdate: isInstallingUpdate,
-            autoStartPresentation: autoStartPresentation,
-            onAutoStartChange: onAutoStartChange)
-        shared = controller
-        controller.window?.center()
-        controller.showWindow(nil)
+        let ctrl = SettingsWindowController(
+            configPath: configPath, initialGuideSource: initialGuideSource,
+            onSaved: onSaved, onCheckUpdate: onCheckUpdate,
+            credentialStatus: credentialStatus, onConfigureCredential: onConfigureCredential,
+            environmentStatus: environmentStatus, onQuit: onQuit, isInstallingUpdate: isInstallingUpdate,
+            autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange)
+        shared = ctrl
+        ctrl.window?.center()
+        ctrl.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -117,16 +109,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.autoStartPresentation = autoStartPresentation
         self.onAutoStartChange = onAutoStartChange
         self.onboardingStore = onboardingStore
-        let window = NSWindow(
+        let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: SettingsFormLayout.windowWidth, height: 560),
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false)
-        window.title = "设置"
-        window.hidesOnDeactivate = false
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        window.delegate = self
+            styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        win.title = "设置"
+        win.hidesOnDeactivate = false
+        win.isReleasedWhenClosed = false
+        super.init(window: win)
+        win.delegate = self
         install()
     }
 
@@ -135,129 +125,77 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        if !didScrollToStart {
-            didScrollToStart = true
-            scrollToStart()
-        }
+        if !didScrollToStart { didScrollToStart = true; scrollToStart() }
     }
 
     func windowWillClose(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, Self.shared === self else { return }
-            Self.shared = nil
+            if let self, Self.shared === self { Self.shared = nil }
         }
     }
 
+    static func updateInstallingState(_ installing: Bool) { shared?.setInstallingUpdate(installing) }
+
+    // MARK: 界面组装
+
     private func install() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
         let inset = CGFloat(SettingsFormLayout.actionRowHorizontalInset)
+        let contentW = CGFloat(SettingsFormLayout.actionRowContentWidth())
+        let stack = makeStack(.vertical, spacing: 8)
         stack.edgeInsets = NSEdgeInsets(top: 16, left: inset, bottom: 16, right: inset)
-        let contentWidth = CGFloat(SettingsFormLayout.actionRowContentWidth())
 
         do {
-            let root = try ConfigStore.load(from: configPath)
-            let form = ConfigStore.Form.read(from: root)
-            activeDeepSeekService = form.keychainService
-            activeClaudeService = form.claudeKeychainService
-            activeCommandcodeService = form.commandcodeKeychainService
-            let controls = SettingsControls(
-                form: form,
-                target: self,
-                applyAction: #selector(applyClicked),
-                saveCloseAction: #selector(saveCloseClicked),
-                quitAction: #selector(quitClicked),
-                checkAction: #selector(checkClicked))
-            self.controls = controls
+            let form = ConfigStore.Form.read(from: try ConfigStore.load(from: configPath))
+            activeServices[.deepseek] = form.keychainService
+            activeServices[.claude] = form.claudeKeychainService
+            activeServices[.commandcode] = form.commandcodeKeychainService
+            let c = SettingsControls(
+                form: form, target: self,
+                applyAction: #selector(applyClicked), saveCloseAction: #selector(saveCloseClicked),
+                quitAction: #selector(quitClicked), checkAction: #selector(checkClicked))
+            controls = c
             installAutoStart(into: stack)
             installGuide(into: stack)
+
             for section in SettingsFormLayout.sections where !section.advanced {
                 if section.title == "数据源" {
                     let list = SourceOrderListView()
-                    for source in form.sourceOrder {
-                        list.addSourceRow(sourceRow(
-                            source,
-                            menu: controls.menuButton(source),
-                            detail: controls.detailButton(source)))
-                    }
+                    for s in form.sourceOrder { list.addSourceRow(sourceRow(s, menu: c.menuButton(s), detail: c.detailButton(s))) }
                     sourceOrderList = list
                     addSection(stack, title: section.title, rows: [list])
                 } else {
-                    addSection(stack, title: section.title, rows: section.rows.map {
-                        view(for: $0, controls: controls, configPath: configPath)
-                    })
+                    addSection(stack, title: section.title, rows: section.rows.map { view(for: $0, controls: c) })
                 }
             }
-            if let advanced = SettingsFormLayout.sections.first(where: \.advanced) {
-                addAdvanced(stack, section: advanced, controls: controls)
-            }
-            let note = wrappingLabel(SettingsFormLayout.saveHelp, size: 12, color: .secondaryLabelColor)
-            stack.addArrangedSubview(note)
+            if let adv = SettingsFormLayout.sections.first(where: \.advanced) { addAdvanced(stack, section: adv, controls: c) }
+            stack.addArrangedSubview(wrappingLabel(SettingsFormLayout.saveHelp, size: 12, color: .secondaryLabelColor))
 
-            let statusAbove = NSStackView()
-            statusAbove.orientation = .horizontal
-            statusAbove.alignment = .centerY
-            statusAbove.spacing = 0
-            statusAbove.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
-            statusAbove.isHidden = true
-            statusAboveRow = statusAbove
-            stack.addArrangedSubview(statusAbove)
+            let above = makeStack(.horizontal, spacing: 0, alignment: .centerY)
+            above.widthAnchor.constraint(equalToConstant: contentW).isActive = true
+            above.isHidden = true
+            statusAboveRow = above
+            stack.addArrangedSubview(above)
 
-            let spacer = NSView()
-            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            spacer.widthAnchor.constraint(
-                greaterThanOrEqualToConstant: CGFloat(SettingsFormLayout.actionRowMinSideGap)).isActive = true
+            let spacer = flexSpacer(minWidth: CGFloat(SettingsFormLayout.actionRowMinSideGap))
+            let right = makeStack(.horizontal, spacing: CGFloat(SettingsFormLayout.actionRowSpacing), alignment: .centerY, views: [c.status, c.applyButton, c.saveCloseButton])
+            pinRequiredHorizontal(right)
+            actionRightGroup = right
 
-            let rightGroup = NSStackView(views: [
-                controls.status, controls.applyButton, controls.saveCloseButton,
-            ])
-            rightGroup.orientation = .horizontal
-            rightGroup.alignment = .centerY
-            rightGroup.spacing = CGFloat(SettingsFormLayout.actionRowSpacing)
-            rightGroup.setContentHuggingPriority(.required, for: .horizontal)
-            rightGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
-            actionRightGroup = rightGroup
-
-            let bottom = NSStackView(views: [controls.quitButton, spacer, rightGroup])
-            bottom.orientation = .horizontal
-            bottom.alignment = .centerY
-            bottom.spacing = CGFloat(SettingsFormLayout.actionRowSpacing)
-            bottom.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+            let bottom = makeStack(.horizontal, spacing: CGFloat(SettingsFormLayout.actionRowSpacing), alignment: .centerY, views: [c.quitButton, spacer, right])
+            bottom.widthAnchor.constraint(equalToConstant: contentW).isActive = true
             stack.addArrangedSubview(bottom)
 
-            let maxWidth = controls.status.widthAnchor.constraint(lessThanOrEqualToConstant: contentWidth)
-            maxWidth.isActive = true
-            statusMaxWidthConstraint = maxWidth
+            let maxW = c.status.widthAnchor.constraint(lessThanOrEqualToConstant: contentW)
+            maxW.isActive = true
+            statusMaxWidthConstraint = maxW
             updateStatusPlacement()
         } catch {
             stack.addArrangedSubview(wrappingLabel(error.localizedDescription, size: 13, color: .labelColor))
-            stack.addArrangedSubview(wrappingLabel(
-                SettingsFormLayout.configErrorHelp,
-                size: 12,
-                color: .secondaryLabelColor))
-            let quit = NSButton(
-                title: SettingsFormLayout.quitTitle,
-                target: self,
-                action: #selector(quitClicked))
-            quit.bezelStyle = .rounded
-            quit.setAccessibilityLabel(SettingsFormLayout.quitTitle)
-            quit.identifier = NSUserInterfaceItemIdentifier("settings.quit")
-            quit.cell?.wraps = false
-            quit.cell?.lineBreakMode = .byClipping
-            quit.setContentHuggingPriority(.required, for: .horizontal)
-            quit.setContentCompressionResistancePriority(.required, for: .horizontal)
+            stack.addArrangedSubview(wrappingLabel(SettingsFormLayout.configErrorHelp, size: 12, color: .secondaryLabelColor))
+            let quit = makeQuitButton(target: self, action: #selector(quitClicked))
             fallbackQuitButton = quit
-            let spacer = NSView()
-            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let bottom = NSStackView(views: [quit, spacer])
-            bottom.orientation = .horizontal
-            bottom.alignment = .centerY
-            bottom.spacing = CGFloat(SettingsFormLayout.actionRowSpacing)
-            bottom.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+            let bottom = makeStack(.horizontal, spacing: CGFloat(SettingsFormLayout.actionRowSpacing), alignment: .centerY, views: [quit, flexSpacer()])
+            bottom.widthAnchor.constraint(equalToConstant: contentW).isActive = true
             stack.addArrangedSubview(bottom)
             applyQuitState(SettingsFormLayout.quitControlState(isInstallingUpdate: installingUpdate), to: quit)
         }
@@ -267,47 +205,35 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         setInstallingUpdate(isInstallingUpdate())
     }
 
-    @objc private func applyClicked() {
-        finish(after: .apply)
-    }
+    // MARK: 操作响应与保存
 
-    @objc private func saveCloseClicked() {
-        finish(after: .saveAndClose)
-    }
-
+    @objc private func applyClicked() { finish(after: .apply) }
+    @objc private func saveCloseClicked() { finish(after: .saveAndClose) }
     @objc private func quitClicked() {
-        guard SettingsFormLayout.quitAction(isInstallingUpdate: installingUpdate) == .quitWithoutSaving else {
-            return
-        }
-        onQuit()
-    }
-
-    /// 外部更新状态变化时同步到底部操作行；安装结束恢复可用并清掉更新提示。
-    static func updateInstallingState(_ installing: Bool) {
-        shared?.setInstallingUpdate(installing)
+        if SettingsFormLayout.quitAction(isInstallingUpdate: installingUpdate) == .quitWithoutSaving { onQuit() }
     }
 
     private func setInstallingUpdate(_ installing: Bool) {
         guard installingUpdate != installing else { return }
         installingUpdate = installing
-        let state = SettingsFormLayout.quitControlState(isInstallingUpdate: installing)
-        applyQuitState(state, to: controls?.quitButton)
-        applyQuitState(state, to: fallbackQuitButton)
-        if let override = state.statusOverride {
+        let st = SettingsFormLayout.quitControlState(isInstallingUpdate: installing)
+        applyQuitState(st, to: controls?.quitButton)
+        applyQuitState(st, to: fallbackQuitButton)
+        if let override = st.statusOverride {
             statusBeforeUpdate = controls?.status.stringValue ?? ""
             setStatus(override)
         } else {
-            let previous = statusBeforeUpdate ?? ""
+            let prev = statusBeforeUpdate ?? ""
             statusBeforeUpdate = nil
-            setStatus(previous)
+            setStatus(prev)
         }
     }
 
-    private func applyQuitState(_ state: SettingsFormLayout.QuitControlState, to button: NSButton?) {
-        button?.title = state.title
-        button?.isEnabled = state.isEnabled
-        button?.toolTip = state.toolTip
-        button?.setAccessibilityHelp(state.accessibilityHelp ?? "")
+    private func applyQuitState(_ st: SettingsFormLayout.QuitControlState, to button: NSButton?) {
+        button?.title = st.title
+        button?.isEnabled = st.isEnabled
+        button?.toolTip = st.toolTip
+        button?.setAccessibilityHelp(st.accessibilityHelp ?? "")
     }
 
     private func setStatus(_ text: String) {
@@ -322,114 +248,77 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func updateStatusPlacement() {
-        guard let controls, let rightGroup = actionRightGroup, let statusAbove = statusAboveRow else { return }
-        let status = controls.status
-        let contentWidth = CGFloat(SettingsFormLayout.actionRowContentWidth())
-        let text = status.stringValue
-        let font = status.font ?? .systemFont(ofSize: 12)
-        let measured = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 2
+        guard let c = controls, let right = actionRightGroup, let above = statusAboveRow else { return }
+        let st = c.status, contentW = CGFloat(SettingsFormLayout.actionRowContentWidth()), text = st.stringValue
+        let measured = ceil((text as NSString).size(withAttributes: [.font: st.font ?? .systemFont(ofSize: 12)]).width) + 2
         let placement = SettingsFormLayout.actionRowStatusPlacement(
-            contentWidth: Double(contentWidth),
-            quitWidth: Double(controls.quitButton.fittingSize.width),
-            applyWidth: Double(controls.applyButton.fittingSize.width),
-            saveCloseWidth: Double(controls.saveCloseButton.fittingSize.width),
+            contentWidth: Double(contentW),
+            quitWidth: Double(c.quitButton.fittingSize.width),
+            applyWidth: Double(c.applyButton.fittingSize.width),
+            saveCloseWidth: Double(c.saveCloseButton.fittingSize.width),
             statusWidth: text.isEmpty ? 0 : Double(measured))
         switch placement {
-        case .inline(let maxWidth):
-            if status.superview !== rightGroup {
-                statusAbove.removeArrangedSubview(status)
-                status.removeFromSuperview()
-                rightGroup.insertArrangedSubview(status, at: 0)
-            }
-            statusAbove.isHidden = true
-            status.maximumNumberOfLines = 1
-            status.lineBreakMode = .byTruncatingTail
-            status.setContentHuggingPriority(.required, for: .horizontal)
-            statusMaxWidthConstraint?.constant = CGFloat(maxWidth)
-            status.isHidden = text.isEmpty
+        case .inline(let maxW):
+            if st.superview !== right { above.removeArrangedSubview(st); st.removeFromSuperview(); right.insertArrangedSubview(st, at: 0) }
+            above.isHidden = true
+            st.maximumNumberOfLines = 1; st.lineBreakMode = .byTruncatingTail
+            st.setContentHuggingPriority(.required, for: .horizontal)
+            statusMaxWidthConstraint?.constant = CGFloat(maxW)
         case .aboveRow:
-            if status.superview !== statusAbove {
-                rightGroup.removeArrangedSubview(status)
-                status.removeFromSuperview()
-                statusAbove.addArrangedSubview(status)
-            }
-            statusAbove.isHidden = text.isEmpty
-            status.maximumNumberOfLines = 0
-            status.lineBreakMode = .byWordWrapping
-            status.preferredMaxLayoutWidth = contentWidth
-            status.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            statusMaxWidthConstraint?.constant = contentWidth
-            status.isHidden = text.isEmpty
+            if st.superview !== above { right.removeArrangedSubview(st); st.removeFromSuperview(); above.addArrangedSubview(st) }
+            above.isHidden = text.isEmpty
+            st.maximumNumberOfLines = 0; st.lineBreakMode = .byWordWrapping; st.preferredMaxLayoutWidth = contentW
+            st.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            statusMaxWidthConstraint?.constant = contentW
         }
+        st.isHidden = text.isEmpty
         resizeDocument()
     }
 
-    /// 「应用」停在窗口里。「保存并关闭」只在写入成功后关闭。
-    /// 若网络缓存低于下限被钳制，关闭前弹窗说明，避免静默生效。
     private func finish(after action: SettingsFormLayout.SaveAction) {
         let outcome = writeConfig()
-        guard SettingsFormLayout.shouldCloseWindow(after: action, succeeded: outcome.succeeded) else {
-            return
-        }
+        guard SettingsFormLayout.shouldCloseWindow(after: action, succeeded: outcome.succeeded) else { return }
         if outcome.fetchClamped, let window {
             let alert = NSAlert()
             alert.messageText = "已按最低值保存"
             alert.informativeText = "「\(SettingsFormLayout.fieldLabel(for: .cacheFetch))」不能低于 \(ConfigStore.minimumCacheFetchSeconds) 秒，已调整为 \(ConfigStore.minimumCacheFetchSeconds) 秒并保存。"
             alert.addButton(withTitle: "好")
-            alert.beginSheetModal(for: window) { [weak self] _ in
-                self?.window?.close()
-            }
+            alert.beginSheetModal(for: window) { [weak self] _ in self?.window?.close() }
             return
         }
         window?.close()
     }
 
-    /// 校验通过才写入。失败时弹窗说明原因，调用方不要关窗口。
     private func writeConfig() -> (succeeded: Bool, fetchClamped: Bool) {
-        guard let controls else { return (false, false) }
-        let service = controls.service.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let claudeService = controls.claudeService.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let commandcodeService = controls.commandcodeService.stringValue
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !service.isEmpty, !claudeService.isEmpty, !commandcodeService.isEmpty else {
-            showAlert("钥匙串服务名不能为空。")
+        guard let c = controls else { return (false, false) }
+        let dsSvc = c.service.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clSvc = c.claudeService.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ccSvc = c.commandcodeService.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dsSvc.isEmpty, !clSvc.isEmpty, !ccSvc.isEmpty else { showAlert("钥匙串服务名不能为空。"); return (false, false) }
+        guard
+            let low = requireNumber(c.lowBalance, row: .lowBalance),
+            let width = requireNumber(c.barWidth, row: .barWidth),
+            let warn = requireNumber(c.warn, row: .warn),
+            let danger = requireNumber(c.danger, row: .danger),
+            let fetch = requireNumber(c.cacheFetch, row: .cacheFetch),
+            let local = requireNumber(c.cacheLocal, row: .cacheLocal)
+        else { return (false, false) }
+        guard warn.doubleValue <= danger.doubleValue else {
+            showAlert("「预警」阈值不能大于「危险」阈值。")
             return (false, false)
         }
-        guard
-            let low = requireNumber(controls.lowBalance, name: SettingsFormLayout.fieldLabel(for: .lowBalance)),
-            let width = requireNumber(controls.barWidth, name: SettingsFormLayout.fieldLabel(for: .barWidth)),
-            let warn = requireNumber(controls.warn, name: SettingsFormLayout.fieldLabel(for: .warn)),
-            let danger = requireNumber(controls.danger, name: SettingsFormLayout.fieldLabel(for: .danger)),
-            let fetch = requireNumber(controls.cacheFetch, name: SettingsFormLayout.fieldLabel(for: .cacheFetch)),
-            let local = requireNumber(controls.cacheLocal, name: SettingsFormLayout.fieldLabel(for: .cacheLocal))
-        else { return (false, false) }
 
         let (clampedFetch, fetchClamped) = ConfigStore.clampCacheFetch(fetch)
+        var places: [SettingsFormLayout.SourceID: ConfigStore.SourcePlaces] = [:]
+        for s in SettingsFormLayout.SourceID.allCases {
+            places[s] = ConfigStore.SourcePlaces(menu: c.menuButton(s).state == .on, detail: c.detailButton(s).state == .on)
+        }
         let form = ConfigStore.Form(
-            cursorMenu: controls.cursorMenu.state == .on,
-            cursorDetail: controls.cursorDetail.state == .on,
-            codexMenu: controls.codexMenu.state == .on,
-            codexDetail: controls.codexDetail.state == .on,
-            deepseekMenu: controls.deepseekMenu.state == .on,
-            deepseekDetail: controls.deepseekDetail.state == .on,
-            claudeMenu: controls.claudeMenu.state == .on,
-            claudeDetail: controls.claudeDetail.state == .on,
-            agyMenu: controls.agyMenu.state == .on,
-            agyDetail: controls.agyDetail.state == .on,
-            commandcodeMenu: controls.commandcodeMenu.state == .on,
-            commandcodeDetail: controls.commandcodeDetail.state == .on,
-            keychainService: service,
-            claudeKeychainService: claudeService,
-            commandcodeKeychainService: commandcodeService,
-            lowBalanceThreshold: low,
-            showBars: controls.showBars.state == .on,
-            barWidth: width,
-            cacheFetch: clampedFetch,
-            cacheLocal: local,
-            warn: warn,
-            danger: danger,
-            autoUpdate: controls.autoUpdate.state == .on,
-            notificationsEnabled: controls.notifications.state == .on,
+            places: places,
+            keychainService: dsSvc, claudeKeychainService: clSvc, commandcodeKeychainService: ccSvc,
+            lowBalanceThreshold: low, showBars: c.showBars.state == .on, barWidth: width,
+            cacheFetch: clampedFetch, cacheLocal: local, warn: warn, danger: danger,
+            autoUpdate: c.autoUpdate.state == .on, notificationsEnabled: c.notifications.state == .on,
             sourceOrder: sourceOrderList?.currentOrder ?? SettingsFormLayout.defaultSourceOrder)
         do {
             let root = try ConfigStore.load(from: configPath)
@@ -440,43 +329,36 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             return (false, false)
         }
         if fetchClamped {
-            controls.cacheFetch.stringValue = ConfigStore.formatNumber(clampedFetch)
+            c.cacheFetch.stringValue = ConfigStore.formatNumber(clampedFetch)
             setStatus("已保存（网络缓存已钳制为 \(ConfigStore.minimumCacheFetchSeconds) 秒）")
         } else {
             setStatus("已保存，下一轮刷新生效。")
         }
-        activeDeepSeekService = service
-        activeClaudeService = claudeService
-        activeCommandcodeService = commandcodeService
-        credentialRows[.deepseek]?.update(status: credentialStatus(.deepseek, activeDeepSeekService))
-        credentialRows[.claude]?.update(status: credentialStatus(.claude, activeClaudeService))
-        credentialRows[.commandcode]?.update(
-            status: credentialStatus(.commandcode, activeCommandcodeService))
+        activeServices[.deepseek] = dsSvc
+        activeServices[.claude] = clSvc
+        activeServices[.commandcode] = ccSvc
+        for k: SettingsFormLayout.CredentialKind in [.deepseek, .claude, .commandcode] {
+            credentialRows[k]?.update(status: credentialStatus(k, activeServices[k]!))
+        }
         onSaved()
         return (true, fetchClamped)
     }
 
     @objc private func checkClicked() {
         controls?.updateStatus.stringValue = "正在检查…"
-        onCheckUpdate { [weak self] message in
-            self?.controls?.updateStatus.stringValue = message
-        }
+        onCheckUpdate { [weak self] msg in self?.controls?.updateStatus.stringValue = msg }
     }
 
     @objc private func toggleAdvanced(_ sender: NSButton) {
         guard let disclosure = advancedDisclosure else { return }
-        if sender !== disclosure {
-            disclosure.state = disclosure.state == .on ? .off : .on
-        }
+        if sender !== disclosure { disclosure.state = disclosure.state == .on ? .off : .on }
         advancedContainer?.isHidden = disclosure.state != .on
         resizeDocument()
     }
 
-    private func requireNumber(_ field: NSTextField, name: String) -> NSNumber? {
-        if let number = ConfigStore.parseNumber(field.stringValue) {
-            return number
-        }
-        showAlert("「\(name)」需要填写数字。")
+    private func requireNumber(_ field: NSTextField, row: SettingsFormLayout.Row) -> NSNumber? {
+        if let n = ConfigStore.parseNumber(field.stringValue) { return n }
+        showAlert("「\(SettingsFormLayout.fieldLabel(for: row))」需要填写数字。")
         return nil
     }
 
@@ -489,153 +371,99 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         alert.beginSheetModal(for: window)
     }
 
-    // MARK: - 开机时启动
+    // MARK: 开机自启
 
     private func installAutoStart(into stack: NSStackView) {
         let label = NSTextField(labelWithString: AutoStartCopy.label)
         label.font = .systemFont(ofSize: 13, weight: .semibold)
         label.setContentHuggingPriority(.required, for: .horizontal)
-
         let toggle = NSSwitch()
-        toggle.target = self
-        toggle.action = #selector(autoStartToggled(_:))
+        toggle.target = self; toggle.action = #selector(autoStartToggled(_:))
         toggle.identifier = NSUserInterfaceItemIdentifier("autostart.switch")
         toggle.setAccessibilityLabel(AutoStartCopy.label)
         toggle.setContentHuggingPriority(.required, for: .horizontal)
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [label, spacer, toggle])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
+        let row = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [label, flexSpacer(), toggle])
         row.widthAnchor.constraint(equalToConstant: 400).isActive = true
-
-        let help = NSTextField(wrappingLabelWithString: "")
-        help.font = .systemFont(ofSize: 12)
-        help.textColor = .secondaryLabelColor
-        help.preferredMaxLayoutWidth = 330
+        let help = wrappingLabel("", size: 12, color: .secondaryLabelColor, maxWidth: 330)
         help.identifier = NSUserInterfaceItemIdentifier("autostart.help")
-
-        let group = NSStackView(views: [row, help])
-        group.orientation = .vertical
-        group.alignment = .leading
-        group.spacing = 2
+        let group = makeStack(.vertical, spacing: 2, views: [row, help])
         group.widthAnchor.constraint(equalToConstant: 400).isActive = true
-
-        autoStartGroup = group
-        autoStartSwitch = toggle
-        autoStartHelp = help
+        autoStartGroup = group; autoStartSwitch = toggle; autoStartHelp = help
         stack.addArrangedSubview(group)
         stack.setCustomSpacing(14, after: group)
-        refreshAutoStartFromSystem()
-    }
-
-    private func refreshAutoStartFromSystem() {
         applyAutoStart(autoStartPresentation())
     }
 
     private func applyAutoStart(_ presentation: AutoStartPresentation, busy: Bool = false) {
         guard let toggle = autoStartSwitch, let help = autoStartHelp else { return }
-        let origin = formScroll?.contentView.bounds.origin
-        toggle.state = presentation.isOn ? .on : .off
-        toggle.isEnabled = presentation.isControlEnabled && !busy
-        let text = AutoStartCopy.detailText(for: presentation, busy: busy)
-        help.stringValue = text
-        help.isHidden = text.isEmpty
-        resizeDocument()
-        if let origin, let scroll = formScroll {
-            scroll.contentView.scroll(to: origin)
-            scroll.reflectScrolledClipView(scroll.contentView)
+        preserveScroll {
+            toggle.state = presentation.isOn ? .on : .off
+            toggle.isEnabled = presentation.isControlEnabled && !busy
+            let text = AutoStartCopy.detailText(for: presentation, busy: busy)
+            help.stringValue = text
+            help.isHidden = text.isEmpty
+            resizeDocument()
         }
     }
 
     @objc private func autoStartToggled(_ sender: NSSwitch) {
         guard !autoStartBusy else { return }
         autoStartBusy = true
-        let origin = formScroll?.contentView.bounds.origin
-        autoStartHelp?.stringValue = AutoStartCopy.confirming
-        resizeDocument()
-        if let origin, let scroll = formScroll {
-            scroll.contentView.scroll(to: origin)
-            scroll.reflectScrolledClipView(scroll.contentView)
-        }
-        let desired = sender.state == .on
-        let presentation = onAutoStartChange(desired)
+        preserveScroll { autoStartHelp?.stringValue = AutoStartCopy.confirming; resizeDocument() }
+        let presentation = onAutoStartChange(sender.state == .on)
         autoStartBusy = false
         applyAutoStart(presentation)
     }
 
-    // MARK: - 配置引导
+    private func preserveScroll(_ work: () -> Void) {
+        let origin = formScroll?.contentView.bounds.origin
+        work()
+        if let origin, let scroll = formScroll {
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+    }
+
+    // MARK: 配置引导
 
     private func guideStatus(for source: OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus {
         if guideConfirmed.contains(source) { return .configured }
-        if let kind = source.credentialKind {
-            return credentialStatus(kind, activeService(for: kind))
-        }
+        if let kind = source.credentialKind { return credentialStatus(kind, activeServices[kind] ?? kind.defaultService) }
         return environmentStatus(source)
-    }
-
-    private func allSourcesUnconfigured() -> Bool {
-        !OnboardingGuide.Source.allCases.contains { guideStatus(for: $0) == .configured }
     }
 
     private func installGuide(into stack: NSStackView) {
         let card = GuideCardView()
-        card.orientation = .vertical
-        card.alignment = .leading
-        card.spacing = 6
+        card.orientation = .vertical; card.alignment = .leading; card.spacing = 6
         card.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-        card.wantsLayer = true
-        card.identifier = NSUserInterfaceItemIdentifier("onboarding.card")
-        card.isHidden = true
+        card.wantsLayer = true; card.identifier = NSUserInterfaceItemIdentifier("onboarding.card"); card.isHidden = true
         card.widthAnchor.constraint(equalToConstant: 400).isActive = true
 
-        let content = NSStackView()
-        content.orientation = .vertical
-        content.alignment = .leading
-        content.spacing = 6
+        let content = makeStack(.vertical, spacing: 6)
         content.widthAnchor.constraint(equalToConstant: 372).isActive = true
         card.addArrangedSubview(content)
-        guideCard = card
-        guideContent = content
+        guideCard = card; guideContent = content
 
-        let reopen = NSButton(
-            title: "重新打开配置引导",
-            target: self,
-            action: #selector(reopenGuideClicked))
-        reopen.bezelStyle = .rounded
-        reopen.controlSize = .small
-        reopen.font = .systemFont(ofSize: 12)
-        reopen.identifier = NSUserInterfaceItemIdentifier("onboarding.reopen")
-        reopen.isHidden = true
+        let reopen = NSButton(title: "重新打开配置引导", target: self, action: #selector(reopenGuideClicked))
+        reopen.bezelStyle = .rounded; reopen.controlSize = .small; reopen.font = .systemFont(ofSize: 12)
+        reopen.identifier = NSUserInterfaceItemIdentifier("onboarding.reopen"); reopen.isHidden = true
         reopenGuideButton = reopen
 
         let greeting = NSTextField(labelWithString: AutoStartOnboardingCopy.notEnabled)
-        greeting.font = .systemFont(ofSize: 12)
-        greeting.textColor = .secondaryLabelColor
-        greeting.identifier = NSUserInterfaceItemIdentifier("onboarding.location")
-        greeting.isHidden = true
+        greeting.font = .systemFont(ofSize: 12); greeting.textColor = .secondaryLabelColor
+        greeting.identifier = NSUserInterfaceItemIdentifier("onboarding.location"); greeting.isHidden = true
         guideGreeting = greeting
 
-        stack.addArrangedSubview(greeting)
-        stack.addArrangedSubview(card)
-        stack.addArrangedSubview(reopen)
-        stack.setCustomSpacing(8, after: greeting)
-        stack.setCustomSpacing(8, after: card)
-        stack.setCustomSpacing(14, after: reopen)
+        stack.addArrangedSubview(greeting); stack.addArrangedSubview(card); stack.addArrangedSubview(reopen)
+        stack.setCustomSpacing(8, after: greeting); stack.setCustomSpacing(8, after: card); stack.setCustomSpacing(14, after: reopen)
         guideInstalled = true
 
-        let autoShow = onboardingStore.shouldAutoShow(allSourcesUnconfigured: allSourcesUnconfigured())
-        if let focus = initialGuideSource {
-            beginGuide(session: onboardingStore.manualSession(focus: focus))
-        } else if autoShow {
-            beginGuide(session: onboardingStore.resumeSession())
-        } else {
-            reopen.isHidden = false
-        }
+        let allUnconfigured = !OnboardingGuide.Source.allCases.contains { guideStatus(for: $0) == .configured }
+        let autoShow = onboardingStore.shouldAutoShow(allSourcesUnconfigured: allUnconfigured)
+        if let focus = initialGuideSource { beginGuide(session: onboardingStore.manualSession(focus: focus)) }
+        else if autoShow { beginGuide(session: onboardingStore.resumeSession()) }
+        else { reopen.isHidden = false }
     }
 
     private func presentGuide(focus: OnboardingGuide.Source?) {
@@ -644,490 +472,250 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scrollToStart()
     }
 
-    @objc private func reopenGuideClicked() {
-        beginGuide(session: onboardingStore.manualSession())
-        scrollToStart()
-    }
+    @objc private func reopenGuideClicked() { beginGuide(session: onboardingStore.manualSession()) }
 
     private func beginGuide(session: OnboardingGuide.Session) {
-        guideSession = session
-        guideNotice = nil
-        guard !session.isComplete else {
-            onboardingStore.save(session)
-            finishGuide()
-            return
-        }
-        autoStartGroup?.isHidden = true
-        guideGreeting?.isHidden = false
-        guideCard?.isHidden = false
-        reopenGuideButton?.isHidden = true
-        renderGuide()
-        resizeDocument()
+        guideSession = session; guideNotice = nil
+        guard !session.isComplete else { onboardingStore.save(session); finishGuide(); return }
+        autoStartGroup?.isHidden = true; guideGreeting?.isHidden = false; guideCard?.isHidden = false; reopenGuideButton?.isHidden = true
+        renderGuide(); resizeDocument()
     }
 
     private func finishGuide() {
-        guideSession = nil
-        guideNotice = nil
-        autoStartGroup?.isHidden = false
-        guideGreeting?.isHidden = true
-        guideCard?.isHidden = true
-        reopenGuideButton?.isHidden = false
-        if let content = guideContent {
-            for view in content.arrangedSubviews {
-                content.removeArrangedSubview(view)
-                view.removeFromSuperview()
-            }
-        }
+        guideSession = nil; guideNotice = nil
+        autoStartGroup?.isHidden = false; guideGreeting?.isHidden = true; guideCard?.isHidden = true; reopenGuideButton?.isHidden = false
+        guideContent?.arrangedSubviews.forEach { guideContent?.removeArrangedSubview($0); $0.removeFromSuperview() }
         resizeDocument()
     }
 
     private func renderGuide() {
-        guard let content = guideContent,
-              let session = guideSession,
-              let source = session.current
-        else { return }
-        for view in content.arrangedSubviews {
-            content.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 10
-        let heading = NSTextField(labelWithString: "配置引导")
-        heading.font = .boldSystemFont(ofSize: 13)
+        guard let content = guideContent, let session = guideSession, let source = session.current else { return }
+        content.arrangedSubviews.forEach { content.removeArrangedSubview($0); $0.removeFromSuperview() }
+        let heading = NSTextField(labelWithString: "配置引导"); heading.font = .boldSystemFont(ofSize: 13)
         let progress = NSTextField(labelWithString: "\(session.position) / \(session.sources.count)")
-        progress.font = .systemFont(ofSize: 12)
-        progress.textColor = .secondaryLabelColor
+        progress.font = .systemFont(ofSize: 12); progress.textColor = .secondaryLabelColor
         progress.identifier = NSUserInterfaceItemIdentifier("onboarding.progress")
-        header.addArrangedSubview(heading)
-        header.addArrangedSubview(progress)
-        content.addArrangedSubview(header)
-        content.setCustomSpacing(4, after: header)
+        let header = makeStack(.horizontal, spacing: 10, alignment: .centerY, views: [heading, progress])
+        content.addArrangedSubview(header); content.setCustomSpacing(4, after: header)
 
-        let title = NSTextField(labelWithString: source.title)
-        title.font = .boldSystemFont(ofSize: 13)
+        let title = NSTextField(labelWithString: source.title); title.font = .boldSystemFont(ofSize: 13)
         title.identifier = NSUserInterfaceItemIdentifier("onboarding.source")
         content.addArrangedSubview(title)
 
-        addGuideParagraph("为什么需要", source.why, to: content)
-        addGuideParagraph("怎么获得", source.how, to: content)
-        addGuideParagraph("填入后立即验证", source.verify, to: content)
-
-        let status = guideStatus(for: source)
-        let statusLabel = NSTextField(labelWithString: "当前状态：\(status.badgeText)")
-        statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.identifier = NSUserInterfaceItemIdentifier("onboarding.status")
-        content.addArrangedSubview(statusLabel)
+        for (h, body) in [("为什么需要", source.why), ("怎么获得", source.how), ("填入后立即验证", source.verify)] {
+            let l = NSTextField(labelWithString: h); l.font = .systemFont(ofSize: 11, weight: .semibold); l.textColor = .secondaryLabelColor
+            content.addArrangedSubview(l); content.setCustomSpacing(2, after: l)
+            content.addArrangedSubview(wrappingLabel(body, size: 12, color: .labelColor, maxWidth: 368))
+        }
+        let st = guideStatus(for: source)
+        let stLabel = NSTextField(labelWithString: "当前状态：\(st.badgeText)")
+        stLabel.font = .systemFont(ofSize: 12); stLabel.textColor = .secondaryLabelColor
+        stLabel.identifier = NSUserInterfaceItemIdentifier("onboarding.status")
+        content.addArrangedSubview(stLabel)
         if let guideNotice {
-            let notice = guideWrappingLabel(guideNotice)
-            notice.textColor = .systemRed
-            notice.identifier = NSUserInterfaceItemIdentifier("onboarding.notice")
-            content.addArrangedSubview(notice)
+            let n = wrappingLabel(guideNotice, size: 12, color: .systemRed, maxWidth: 368)
+            n.identifier = NSUserInterfaceItemIdentifier("onboarding.notice")
+            content.addArrangedSubview(n)
         }
-
-        let buttons = NSStackView()
-        buttons.orientation = .horizontal
-        buttons.alignment = .centerY
-        buttons.spacing = 8
-        let primaryTitle: String
-        if source.credentialKind != nil {
-            primaryTitle = status == .missing ? "配置并立即验证" : "更换并立即验证"
-        } else {
-            primaryTitle = "立即验证"
-        }
+        let primaryTitle = source.credentialKind != nil ? (st == .missing ? "配置并立即验证" : "更换并立即验证") : "立即验证"
         let primary = NSButton(title: primaryTitle, target: self, action: #selector(guidePrimaryClicked))
-        primary.bezelStyle = .rounded
-        primary.identifier = NSUserInterfaceItemIdentifier("onboarding.primary")
+        primary.bezelStyle = .rounded; primary.identifier = NSUserInterfaceItemIdentifier("onboarding.primary")
         let skip = NSButton(title: "跳过此步", target: self, action: #selector(guideSkipClicked))
-        skip.bezelStyle = .rounded
-        skip.identifier = NSUserInterfaceItemIdentifier("onboarding.skip")
-        buttons.addArrangedSubview(primary)
-        buttons.addArrangedSubview(skip)
-        content.addArrangedSubview(buttons)
-    }
-
-    private func addGuideParagraph(_ heading: String, _ text: String, to stack: NSStackView) {
-        let label = NSTextField(labelWithString: heading)
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(label)
-        stack.setCustomSpacing(2, after: label)
-        let body = guideWrappingLabel(text)
-        stack.addArrangedSubview(body)
-    }
-
-    private func guideWrappingLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: 12)
-        label.preferredMaxLayoutWidth = 368
-        return label
+        skip.bezelStyle = .rounded; skip.identifier = NSUserInterfaceItemIdentifier("onboarding.skip")
+        content.addArrangedSubview(makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [primary, skip]))
     }
 
     @objc private func guideSkipClicked() {
         guard var session = guideSession else { return }
         _ = session.skipCurrent()
         onboardingStore.save(session)
-        guard !session.isComplete else {
-            finishGuide()
-            return
-        }
-        guideSession = session
-        guideNotice = nil
-        renderGuide()
-        resizeDocument()
+        guard !session.isComplete else { finishGuide(); return }
+        guideSession = session; guideNotice = nil; renderGuide(); resizeDocument()
     }
 
     @objc private func guidePrimaryClicked() {
         guard let session = guideSession, let source = session.current else { return }
         if let kind = source.credentialKind {
-            let service = activeService(for: kind)
             guideNotice = nil
-            onConfigureCredential(kind, service) { [weak self] succeeded in
+            onConfigureCredential(kind, activeServices[kind] ?? kind.defaultService) { [weak self] ok in
                 guard let self, self.guideSession?.current == source else { return }
-                if succeeded {
+                if ok {
                     self.guideConfirmed.insert(source)
                     self.credentialRows[kind]?.update(status: .configured)
-                    if kind == .commandcode {
-                        self.controls?.detailButton(.commandcode).state = .on
-                    }
+                    if kind == .commandcode { self.controls?.detailButton(.commandcode).state = .on }
                     self.advanceGuide(after: source)
                 } else {
                     self.guideNotice = "未通过校验，未写入；可重试或跳过此步。"
-                    self.renderGuide()
-                    self.resizeDocument()
+                    self.renderGuide(); self.resizeDocument()
                 }
             }
             return
         }
-        let status = environmentStatus(source)
-        if status == .configured {
-            advanceGuide(after: source)
-        } else {
-            guideNotice = source == .codex
-                ? "还没找到本地会话目录：请先安装并登录 Codex CLI，完成一次对话后再验证，或跳过此步。"
-                : "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
-            renderGuide()
-            resizeDocument()
-        }
+        if environmentStatus(source) == .configured { advanceGuide(after: source); return }
+        guideNotice = source == .codex
+            ? "还没找到本地会话目录：请先安装并登录 Codex CLI，完成一次对话后再验证，或跳过此步。"
+            : "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
+        renderGuide(); resizeDocument()
     }
 
     private func advanceGuide(after source: OnboardingGuide.Source) {
         guard var session = guideSession, session.current == source else { return }
         _ = session.completeCurrent()
         onboardingStore.save(session)
-        guard !session.isComplete else {
-            finishGuide()
-            return
-        }
-        guideSession = session
-        guideNotice = nil
-        renderGuide()
-        resizeDocument()
+        guard !session.isComplete else { finishGuide(); return }
+        guideSession = session; guideNotice = nil; renderGuide(); resizeDocument()
     }
 
+    // MARK: 分区与滚动容器
+
     private func addSection(_ stack: NSStackView, title: String, rows: [NSView]) {
-        let header = NSTextField(labelWithString: title)
-        header.font = .boldSystemFont(ofSize: 13)
-        stack.addArrangedSubview(header)
-        stack.setCustomSpacing(4, after: header)
-        for (index, row) in rows.enumerated() {
+        let header = NSTextField(labelWithString: title); header.font = .boldSystemFont(ofSize: 13)
+        stack.addArrangedSubview(header); stack.setCustomSpacing(4, after: header)
+        for (idx, row) in rows.enumerated() {
             stack.addArrangedSubview(row)
-            if index == rows.count - 1 {
-                stack.setCustomSpacing(14, after: row)
-            }
+            if idx == rows.count - 1 { stack.setCustomSpacing(14, after: row) }
         }
     }
 
     private func addAdvanced(_ stack: NSStackView, section: SettingsFormLayout.Section, controls: SettingsControls) {
         let disclosure = NSButton()
-        disclosure.setButtonType(.onOff)
-        disclosure.bezelStyle = .disclosure
-        disclosure.title = ""
+        disclosure.setButtonType(.onOff); disclosure.bezelStyle = .disclosure; disclosure.title = ""
         disclosure.setAccessibilityLabel(section.title)
         disclosure.state = SettingsFormLayout.advancedStartsCollapsed ? .off : .on
-        disclosure.target = self
-        disclosure.action = #selector(toggleAdvanced(_:))
-
+        disclosure.target = self; disclosure.action = #selector(toggleAdvanced(_:))
         let title = NSButton()
-        title.title = section.title
-        title.setButtonType(.momentaryChange)
-        title.isBordered = false
-        title.font = .boldSystemFont(ofSize: 13)
-        title.target = self
-        title.action = #selector(toggleAdvanced(_:))
+        title.title = section.title; title.setButtonType(.momentaryChange); title.isBordered = false
+        title.font = .boldSystemFont(ofSize: 13); title.target = self; title.action = #selector(toggleAdvanced(_:))
+        let header = makeStack(.horizontal, spacing: 4, alignment: .centerY, views: [disclosure, title])
+        stack.addArrangedSubview(header); stack.setCustomSpacing(4, after: header)
 
-        let header = NSStackView(views: [disclosure, title])
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 4
-        stack.addArrangedSubview(header)
-        stack.setCustomSpacing(4, after: header)
-
-        let box = NSStackView()
-        box.orientation = .vertical
-        box.alignment = .leading
-        box.spacing = 8
+        let box = makeStack(.vertical, spacing: 8)
         box.edgeInsets = NSEdgeInsets(top: 2, left: 18, bottom: 4, right: 0)
-        for row in section.rows {
-            box.addArrangedSubview(view(for: row, controls: controls, configPath: configPath))
-        }
+        section.rows.forEach { box.addArrangedSubview(view(for: $0, controls: controls)) }
         box.isHidden = SettingsFormLayout.advancedStartsCollapsed
-        stack.addArrangedSubview(box)
-        stack.setCustomSpacing(14, after: box)
-        advancedDisclosure = disclosure
-        advancedContainer = box
+        stack.addArrangedSubview(box); stack.setCustomSpacing(14, after: box)
+        advancedDisclosure = disclosure; advancedContainer = box
     }
 
-    private func view(
-        for row: SettingsFormLayout.Row,
-        controls: SettingsControls,
-        configPath: String
-    ) -> NSView {
+    private func view(for row: SettingsFormLayout.Row, controls c: SettingsControls) -> NSView {
         switch row {
-        case .source(let source):
-            return sourceRow(source, menu: controls.menuButton(source), detail: controls.detailButton(source))
+        case .source(let s): return sourceRow(s, menu: c.menuButton(s), detail: c.detailButton(s))
         case .credential(let kind):
-            let service = activeService(for: kind)
-            let row = CredentialSettingsRow(
-                kind: kind,
-                status: credentialStatus(kind, service),
+            let svc = activeServices[kind] ?? kind.defaultService
+            let r = CredentialSettingsRow(
+                kind: kind, status: credentialStatus(kind, svc),
                 onConfigure: { [weak self] in
                     guard let self else { return }
-                    let currentService = self.activeService(for: kind)
-                    self.onConfigureCredential(kind, currentService) { [weak self] succeeded in
-                        guard succeeded else { return }
+                    self.onConfigureCredential(kind, self.activeServices[kind] ?? kind.defaultService) { [weak self] ok in
+                        guard ok else { return }
                         self?.credentialRows[kind]?.update(status: .configured)
-                        if kind == .commandcode {
-                            self?.controls?.detailButton(.commandcode).state = .on
-                        }
+                        if kind == .commandcode { self?.controls?.detailButton(.commandcode).state = .on }
                     }
                 },
                 onTopUp: kind == .deepseek ? {
-                    if let url = URL(string: "https://platform.deepseek.com/top_up") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    if let url = URL(string: "https://platform.deepseek.com/top_up") { NSWorkspace.shared.open(url) }
                 } : nil)
-            credentialRows[kind] = row
-            return row
-        case .commandcodeHelp:
-            return wrappingLabel(SettingsFormLayout.commandcodeHelp, size: 12, color: .secondaryLabelColor)
-        case .credentialHelp:
-            return wrappingLabel(SettingsFormLayout.credentialHelp, size: 12, color: .secondaryLabelColor)
-        case .notifications:
-            return controls.notifications
-        case .notificationHelp:
-            return wrappingLabel(SettingsFormLayout.notificationHelp, size: 12, color: .secondaryLabelColor)
-        case .warn:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.warn)
-        case .danger:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.danger)
-        case .lowBalance:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.lowBalance)
-        case .showBars:
-            return controls.showBars
-        case .barWidth:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.barWidth)
-        case .autoUpdate:
-            return controls.autoUpdate
-        case .updateHelp:
-            return wrappingLabel(SettingsFormLayout.updateHelp, size: 12, color: .secondaryLabelColor)
-        case .checkUpdate:
-            return controls.checkButton
-        case .updateStatus:
-            return controls.updateStatus
-        case .advancedHint:
-            return wrappingLabel(SettingsFormLayout.advancedHint, size: 12, color: .secondaryLabelColor)
-        case .deepseekService:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.service)
-        case .claudeService:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.claudeService)
-        case .commandcodeService:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.commandcodeService)
-        case .cacheFetch:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.cacheFetch)
-        case .cacheLocal:
-            return labeledRow(SettingsFormLayout.fieldLabel(for: row), controls.cacheLocal)
-        case .configPath:
-            return pathRow(SettingsFormLayout.fieldLabel(for: row), configPath)
+            credentialRows[kind] = r
+            return r
+        case .commandcodeHelp: return wrappingLabel(SettingsFormLayout.commandcodeHelp, size: 12, color: .secondaryLabelColor)
+        case .credentialHelp: return wrappingLabel(SettingsFormLayout.credentialHelp, size: 12, color: .secondaryLabelColor)
+        case .notifications: return c.notifications
+        case .notificationHelp: return wrappingLabel(SettingsFormLayout.notificationHelp, size: 12, color: .secondaryLabelColor)
+        case .warn: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.warn)
+        case .danger: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.danger)
+        case .lowBalance: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.lowBalance)
+        case .showBars: return c.showBars
+        case .barWidth: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.barWidth)
+        case .autoUpdate: return c.autoUpdate
+        case .updateHelp: return wrappingLabel(SettingsFormLayout.updateHelp, size: 12, color: .secondaryLabelColor)
+        case .checkUpdate: return c.checkButton
+        case .updateStatus: return c.updateStatus
+        case .advancedHint: return wrappingLabel(SettingsFormLayout.advancedHint, size: 12, color: .secondaryLabelColor)
+        case .deepseekService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.service)
+        case .claudeService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.claudeService)
+        case .commandcodeService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.commandcodeService)
+        case .cacheFetch: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.cacheFetch)
+        case .cacheLocal: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.cacheLocal)
+        case .configPath: return pathRow(SettingsFormLayout.fieldLabel(for: row), configPath)
         }
     }
 
-    /// 返回当前已生效（已落盘 config）的钥匙串服务名，不读取「高级」里尚未保存的草稿输入。
-    private func activeService(for kind: SettingsFormLayout.CredentialKind) -> String {
-        switch kind {
-        case .claude:
-            return activeClaudeService
-        case .cursor:
-            return SettingsFormLayout.CredentialKind.cursor.defaultService
-        case .deepseek:
-            return activeDeepSeekService
-        case .commandcode:
-            return activeCommandcodeService
-        }
-    }
-
-    /// 窗口先放到可见区域的上限里排一次版，再按内容收缩。文档更高时在窗口里滚动。
     private func mount(_ stack: NSStackView) {
         let width = CGFloat(SettingsFormLayout.windowWidth)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.setContentHuggingPriority(.required, for: .vertical)
         stack.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        let document = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
+        let document = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
         document.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: document.topAnchor),
             stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
             stack.widthAnchor.constraint(equalToConstant: width),
         ])
-
         let scroll = NSScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        scroll.drawsBackground = true
-        scroll.borderType = .noBorder
-        scroll.backgroundColor = .windowBackgroundColor
+        scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false; scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay; scroll.drawsBackground = true; scroll.borderType = .noBorder; scroll.backgroundColor = .windowBackgroundColor
+        let clip = FlippedClipView(); clip.drawsBackground = false
+        scroll.contentView = clip; scroll.documentView = document; document.autoresizingMask = []
 
-        let clip = FlippedClipView()
-        clip.drawsBackground = false
-        scroll.contentView = clip
-        scroll.documentView = document
-        document.autoresizingMask = []
-
-        let content = NSView()
-        content.addSubview(scroll)
-        window?.contentView = content
+        let content = NSView(); content.addSubview(scroll); window?.contentView = content
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: content.topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor), scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor), scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
-
         let visible = NSScreen.main?.visibleFrame.height ?? CGFloat(SettingsFormLayout.referenceVisibleHeight())
         let cap = CGFloat(SettingsFormLayout.maxContentHeight(visibleHeight: Double(visible)))
         window?.setContentSize(NSSize(width: width, height: max(cap, CGFloat(SettingsFormLayout.minimumContentHeight))))
-        formStack = stack
-        formScroll = scroll
-        content.layoutSubtreeIfNeeded()
-        resizeDocument()
-
-        let height = CGFloat(SettingsFormLayout.contentHeight(
-            fitting: Double(document.frame.height),
-            visibleHeight: Double(visible)))
-        window?.setContentSize(NSSize(width: width, height: height))
-        content.layoutSubtreeIfNeeded()
-        resizeDocument()
-        scrollToStart(scroll)
+        formStack = stack; formScroll = scroll
+        content.layoutSubtreeIfNeeded(); resizeDocument()
+        window?.setContentSize(NSSize(width: width, height: CGFloat(SettingsFormLayout.contentHeight(fitting: Double(document.frame.height), visibleHeight: Double(visible)))))
+        content.layoutSubtreeIfNeeded(); resizeDocument(); scrollToStart()
     }
 
     private func resizeDocument() {
-        guard let stack = formStack, let document = formScroll?.documentView else { return }
-        let width = CGFloat(SettingsFormLayout.windowWidth)
+        guard let stack = formStack, let doc = formScroll?.documentView else { return }
         stack.layoutSubtreeIfNeeded()
-        let fitted = max(stack.fittingSize.height, CGFloat(SettingsFormLayout.minimumContentHeight))
-        document.setFrameSize(NSSize(width: width, height: fitted))
-        document.autoresizingMask = []
-        if let scroll = formScroll {
-            scroll.reflectScrolledClipView(scroll.contentView)
-        }
+        doc.setFrameSize(NSSize(width: CGFloat(SettingsFormLayout.windowWidth), height: max(stack.fittingSize.height, CGFloat(SettingsFormLayout.minimumContentHeight))))
+        doc.autoresizingMask = []
+        if let scroll = formScroll { scroll.reflectScrolledClipView(scroll.contentView) }
     }
 
     private func scrollToStart() {
         guard let scroll = formScroll else { return }
-        scrollToStart(scroll)
-    }
-
-    private func scrollToStart(_ scroll: NSScrollView) {
-        let clip = scroll.contentView
-        clip.scroll(to: .zero)
-        scroll.reflectScrolledClipView(clip)
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 }
 
-/// 引导卡片的底色和描边，随浅色/深色外观刷新。
+// MARK: - 轻量控件与辅助视图
+
+private final class FlippedClipView: NSClipView { override var isFlipped: Bool { true } }
+private final class FlippedView: NSView { override var isFlipped: Bool { true } }
+
 private final class GuideCardView: NSStackView {
     override var wantsUpdateLayer: Bool { true }
-
     override func updateLayer() {
-        layer?.cornerRadius = 8
-        layer?.borderWidth = 1
+        layer?.cornerRadius = 8; layer?.borderWidth = 1
         layer?.borderColor = NSColor.separatorColor.cgColor
         layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.07).cgColor
     }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
-private final class FlippedClipView: NSClipView {
-    override var isFlipped: Bool { true }
-}
-
-private final class FlippedDocumentView: NSView {
-    override var isFlipped: Bool { true }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
 
 private final class SettingsControls {
-    let cursorMenu: NSButton
-    let cursorDetail: NSButton
-    let codexMenu: NSButton
-    let codexDetail: NSButton
-    let deepseekMenu: NSButton
-    let deepseekDetail: NSButton
-    let claudeMenu: NSButton
-    let claudeDetail: NSButton
-    let agyMenu: NSButton
-    let agyDetail: NSButton
-    let commandcodeMenu: NSButton
-    let commandcodeDetail: NSButton
-    let service: NSTextField
-    let claudeService: NSTextField
-    let commandcodeService: NSTextField
-    let lowBalance: NSTextField
-    let showBars: NSButton
-    let barWidth: NSTextField
-    let warn: NSTextField
-    let danger: NSTextField
-    let cacheFetch: NSTextField
-    let cacheLocal: NSTextField
-    let autoUpdate: NSButton
-    let notifications: NSButton
-    let checkButton: NSButton
-    let updateStatus: NSTextField
-    let applyButton: NSButton
-    let saveCloseButton: NSButton
-    let quitButton: NSButton
-    let status: NSTextField
+    let sourceButtons: [SettingsFormLayout.SourceID: (menu: NSButton, detail: NSButton)]
+    let service, claudeService, commandcodeService, lowBalance, barWidth, warn, danger, cacheFetch, cacheLocal, updateStatus, status: NSTextField
+    let showBars, autoUpdate, notifications, checkButton, applyButton, saveCloseButton, quitButton: NSButton
 
-    init(
-        form: ConfigStore.Form,
-        target: AnyObject,
-        applyAction: Selector,
-        saveCloseAction: Selector,
-        quitAction: Selector,
-        checkAction: Selector
-    ) {
-        cursorMenu = checkbox("菜单栏", on: form.cursorMenu)
-        cursorDetail = checkbox("详情", on: form.cursorDetail)
-        codexMenu = checkbox("菜单栏", on: form.codexMenu)
-        codexDetail = checkbox("详情", on: form.codexDetail)
-        deepseekMenu = checkbox("菜单栏", on: form.deepseekMenu)
-        deepseekDetail = checkbox("详情", on: form.deepseekDetail)
-        claudeMenu = checkbox("菜单栏", on: form.claudeMenu)
-        claudeDetail = checkbox("详情", on: form.claudeDetail)
-        agyMenu = checkbox("菜单栏", on: form.agyMenu)
-        agyDetail = checkbox("详情", on: form.agyDetail)
-        commandcodeMenu = checkbox("菜单栏", on: form.commandcodeMenu)
-        commandcodeDetail = checkbox("详情", on: form.commandcodeDetail)
+    init(form: ConfigStore.Form, target: AnyObject, applyAction: Selector, saveCloseAction: Selector, quitAction: Selector, checkAction: Selector) {
+        var btns: [SettingsFormLayout.SourceID: (NSButton, NSButton)] = [:]
+        for s in SettingsFormLayout.SourceID.allCases {
+            let p = form.places(for: s)
+            btns[s] = (checkbox("菜单栏", on: p.menu), checkbox("详情", on: p.detail))
+        }
+        sourceButtons = btns
         service = editor(form.keychainService)
         claudeService = editor(form.claudeKeychainService)
         commandcodeService = editor(form.commandcodeKeychainService)
@@ -1142,149 +730,108 @@ private final class SettingsControls {
         cacheLocal = editor(ConfigStore.formatNumber(form.cacheLocal))
         autoUpdate = checkbox("允许立即安装新版本", on: form.autoUpdate)
         notifications = checkbox("超过阈值时发出系统通知", on: form.notificationsEnabled)
-        checkButton = NSButton(title: "检查更新", target: target, action: checkAction)
-        checkButton.bezelStyle = .rounded
+        checkButton = NSButton(title: "检查更新", target: target, action: checkAction); checkButton.bezelStyle = .rounded
         updateStatus = wrappingLabel("检查更新后会显示结果。", size: 12, color: .secondaryLabelColor)
-        applyButton = NSButton(title: SettingsFormLayout.applyTitle, target: target, action: applyAction)
-        applyButton.bezelStyle = .rounded
-        saveCloseButton = NSButton(title: SettingsFormLayout.saveAndCloseTitle, target: target, action: saveCloseAction)
-        saveCloseButton.bezelStyle = .rounded
-        saveCloseButton.keyEquivalent = "\r"
-        quitButton = NSButton(title: SettingsFormLayout.quitTitle, target: target, action: quitAction)
-        quitButton.bezelStyle = .rounded
-        quitButton.setAccessibilityLabel(SettingsFormLayout.quitTitle)
-        quitButton.identifier = NSUserInterfaceItemIdentifier("settings.quit")
-        for button in [applyButton, saveCloseButton, quitButton] {
-            button.setContentHuggingPriority(.required, for: .horizontal)
-            button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        }
-        status = NSTextField(wrappingLabelWithString: form.cacheFetchClamped
-            ? "网络缓存已按最低 \(ConfigStore.minimumCacheFetchSeconds) 秒读取"
-            : "")
-        status.font = .systemFont(ofSize: 12)
-        status.textColor = .secondaryLabelColor
+        applyButton = NSButton(title: SettingsFormLayout.applyTitle, target: target, action: applyAction); applyButton.bezelStyle = .rounded
+        saveCloseButton = NSButton(title: SettingsFormLayout.saveAndCloseTitle, target: target, action: saveCloseAction); saveCloseButton.bezelStyle = .rounded; saveCloseButton.keyEquivalent = "\r"
+        quitButton = makeQuitButton(target: target, action: quitAction)
+        [applyButton, saveCloseButton, quitButton].forEach(pinRequiredHorizontal)
+        status = NSTextField(wrappingLabelWithString: form.cacheFetchClamped ? "网络缓存已按最低 \(ConfigStore.minimumCacheFetchSeconds) 秒读取" : "")
+        status.font = .systemFont(ofSize: 12); status.textColor = .secondaryLabelColor
         status.identifier = NSUserInterfaceItemIdentifier("settings.status")
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
-    func menuButton(_ source: SettingsFormLayout.SourceID) -> NSButton {
-        switch source {
-        case .cursor: return cursorMenu
-        case .codex: return codexMenu
-        case .deepseek: return deepseekMenu
-        case .claude: return claudeMenu
-        case .agy: return agyMenu
-        case .commandcode: return commandcodeMenu
-        }
-    }
+    func menuButton(_ s: SettingsFormLayout.SourceID) -> NSButton { sourceButtons[s]!.menu }
+    func detailButton(_ s: SettingsFormLayout.SourceID) -> NSButton { sourceButtons[s]!.detail }
+}
 
-    func detailButton(_ source: SettingsFormLayout.SourceID) -> NSButton {
-        switch source {
-        case .cursor: return cursorDetail
-        case .codex: return codexDetail
-        case .deepseek: return deepseekDetail
-        case .claude: return claudeDetail
-        case .agy: return agyDetail
-        case .commandcode: return commandcodeDetail
-        }
-    }
+private func makeStack(_ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat, alignment: NSLayoutConstraint.Attribute = .leading, views: [NSView] = []) -> NSStackView {
+    let s = NSStackView(views: views)
+    s.orientation = orientation; s.alignment = alignment; s.spacing = spacing
+    return s
+}
+
+private func flexSpacer(minWidth: CGFloat? = nil) -> NSView {
+    let v = NSView()
+    v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    if let minWidth { v.widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth).isActive = true }
+    return v
+}
+
+private func pinRequiredHorizontal(_ v: NSView) {
+    v.setContentHuggingPriority(.required, for: .horizontal)
+    v.setContentCompressionResistancePriority(.required, for: .horizontal)
+}
+
+private func makeQuitButton(target: AnyObject, action: Selector) -> NSButton {
+    let b = NSButton(title: SettingsFormLayout.quitTitle, target: target, action: action)
+    b.bezelStyle = .rounded; b.setAccessibilityLabel(SettingsFormLayout.quitTitle)
+    b.identifier = NSUserInterfaceItemIdentifier("settings.quit")
+    b.cell?.wraps = false; b.cell?.lineBreakMode = .byClipping
+    pinRequiredHorizontal(b)
+    return b
 }
 
 private func checkbox(_ title: String, on: Bool) -> NSButton {
-    let button = NSButton(checkboxWithTitle: title, target: nil, action: nil)
-    button.state = on ? .on : .off
-    button.font = .systemFont(ofSize: 13)
-    return button
+    let b = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+    b.state = on ? .on : .off; b.font = .systemFont(ofSize: 13)
+    return b
 }
 
 private func editor(_ value: String) -> NSTextField {
-    let field = NSTextField(string: value)
-    field.font = .systemFont(ofSize: 13)
-    field.translatesAutoresizingMaskIntoConstraints = false
-    field.widthAnchor.constraint(equalToConstant: 180).isActive = true
-    return field
+    let f = NSTextField(string: value); f.font = .systemFont(ofSize: 13)
+    f.translatesAutoresizingMaskIntoConstraints = false; f.widthAnchor.constraint(equalToConstant: 180).isActive = true
+    return f
 }
 
-private func sourceRow(
-    _ source: SettingsFormLayout.SourceID,
-    menu: NSButton,
-    detail: NSButton
-) -> SourceSettingsRow {
+private func wrappingLabel(_ text: String, size: CGFloat, color: NSColor, maxWidth: CGFloat = 400) -> NSTextField {
+    let l = NSTextField(wrappingLabelWithString: text)
+    l.font = .systemFont(ofSize: size); l.textColor = color; l.preferredMaxLayoutWidth = maxWidth
+    return l
+}
+
+private func sourceRow(_ source: SettingsFormLayout.SourceID, menu: NSButton, detail: NSButton) -> SourceSettingsRow {
     let handle = SourceDragHandleView(source: source)
-    let label = NSTextField(labelWithString: source.title)
-    label.font = .systemFont(ofSize: 13)
-    label.translatesAutoresizingMaskIntoConstraints = false
-    label.widthAnchor.constraint(equalToConstant: 110).isActive = true
+    let label = NSTextField(labelWithString: source.title); label.font = .systemFont(ofSize: 13)
+    label.translatesAutoresizingMaskIntoConstraints = false; label.widthAnchor.constraint(equalToConstant: 110).isActive = true
     let row = SourceSettingsRow(source: source, views: [handle, label, menu, detail])
-    row.orientation = .horizontal
-    row.alignment = .centerY
-    row.spacing = 8
+    row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 8
     handle.row = row
     return row
 }
 
-private func labeledRow(_ title: String, _ field: NSTextField) -> NSStackView {
-    let label = NSTextField(labelWithString: title)
-    label.font = .systemFont(ofSize: 13)
-    label.alignment = .right
-    label.translatesAutoresizingMaskIntoConstraints = false
-    label.widthAnchor.constraint(equalToConstant: 176).isActive = true
-    let row = NSStackView(views: [label, field])
-    row.orientation = .horizontal
-    row.alignment = .centerY
-    row.spacing = 8
-    return row
+private func labeledRow(_ title: String, _ field: NSView) -> NSStackView {
+    let label = NSTextField(labelWithString: title); label.font = .systemFont(ofSize: 13); label.alignment = .right
+    label.translatesAutoresizingMaskIntoConstraints = false; label.widthAnchor.constraint(equalToConstant: 176).isActive = true
+    return makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [label, field])
 }
 
 private func pathRow(_ title: String, _ path: String) -> NSStackView {
-    let label = NSTextField(labelWithString: title)
-    label.font = .systemFont(ofSize: 13)
-    label.alignment = .right
-    label.translatesAutoresizingMaskIntoConstraints = false
-    label.widthAnchor.constraint(equalToConstant: 176).isActive = true
-    let value = NSTextField(labelWithString: path)
-    value.font = .systemFont(ofSize: 11)
-    value.textColor = .secondaryLabelColor
-    value.lineBreakMode = .byTruncatingMiddle
-    value.maximumNumberOfLines = 1
-    value.translatesAutoresizingMaskIntoConstraints = false
-    value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    value.widthAnchor.constraint(equalToConstant: 180).isActive = true
-    let row = NSStackView(views: [label, value])
-    row.orientation = .horizontal
-    row.alignment = .centerY
-    row.spacing = 8
-    return row
+    let v = NSTextField(labelWithString: path)
+    v.font = .systemFont(ofSize: 11); v.textColor = .secondaryLabelColor
+    v.lineBreakMode = .byTruncatingMiddle; v.maximumNumberOfLines = 1
+    v.translatesAutoresizingMaskIntoConstraints = false
+    v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    v.widthAnchor.constraint(equalToConstant: 180).isActive = true
+    return labeledRow(title, v)
 }
 
-private func wrappingLabel(_ text: String, size: CGFloat, color: NSColor) -> NSTextField {
-    let label = NSTextField(wrappingLabelWithString: text)
-    label.font = .systemFont(ofSize: size)
-    label.textColor = color
-    label.preferredMaxLayoutWidth = 400
-    return label
-}
-
+// MARK: - 拖拽排序与凭据行
 
 private let sourceOrderPasteboardType = NSPasteboard.PasteboardType("com.sanjings.wane.source-order-row")
 
-/// 设置「数据源」的一行。只有左侧手柄能开始拖动。
 private final class SourceSettingsRow: NSStackView {
     let source: SettingsFormLayout.SourceID
-
     init(source: SettingsFormLayout.SourceID, views: [NSView]) {
         self.source = source
         super.init(frame: .zero)
-        for view in views {
-            addArrangedSubview(view)
-        }
+        views.forEach(addArrangedSubview)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 }
 
-/// 行左侧的拖动手柄。整行和右侧勾选都不是拖动源。
 private final class SourceDragHandleView: NSImageView, NSDraggingSource {
     let source: SettingsFormLayout.SourceID
     weak var row: SourceSettingsRow?
@@ -1293,49 +840,33 @@ private final class SourceDragHandleView: NSImageView, NSDraggingSource {
         self.source = source
         super.init(frame: .zero)
         image = NSImage(systemSymbolName: "line.3.horizontal", accessibilityDescription: "拖动以调整顺序")
-        contentTintColor = .tertiaryLabelColor
-        imageScaling = .scaleProportionallyDown
+        contentTintColor = .tertiaryLabelColor; imageScaling = .scaleProportionallyDown
         translatesAutoresizingMaskIntoConstraints = false
         widthAnchor.constraint(equalToConstant: 16).isActive = true
         heightAnchor.constraint(equalToConstant: 16).isActive = true
-        setAccessibilityLabel("拖动以调整顺序")
-        toolTip = "拖动以调整顺序"
+        setAccessibilityLabel("拖动以调整顺序"); toolTip = "拖动以调整顺序"
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .openHand)
-    }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
 
     override func mouseDown(with event: NSEvent) {
         guard let row else { return }
-        let item = NSPasteboardItem()
-        item.setString(source.rawValue, forType: sourceOrderPasteboardType)
-        let draggingItem = NSDraggingItem(pasteboardWriter: item)
-        let frame = convert(row.bounds, from: row)
-        draggingItem.setDraggingFrame(frame, contents: snapshot(of: row))
-        beginDraggingSession(with: [draggingItem], event: event, source: self)
+        let pb = NSPasteboardItem(); pb.setString(source.rawValue, forType: sourceOrderPasteboardType)
+        let item = NSDraggingItem(pasteboardWriter: pb)
+        var img: NSImage?
+        if let rep = row.bitmapImageRepForCachingDisplay(in: row.bounds) {
+            row.cacheDisplay(in: row.bounds, to: rep)
+            let snap = NSImage(size: row.bounds.size); snap.addRepresentation(rep); img = snap
+        }
+        item.setDraggingFrame(convert(row.bounds, from: row), contents: img)
+        beginDraggingSession(with: [item], event: event, source: self)
     }
 
-    func draggingSession(
-        _ session: NSDraggingSession,
-        sourceOperationMaskFor context: NSDraggingContext
-    ) -> NSDragOperation {
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         context == .withinApplication ? .move : []
-    }
-
-    private func snapshot(of view: NSView) -> NSImage? {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
-        view.cacheDisplay(in: view.bounds, to: rep)
-        let image = NSImage(size: view.bounds.size)
-        image.addRepresentation(rep)
-        return image
     }
 }
 
-/// 数据源列表。拖动过程只改这里的行顺序，不写 config.json。
 private final class SourceOrderListView: NSStackView {
     private var rows: [SourceSettingsRow] = []
     private let insertionLine = NSView()
@@ -1343,131 +874,51 @@ private final class SourceOrderListView: NSStackView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        orientation = .vertical
-        alignment = .leading
-        spacing = 8
+        orientation = .vertical; alignment = .leading; spacing = 8
         registerForDraggedTypes([sourceOrderPasteboardType])
-        insertionLine.wantsLayer = true
-        insertionLine.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        insertionLine.isHidden = true
+        insertionLine.wantsLayer = true; insertionLine.layer?.backgroundColor = NSColor.controlAccentColor.cgColor; insertionLine.isHidden = true
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
+    var currentOrder: [SettingsFormLayout.SourceID] { rows.map(\.source) }
+    func addSourceRow(_ row: SourceSettingsRow) { rows.append(row); addArrangedSubview(row) }
 
-    var currentOrder: [SettingsFormLayout.SourceID] {
-        rows.map(\.source)
-    }
-
-    func addSourceRow(_ row: SourceSettingsRow) {
-        rows.append(row)
-        addArrangedSubview(row)
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        updateInsertion(sender)
-        return canAccept(sender) ? .move : []
-    }
-
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        updateInsertion(sender)
-        return canAccept(sender) ? .move : []
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        hideInsertion()
-    }
-
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        canAccept(sender)
-    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { updateInsertion(sender); return canAccept(sender) ? .move : [] }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { updateInsertion(sender); return canAccept(sender) ? .move : [] }
+    override func draggingExited(_ sender: NSDraggingInfo?) { insertionIndex = nil; insertionLine.isHidden = true }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { canAccept(sender) }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        defer { hideInsertion() }
-        guard canAccept(sender),
-              let id = sender.draggingPasteboard.string(forType: sourceOrderPasteboardType)
-        else { return false }
-        let insertion = insertionIndex ?? insertionIndex(for: sender)
-        move(id: id, to: insertion)
+        defer { insertionIndex = nil; insertionLine.isHidden = true }
+        guard canAccept(sender), let id = sender.draggingPasteboard.string(forType: sourceOrderPasteboardType),
+              let from = rows.firstIndex(where: { $0.source.rawValue == id }) else { return false }
+        var dest = insertionIndex ?? indexFor(sender)
+        let moved = rows.remove(at: from)
+        if from < dest { dest -= 1 }
+        rows.insert(moved, at: min(max(dest, 0), rows.count))
+        arrangedSubviews.forEach(removeArrangedSubview)
+        rows.forEach(addArrangedSubview)
         return true
     }
 
-    private func canAccept(_ sender: NSDraggingInfo) -> Bool {
-        sender.draggingPasteboard.availableType(from: [sourceOrderPasteboardType]) != nil
+    private func canAccept(_ s: NSDraggingInfo) -> Bool { s.draggingPasteboard.availableType(from: [sourceOrderPasteboardType]) != nil }
+    private func indexFor(_ s: NSDraggingInfo) -> Int {
+        let y = convert(s.draggingLocation, from: nil).y
+        return rows.firstIndex { y < $0.frame.midY } ?? rows.count
     }
 
     private func updateInsertion(_ sender: NSDraggingInfo) {
-        guard canAccept(sender) else {
-            hideInsertion()
-            return
-        }
-        let index = insertionIndex(for: sender)
-        insertionIndex = index
-        showInsertion(at: index)
-    }
-
-    private func insertionIndex(for sender: NSDraggingInfo) -> Int {
-        let point = convert(sender.draggingLocation, from: nil)
-        for (index, row) in rows.enumerated() {
-            if point.y < row.frame.midY {
-                return index
-            }
-        }
-        return rows.count
-    }
-
-    private func showInsertion(at index: Int) {
-        if insertionLine.superview !== self {
-            addSubview(insertionLine)
-        }
-        let y: CGFloat
-        if rows.isEmpty {
-            y = 0
-        } else if index <= 0 {
-            y = rows[0].frame.minY
-        } else if index >= rows.count {
-            y = rows[rows.count - 1].frame.maxY
-        } else {
-            y = (rows[index - 1].frame.maxY + rows[index].frame.minY) / 2
-        }
+        guard canAccept(sender) else { insertionIndex = nil; insertionLine.isHidden = true; return }
+        let idx = indexFor(sender); insertionIndex = idx
+        if insertionLine.superview !== self { addSubview(insertionLine) }
+        let y: CGFloat = rows.isEmpty ? 0 : (idx <= 0 ? rows[0].frame.minY : (idx >= rows.count ? rows.last!.frame.maxY : (rows[idx - 1].frame.maxY + rows[idx].frame.minY) / 2))
         insertionLine.frame = NSRect(x: 0, y: y - 1, width: bounds.width, height: 2)
         insertionLine.isHidden = false
     }
-
-    private func hideInsertion() {
-        insertionIndex = nil
-        insertionLine.isHidden = true
-    }
-
-    private func move(id: String, to insertion: Int) {
-        guard let from = rows.firstIndex(where: { $0.source.rawValue == id }) else { return }
-        let row = rows.remove(at: from)
-        var dest = insertion
-        if from < dest {
-            dest -= 1
-        }
-        dest = min(max(dest, 0), rows.count)
-        rows.insert(row, at: dest)
-        for view in arrangedSubviews {
-            removeArrangedSubview(view)
-        }
-        for item in rows {
-            addArrangedSubview(item)
-        }
-    }
 }
 
-/// 凭据状态胶囊（「已配置」「未配置」「已失效」），随浅色/深色外观自适应。
 private final class StatusPillView: NSView {
-    var status: SettingsFormLayout.CredentialStatus {
-        didSet {
-            label.stringValue = status.badgeText
-            needsDisplay = true
-        }
-    }
-
+    var status: SettingsFormLayout.CredentialStatus { didSet { label.stringValue = status.badgeText; needsDisplay = true } }
     private let label: NSTextField
 
     init(status: SettingsFormLayout.CredentialStatus) {
@@ -1475,55 +926,35 @@ private final class StatusPillView: NSView {
         self.label = NSTextField(labelWithString: status.badgeText)
         super.init(frame: .zero)
         wantsLayer = true
-        label.font = .systemFont(ofSize: 11, weight: .medium)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.setContentHuggingPriority(.required, for: .horizontal)
-        label.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(label)
+        label.font = .systemFont(ofSize: 11, weight: .medium); label.translatesAutoresizingMaskIntoConstraints = false
+        pinRequiredHorizontal(label); addSubview(label)
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2), label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
         ])
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
     override var wantsUpdateLayer: Bool { true }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 
     override func updateLayer() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let bg: NSColor
-        let fg: NSColor
-        switch status {
-        case .configured:
-            bg = NSColor.systemGreen.withAlphaComponent(dark ? 0.18 : 0.12)
-            fg = dark
-                ? NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 1)
-                : NSColor(srgbRed: 0.106, green: 0.498, blue: 0.216, alpha: 1)
-        case .missing:
-            bg = NSColor.secondaryLabelColor.withAlphaComponent(0.12)
-            fg = .secondaryLabelColor
-        case .invalid:
-            bg = NSColor.systemRed.withAlphaComponent(dark ? 0.18 : 0.12)
-            fg = dark
-                ? NSColor(srgbRed: 1.0, green: 0.541, blue: 0.502, alpha: 1)
-                : NSColor(srgbRed: 0.769, green: 0.102, blue: 0.086, alpha: 1)
-        }
-        layer?.backgroundColor = bg.cgColor
-        layer?.cornerRadius = bounds.height / 2
-        label.textColor = fg
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        let (bg, fg): (NSColor, NSColor) = {
+            switch status {
+            case .configured:
+                return (NSColor.systemGreen.withAlphaComponent(dark ? 0.18 : 0.12),
+                        dark ? NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 1) : NSColor(srgbRed: 0.106, green: 0.498, blue: 0.216, alpha: 1))
+            case .missing:
+                return (NSColor.secondaryLabelColor.withAlphaComponent(0.12), .secondaryLabelColor)
+            case .invalid:
+                return (NSColor.systemRed.withAlphaComponent(dark ? 0.18 : 0.12),
+                        dark ? NSColor(srgbRed: 1.0, green: 0.541, blue: 0.502, alpha: 1) : NSColor(srgbRed: 0.769, green: 0.102, blue: 0.086, alpha: 1))
+            }
+        }()
+        layer?.backgroundColor = bg.cgColor; layer?.cornerRadius = bounds.height / 2; label.textColor = fg
     }
 }
 
-/// 设置「凭据与充值」的一行：左侧名称 + 状态胶囊，右侧操作按钮。
 private final class CredentialSettingsRow: NSStackView {
     private let kind: SettingsFormLayout.CredentialKind
     private let pill: StatusPillView
@@ -1531,105 +962,60 @@ private final class CredentialSettingsRow: NSStackView {
     private let onConfigure: () -> Void
     private let onTopUp: (() -> Void)?
 
-    init(
-        kind: SettingsFormLayout.CredentialKind,
-        status: SettingsFormLayout.CredentialStatus,
-        onConfigure: @escaping () -> Void,
-        onTopUp: (() -> Void)?
-    ) {
-        self.kind = kind
-        self.pill = StatusPillView(status: status)
-        self.onConfigure = onConfigure
-        self.onTopUp = onTopUp
-        self.configureButton = NSButton(
-            title: SettingsFormLayout.credentialButtonTitle(for: kind, status: status),
-            target: nil,
-            action: nil)
+    init(kind: SettingsFormLayout.CredentialKind, status: SettingsFormLayout.CredentialStatus, onConfigure: @escaping () -> Void, onTopUp: (() -> Void)?) {
+        self.kind = kind; self.pill = StatusPillView(status: status)
+        self.onConfigure = onConfigure; self.onTopUp = onTopUp
+        self.configureButton = NSButton(title: SettingsFormLayout.credentialButtonTitle(for: kind, status: status), target: nil, action: nil)
         super.init(frame: .zero)
-
-        orientation = .horizontal
-        alignment = .centerY
-        spacing = 8
-        translatesAutoresizingMaskIntoConstraints = false
+        orientation = .horizontal; alignment = .centerY; spacing = 8; translatesAutoresizingMaskIntoConstraints = false
         widthAnchor.constraint(equalToConstant: 400).isActive = true
 
-        let nameLabel = NSTextField(labelWithString: kind.title)
-        nameLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        nameLabel.translatesAutoresizingMaskIntoConstraints = false
-        nameLabel.widthAnchor.constraint(equalToConstant: 96).isActive = true
-        addArrangedSubview(nameLabel)
-
-        pill.setContentHuggingPriority(.required, for: .horizontal)
-        addArrangedSubview(pill)
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        addArrangedSubview(spacer)
-
+        let name = NSTextField(labelWithString: kind.title); name.font = .systemFont(ofSize: 13, weight: .medium)
+        name.translatesAutoresizingMaskIntoConstraints = false; name.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        addArrangedSubview(name)
+        pill.setContentHuggingPriority(.required, for: .horizontal); addArrangedSubview(pill)
+        addArrangedSubview(flexSpacer())
         if onTopUp != nil {
-            let topUpButton = NSButton(title: "去充值 ↗", target: self, action: #selector(topUpClicked))
-            topUpButton.bezelStyle = .rounded
-            addArrangedSubview(topUpButton)
+            let b = NSButton(title: "去充值 ↗", target: self, action: #selector(topUpClicked)); b.bezelStyle = .rounded
+            addArrangedSubview(b)
         }
-
-        configureButton.bezelStyle = .rounded
-        configureButton.target = self
-        configureButton.action = #selector(configureClicked)
+        configureButton.bezelStyle = .rounded; configureButton.target = self; configureButton.action = #selector(configureClicked)
         addArrangedSubview(configureButton)
     }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func update(status: SettingsFormLayout.CredentialStatus) {
         pill.status = status
         configureButton.title = SettingsFormLayout.credentialButtonTitle(for: kind, status: status)
     }
-
-    @objc private func configureClicked() {
-        onConfigure()
-    }
-
-    @objc private func topUpClicked() {
-        onTopUp?()
-    }
+    @objc private func configureClicked() { onConfigure() }
+    @objc private func topUpClicked() { onTopUp?() }
 }
 
 #if PREVIEW
 extension SettingsWindowController {
-    /// 离屏预览用：使用临时配置和一次性 UserDefaults，不看真实配置/钥匙串。
     static func preview(
         configPath: String,
         guideFocus: OnboardingGuide.Source? = nil,
         credentialStatuses: [SettingsFormLayout.CredentialKind: SettingsFormLayout.CredentialStatus] = [:],
         firstOpen: Bool = false,
         autoStartPresentation: @escaping () -> AutoStartPresentation = { .statusOnly(.notRegistered) },
-        onAutoStartChange: @escaping (Bool) -> AutoStartPresentation = {
-            .statusOnly($0 ? .enabled : .notRegistered)
-        }
+        onAutoStartChange: @escaping (Bool) -> AutoStartPresentation = { .statusOnly($0 ? .enabled : .notRegistered) }
     ) -> SettingsWindowController {
         let suite = "wane.preview.onboarding.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         let store = OnboardingGuide.Store(defaults: defaults)
-        store.isFinished = !firstOpen
-        store.hasOpenedSettings = !firstOpen
-        let controller = SettingsWindowController(
-            configPath: configPath,
-            initialGuideSource: guideFocus,
-            onSaved: {},
-            onCheckUpdate: { done in done("") },
+        store.isFinished = !firstOpen; store.hasOpenedSettings = !firstOpen
+        let ctrl = SettingsWindowController(
+            configPath: configPath, initialGuideSource: guideFocus,
+            onSaved: {}, onCheckUpdate: { $0("") },
             credentialStatus: { kind, _ in credentialStatuses[kind] ?? .missing },
             onConfigureCredential: { _, _, done in done(false) },
-            environmentStatus: { _ in .missing },
-            onQuit: {},
-            isInstallingUpdate: { false },
-            autoStartPresentation: autoStartPresentation,
-            onAutoStartChange: onAutoStartChange,
-            onboardingStore: store)
+            environmentStatus: { _ in .missing }, onQuit: {}, isInstallingUpdate: { false },
+            autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange, onboardingStore: store)
         defaults.removePersistentDomain(forName: suite)
-        return controller
+        return ctrl
     }
 }
 #endif

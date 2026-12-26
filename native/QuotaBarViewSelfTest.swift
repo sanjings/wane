@@ -238,5 +238,21 @@ struct QuotaBarViewSelfTestMain {
         let backToEmpty = blankColumnItem.bar.intrinsicContentSize.width
         try expect(backToEmpty == beforeSwitch,
                    "非空列切回空列应恢复占位宽度: \(backToEmpty) != \(beforeSwitch)")
+
+        // 9. 属性测试：任意列子集（含空串/空白列）均产生正宽度且整条点击命中。
+        var rng: UInt64 = 0xA1B2_C3D4_E5F6_0708
+        func nextInt(_ n: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return Int(rng % UInt64(n))
+        }
+        let samples = columns + [QuotaColumn(label: "", value: ""), QuotaColumn(label: "   ", value: "\t")]
+        for _ in 0..<40 {
+            let count = nextInt(5)
+            let subset = (0..<count).map { _ in samples[nextInt(samples.count)] }
+            setContentAndWidth(.columns(subset), on: blankColumnItem)
+            try expect(blankColumnItem.bar.intrinsicContentSize.width > 0, "任意列子集宽度必大于 0")
+            try expect(blankColumnItem.bar.frame.width == blankColumnItem.bar.intrinsicContentSize.width, "frame 宽度必对齐 intrinsic")
+            try expect(hit(blankColumnItem, x: blankColumnItem.bar.frame.width - 0.5, y: 11) as? QuotaBarView === blankColumnItem.bar, "最右缘必命中")
+        }
     }
 }

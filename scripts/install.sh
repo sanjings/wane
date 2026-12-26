@@ -21,11 +21,6 @@ set -euo pipefail
 REPO="sanjings/wane"
 API_BASE="https://api.github.com/repos/$REPO"
 DOWNLOAD_BASE="https://github.com/$REPO/releases/download"
-# 与 App（native/AutoStart.swift）和自动更新（lib/release_check.py）共用。
-# 只在覆盖已有完整 Wane 安装时写入 upgrade 凭据；是否全新安装无法可靠证明，
-# 其余情况不写凭据，由 App 按未知处理并保持系统现状。
-INSTALL_RECEIPT_FILE=".wane-install-receipt.json"
-INSTALL_RECEIPT_VERSION=2
 
 if [[ -n "${WANE_INSTALL_DIR:-}" ]]; then
   INSTALL_DIR="$WANE_INSTALL_DIR"
@@ -76,40 +71,6 @@ EOF
 fail() {
   echo "安装失败：$*" >&2
   exit 1
-}
-
-canonical_path() {
-  local path="$1"
-  local parent_real base
-  if [[ -d "$path" ]]; then
-    (cd -P "$path" 2>/dev/null && pwd)
-    return 0
-  fi
-  local parent
-  parent="$(dirname "$path")"
-  [[ -d "$parent" ]] || return 1
-  parent_real="$(cd -P "$parent" 2>/dev/null && pwd)" || return 1
-  base="$(basename "$path")"
-  if [[ "$parent_real" == "/" ]]; then
-    printf '/%s\n' "$base"
-  else
-    printf '%s/%s\n' "$parent_real" "$base"
-  fi
-}
-
-json_escape() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\"/\\\"}"
-  printf '%s' "$value"
-}
-
-new_install_id() {
-  if command -v uuidgen >/dev/null 2>&1; then
-    uuidgen | tr 'A-F' 'a-f'
-  else
-    printf '%s-%s' "$$" "${RANDOM:-0}"
-  fi
 }
 
 # 判断目录是否是完整的 Wane 安装：只有四项齐全才允许覆盖非空目录。
@@ -212,7 +173,6 @@ fi
 if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
   fail "安装路径已存在但不是目录：$INSTALL_DIR"
 fi
-HAD_EXISTING_INSTALL=0
 if [[ -d "$INSTALL_DIR" ]]; then
   shopt -s dotglob nullglob
   existing_entries=("$INSTALL_DIR"/*)
@@ -221,7 +181,6 @@ if [[ -d "$INSTALL_DIR" ]]; then
     if ! is_complete_wane_install "$INSTALL_DIR"; then
       fail "安装目录非空且不是完整的 Wane 安装（需要 Wane.app/Contents/MacOS/wane、Wane.app/Contents/Info.plist、quota.1m.sh 和 lib/report.py）：${INSTALL_DIR}。现有内容未被改动。"
     fi
-    HAD_EXISTING_INSTALL=1
   fi
 fi
 if [[ -n "$SHA_PATH" && -z "$ZIP_PATH" ]]; then
@@ -329,13 +288,16 @@ fi
 echo "==> 校验 SHA-256"
 [[ -f "$ZIP_PATH" ]] || fail "找不到安装包：$ZIP_PATH"
 [[ -f "$SHA_PATH" ]] || fail "找不到校验文件：$SHA_PATH"
-expected="$(awk 'NR == 1 { print $1 }' "$SHA_PATH" | tr 'A-F' 'a-f')"
-if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-  fail "校验文件格式不正确：${SHA_PATH}（第一列应为 64 位 SHA-256）。现有安装未被改动。"
+expected="$(awk '!/^[[:space:]]*(#|$)/ { n++; if (n == 1) { print $1; if (NF == 2) print $2; if (NF > 2) print "ERR" } } END { if (n != 1) print "ERR" }' "$SHA_PATH")"
+sha_hash="$(printf '%s\n' "$expected" | sed -n '1p' | tr 'A-F' 'a-f')"
+sha_file="$(printf '%s\n' "$expected" | sed -n '2p')"
+sha_file="${sha_file#\*}"
+if [[ ! "$sha_hash" =~ ^[0-9a-f]{64}$ ]] || [[ -n "$sha_file" && "$sha_file" != "$(basename "$ZIP_PATH")" ]]; then
+  fail "校验文件格式或文件名不匹配：${SHA_PATH}。现有安装未被改动。"
 fi
 actual="$(shasum -a 256 "$ZIP_PATH" | awk '{ print $1 }' | tr 'A-F' 'a-f')"
-if [[ "$expected" != "$actual" ]]; then
-  fail "SHA-256 校验不匹配（期望 ${expected}，实际 ${actual}）。现有安装未被改动。"
+if [[ "$sha_hash" != "$actual" ]]; then
+  fail "SHA-256 校验不匹配（期望 ${sha_hash}，实际 ${actual}）。现有安装未被改动。"
 fi
 
 echo "==> 解压并检查安装包"
@@ -383,6 +345,9 @@ fi
 if ! plutil -lint "$root/Wane.app/Contents/Info.plist" >/dev/null 2>&1; then
   fail "zip 结构异常：Wane.app/Contents/Info.plist 不是有效的 plist。现有安装未被改动。"
 fi
+if [[ -n "$(find "$root" -type l -print -quit 2>/dev/null)" ]]; then
+  fail "zip 结构异常：安装包含有符号链接，已拒绝。现有安装未被改动。"
+fi
 
 NEW="$WORK/new"
 mv "$root" "$NEW" || fail "整理解压目录失败。现有安装未被改动。"
@@ -409,18 +374,6 @@ if [[ -d "$INSTALL_DIR" ]]; then
       preserved="cache/"
     fi
   fi
-fi
-
-if [[ "$HAD_EXISTING_INSTALL" == "1" ]]; then
-  install_id="$(new_install_id)"
-  [[ -n "$install_id" ]] || fail "生成安装 ID 失败。现有安装未被改动。"
-  canonical_target="$(canonical_path "$INSTALL_DIR" || true)"
-  [[ -n "$canonical_target" ]] || canonical_target="$INSTALL_DIR"
-  printf '{"version":%d,"kind":"upgrade","installPath":"%s","installId":"%s"}\n' \
-    "$INSTALL_RECEIPT_VERSION" \
-    "$(json_escape "$canonical_target")" \
-    "$(json_escape "$install_id")" > "$NEW/$INSTALL_RECEIPT_FILE" \
-    || fail "写入安装来源凭据失败。现有安装未被改动。"
 fi
 
 if [[ -d "$INSTALL_DIR" ]]; then

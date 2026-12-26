@@ -17,3 +17,6 @@ dist/
 
 # 个人交接文档（含个人路径与排查记录，不开源）
 HANDOFF.md
+
+# Command Code local state
+.commandcode/

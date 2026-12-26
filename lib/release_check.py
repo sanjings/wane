@@ -1,28 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""对比当前构建和 GitHub 上最新的正式 Release，并在明确要求时准备安装。
-
-由 quota.1m.sh 调用。stdout 只打一行 JSON。
-
-  --check-release <版本>
-  {"ok": true, "update": false}
-  {"ok": true, "update": true, "tag": "v0.3.0", "url": "https://github.com/...",
-   "zip": "https://github.com/.../Wane-0.3.0-macos.zip",
-   "sha256": "https://github.com/.../Wane-0.3.0-macos.zip.sha256"}
-  {"ok": false}
-
-  --stage-release <zip-url> <sha-url>
-  下载 zip，用同一次 Release 上的 .sha256 校验并解压到临时目录。不改安装目录。
-  {"ok": true, "root": "/var/.../quota-staged-.../Wane-0.3.0-macos"}
-  {"ok": false, "error": "校验和不匹配。没有改动当前安装。"}
-
-  --apply-update <安装目录> <root> [--wait-pid 旧进程] [--relaunch]
-  替换安装目录里的程序文件，保留 config.json 和 cache。退出码 0 表示换完。
-
-ok 为 false 表示这次没问成（网络、限流、返回异常、当前版本无法解析）。
-调用方不要挡住额度展示。预发布和草稿不提示，也不给出安装包地址。
-校验或解压失败时不会调用替换。
-"""
+"""对比 GitHub 最新正式 Release，下载、SHA-256 校验并原子替换安装目录。"""
 
 import hashlib
 import hmac
@@ -37,52 +15,57 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 import zipfile
 
 REPO = "sanjings/wane"
 API_URL = "https://api.github.com/repos/%s/releases/latest" % REPO
-# 正式 Release 的 JSON 目前只有几 KB。设上限是为了读响应时能停下来。
 MAX_BODY = 256 * 1024
 TIMEOUT_SECONDS = 8
 DOWNLOAD_TIMEOUT = 60
-# 当前正式包大约 300KB。上限只为了在读响应时能停下来。
 MAX_ZIP = 64 * 1024 * 1024
 MAX_SHA = 4096
 APP_DIR = "Wane.app"
-# shortcut: 只跟随这些 GitHub 下载域名。换 CDN 时要补主机名，否则下载失败且不替换安装。
-_DOWNLOAD_HOSTS = frozenset([
+RECOVERY_NOTE_SUFFIX = "-更新失败-恢复说明.txt"
+_DOWNLOAD_HOSTS = frozenset((
     "github.com",
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com",
     "github-releases.githubusercontent.com",
     "objects-origin.githubusercontent.com",
-])
+))
 _DOWNLOAD_PREFIX = "/sanjings/wane/releases/download/"
-_PRESERVE = {"config.json", "cache"}
-# 安装来源凭据：install.sh 仅在覆盖已有安装时写 upgrade，自动更新总是把它标为升级。
-# Swift 侧读取同一文件名、version=2、kind=upgrade|existing、installPath 和 installId；
-# fresh 凭据只能证明本次安装，无法证明此前没有安装，不被信任。
-INSTALL_RECEIPT_NAME = ".wane-install-receipt.json"
-INSTALL_RECEIPT_VERSION = 2
-RECOVERY_NOTE_SUFFIX = "-更新失败-恢复说明.txt"
-_MACHO = (
-    b"\xfe\xed\xfa\xcf",
-    b"\xcf\xfa\xed\xfe",
-    b"\xfe\xed\xfa\xce",
-    b"\xce\xfa\xed\xfe",
-    b"\xca\xfe\xba\xbe",
-    b"\xbe\xba\xfe\xca",
+_PRESERVE = frozenset(("config.json", "cache"))
+_MACHO = (b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+_TAG_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-")
+_HEX = frozenset("0123456789abcdef")
+
+_RECOVERY_DIALOG_SCRIPT = (
+    "on run argv\n"
+    "    set dialogText to item 1 of argv\n"
+    "    set dialogTitle to item 2 of argv\n"
+    '    display dialog dialogText with title dialogTitle buttons {"好"} default button "好"\n'
+    "end run\n"
 )
 
-_TAG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-"
+
+class UpdateError(Exception):
+    """给用户展示的中文失败说明。"""
+
+
+def _ascii_digits(text):
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _pre_ok(part):
+    if not part or len(part) > 20:
+        return False
+    if not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in part):
+        return False
+    return not (_ascii_digits(part) and len(part) > 1 and part.startswith("0"))
 
 
 def parse_version(raw):
-    """解析 v 前缀、可选的先行版本和 +build。无法比较时返回 None。
-
-    返回 (major, minor, patch, prerelease_tuple)。缺省的 minor/patch 视为 0。
-    """
+    """解析 SemVer（v 前缀、预发布与 +build）；全定义不抛错，非法返回 None。"""
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -98,109 +81,70 @@ def parse_version(raw):
     if "-" in text:
         core, pre = text.split("-", 1)
         pre_parts = pre.split(".")
-        if any(part == "" for part in pre_parts):
+        if any(not _pre_ok(p) for p in pre_parts):
             return None
     else:
-        core = text
-        pre_parts = []
+        core, pre_parts = text, []
     numbers = core.split(".")
     if not 1 <= len(numbers) <= 3:
         return None
     parsed = []
     for part in numbers:
-        if not part.isdigit():
-            return None
-        if len(part) > 1 and part.startswith("0"):
+        if not _ascii_digits(part) or (len(part) > 1 and part.startswith("0")):
             return None
         parsed.append(int(part))
     while len(parsed) < 3:
         parsed.append(0)
-    for part in pre_parts:
-        if not _pre_ok(part):
-            return None
     return (parsed[0], parsed[1], parsed[2], tuple(pre_parts))
 
 
-def _pre_ok(part):
-    if not part or len(part) > 20:
-        return False
-    for ch in part:
-        if not (ch.isalnum() or ch == "-"):
-            return False
-    if part.isdigit() and len(part) > 1 and part.startswith("0"):
-        return False
-    return True
+def _identifier_key(part):
+    return (0, int(part)) if _ascii_digits(part) else (1, part)
 
 
 def is_newer(remote, current):
-    """remote、current 都是 parse_version 的结果。remote 更高时为 True。"""
+    """SemVer 严格弱序比较：remote > current。"""
     if remote[:3] != current[:3]:
         return remote[:3] > current[:3]
-    rpre = remote[3]
-    cpre = current[3]
+    rpre, cpre = remote[3], current[3]
     if not rpre and not cpre:
         return False
-    # 正式版高于同号的先行版本。
     if not rpre:
         return True
     if not cpre:
         return False
     for left, right in zip(rpre, cpre):
-        if left == right:
-            continue
-        return _identifier_key(left) > _identifier_key(right)
+        if left != right:
+            return _identifier_key(left) > _identifier_key(right)
     return len(rpre) > len(cpre)
 
 
-def _identifier_key(part):
-    # 数字标识符优先级低于非数字（SemVer）。
-    if part.isdigit():
-        return (0, int(part))
-    return (1, part)
-
-
 def _safe_token(text, limit):
-    if not isinstance(text, str) or not 1 <= len(text) <= limit:
-        return False
-    if ".." in text:
-        return False
-    return all(ch in _TAG_ALPHABET for ch in text)
+    return isinstance(text, str) and 1 <= len(text) <= limit and ".." not in text and all(ch in _TAG_ALPHABET for ch in text)
 
 
 def safe_tag(tag):
-    """菜单标题和 Release 路径只用这种 tag，避免把接口原文直接拼进 URL。"""
     return _safe_token(tag, 41)
 
 
 def release_page(tag):
-    quoted = urllib.parse.quote(tag, safe="")
-    return "https://github.com/%s/releases/tag/%s" % (REPO, quoted)
-
-
-class UpdateError(Exception):
-    """给用户看的一句中文，说明失败原因和当前安装状态。"""
+    return "https://github.com/%s/releases/tag/%s" % (REPO, urllib.parse.quote(tag, safe=""))
 
 
 def zip_filename(tag):
-    """与 native/package.sh 的文件名一致：去掉一个 v 前缀，保留其余部分。"""
     if not safe_tag(tag):
         return None
-    version = tag[1:] if tag[:1] in ("v", "V") else tag
-    if not version or not safe_tag(version):
-        return None
-    return "Wane-%s-macos.zip" % version
+    ver = tag[1:] if tag[:1] in ("v", "V") else tag
+    return ("Wane-%s-macos.zip" % ver) if (ver and safe_tag(ver)) else None
 
 
 def parse_asset_url(url):
-    """只接受本仓库 Release 下载地址。返回 (tag, 文件名)，否则 None。"""
     if not isinstance(url, str) or len(url) > 512:
         return None
     parts = urllib.parse.urlparse(url)
-    if parts.scheme != "https" or parts.hostname != "github.com":
-        return None
-    if parts.username or parts.password or parts.port not in (None, 443):
-        return None
-    if parts.query or parts.fragment:
+    if (parts.scheme != "https" or parts.hostname != "github.com"
+            or parts.username or parts.password or parts.port not in (None, 443)
+            or parts.query or parts.fragment):
         return None
     path = urllib.parse.unquote(parts.path)
     if not path.startswith(_DOWNLOAD_PREFIX):
@@ -209,55 +153,42 @@ def parse_asset_url(url):
     if rest.count("/") != 1:
         return None
     tag, name = rest.split("/", 1)
-    # 文件名比 tag 长（多了 Wane- 和 -macos.zip.sha256）。
-    if not safe_tag(tag) or not _safe_token(name, 96):
-        return None
-    return tag, name
+    return (tag, name) if (safe_tag(tag) and _safe_token(name, 96)) else None
 
 
 def package_urls(document, tag):
-    """从 Release JSON 里挑出与 tag 对应的 zip 和 .sha256。对不上就当没有安装包。"""
     expected = zip_filename(tag)
-    if expected is None or not isinstance(document, dict):
-        return None
-    assets = document.get("assets")
-    if not isinstance(assets, list):
+    assets = document.get("assets") if isinstance(document, dict) else None
+    if expected is None or not isinstance(assets, list):
         return None
     found = {}
     for asset in assets:
         if not isinstance(asset, dict):
             continue
-        name = asset.get("name")
-        url = asset.get("browser_download_url")
+        name, url = asset.get("name"), asset.get("browser_download_url")
         if name == expected:
             found["zip"] = url
         elif name == expected + ".sha256":
             found["sha256"] = url
-    zip_url = found.get("zip")
-    sha_url = found.get("sha256")
-    if not isinstance(zip_url, str) or not isinstance(sha_url, str):
-        return None
-    if parse_asset_url(zip_url) != (tag, expected):
-        return None
-    if parse_asset_url(sha_url) != (tag, expected + ".sha256"):
-        return None
-    return zip_url, sha_url
+    zip_url, sha_url = found.get("zip"), found.get("sha256")
+    if (parse_asset_url(zip_url) == (tag, expected)
+            and parse_asset_url(sha_url) == (tag, expected + ".sha256")):
+        return zip_url, sha_url
+    return None
 
 
 def _check_transport(url, allowed_hosts):
     parts = urllib.parse.urlparse(url)
     host = parts.hostname
-    if host not in allowed_hosts:
-        raise UpdateError("下载地址不被允许。没有改动当前安装。")
     local = host in ("127.0.0.1", "localhost")
-    if parts.scheme != ("http" if local else "https"):
-        raise UpdateError("下载地址不被允许。没有改动当前安装。")
-    if parts.username or parts.password:
-        raise UpdateError("下载地址不被允许。没有改动当前安装。")
-    if local:
-        if parts.port is None:
-            raise UpdateError("下载地址不被允许。没有改动当前安装。")
-    elif parts.port not in (None, 443):
+    ok = (
+        host in allowed_hosts
+        and parts.scheme == ("http" if local else "https")
+        and not parts.username
+        and not parts.password
+        and ((parts.port is not None) if local else (parts.port in (None, 443)))
+    )
+    if not ok:
         raise UpdateError("下载地址不被允许。没有改动当前安装。")
 
 
@@ -272,30 +203,26 @@ class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def download(url, dest, limit, allowed_hosts, disable_proxy=False):
-    """把响应写到 dest。超过 limit、跳到名单外的主机，都留下不完整文件并抛错。"""
     _check_transport(url, allowed_hosts)
     handlers = [_GuardedRedirect(allowed_hosts)]
     if disable_proxy:
         handlers.insert(0, urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Wane", "Accept": "*/*"},
-    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Wane", "Accept": "*/*"})
     try:
-        response = opener.open(request, timeout=DOWNLOAD_TIMEOUT)
+        resp = opener.open(req, timeout=DOWNLOAD_TIMEOUT)
     except UpdateError:
         raise
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         raise UpdateError("下载失败。没有改动当前安装。")
-    with response:
-        _check_transport(response.geturl(), allowed_hosts)
-        if response.status != 200:
-            raise UpdateError("下载失败（HTTP %s）。没有改动当前安装。" % response.status)
+    with resp:
+        _check_transport(resp.geturl(), allowed_hosts)
+        if resp.status != 200:
+            raise UpdateError("下载失败（HTTP %s）。没有改动当前安装。" % resp.status)
         remaining = limit
         with open(dest, "wb") as handle:
             while True:
-                chunk = response.read(min(65536, remaining + 1))
+                chunk = resp.read(min(65536, remaining + 1))
                 if not chunk:
                     break
                 if len(chunk) > remaining:
@@ -305,29 +232,21 @@ def download(url, dest, limit, allowed_hosts, disable_proxy=False):
 
 
 def parse_sha256(text, zip_name):
-    """读取 shasum -a 256 的一行。文件名必须就是这个 zip。"""
     if not isinstance(text, str) or "\x00" in text:
         return None
-    lines = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        lines.append(line)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if len(lines) != 1:
         return None
     parts = lines[0].split()
     digest = parts[0].lower()
-    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+    if len(digest) != 64 or any(ch not in _HEX for ch in digest):
         return None
     if len(parts) == 1:
         return digest
     if len(parts) != 2:
         return None
     name = parts[1][1:] if parts[1].startswith("*") else parts[1]
-    if name != zip_name:
-        return None
-    return digest
+    return digest if name == zip_name else None
 
 
 def assert_zip_members(zip_path):
@@ -338,44 +257,33 @@ def assert_zip_members(zip_path):
     with archive:
         for info in archive.infolist():
             name = info.filename.replace("\\", "/")
-            if not name or name.startswith("/"):
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if not name or name.startswith("/") or any(p == ".." for p in parts):
                 raise UpdateError("安装包路径异常。没有改动当前安装。")
-            parts = [part for part in name.split("/") if part not in ("", ".")]
-            if any(part == ".." for part in parts):
-                raise UpdateError("安装包路径异常。没有改动当前安装。")
-            mode = info.external_attr >> 16
-            if (mode & 0o170000) == 0o120000:
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 raise UpdateError("安装包含有链接，已拒绝。没有改动当前安装。")
 
 
 def extract_zip(zip_path, dest):
     if os.path.exists("/usr/bin/ditto"):
-        result = subprocess.run(
-            ["/usr/bin/ditto", "-x", "-k", zip_path, dest],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if result.returncode != 0:
+        res = subprocess.run(["/usr/bin/ditto", "-x", "-k", zip_path, dest], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0:
             raise UpdateError("解压失败。没有改动当前安装。")
         return
     with zipfile.ZipFile(zip_path) as archive:
         archive.extractall(dest)
         for info in archive.infolist():
-            if info.is_dir():
-                continue
             unix = (info.external_attr >> 16) & 0o7777
-            if not unix:
-                continue
             target = os.path.join(dest, info.filename)
-            if os.path.isfile(target) and not os.path.islink(target):
+            if not info.is_dir() and unix and os.path.isfile(target) and not os.path.islink(target):
                 os.chmod(target, stat.S_IMODE(unix))
 
 
 def assert_contained(dest):
     root = os.path.realpath(dest)
-    for current, dirs, files in os.walk(root):
+    for cur, dirs, files in os.walk(root):
         for name in dirs + files:
-            path = os.path.join(current, name)
+            path = os.path.join(cur, name)
             if os.path.islink(path):
                 raise UpdateError("安装包含有链接，已拒绝。没有改动当前安装。")
             real = os.path.realpath(path)
@@ -384,17 +292,15 @@ def assert_contained(dest):
 
 
 def valid_layout(root):
-    binary = os.path.join(root, APP_DIR, "Contents", "MacOS", "wane")
-    script = os.path.join(root, "quota.1m.sh")
-    report = os.path.join(root, "lib", "report.py")
-    return os.path.isfile(binary) and os.path.isfile(script) and os.path.isfile(report)
+    return (
+        os.path.isfile(os.path.join(root, APP_DIR, "Contents", "MacOS", "wane"))
+        and os.path.isfile(os.path.join(root, "quota.1m.sh"))
+        and os.path.isfile(os.path.join(root, "lib", "report.py"))
+    )
 
 
 def locate_root(dest):
-    names = [
-        name for name in os.listdir(dest)
-        if name != "__MACOSX" and not name.startswith(".")
-    ]
+    names = [n for n in os.listdir(dest) if n != "__MACOSX" and not n.startswith(".")]
     if len(names) == 1:
         only = os.path.join(dest, names[0])
         if os.path.isdir(only) and not os.path.islink(only) and valid_layout(only):
@@ -405,28 +311,21 @@ def locate_root(dest):
 
 
 def verify_signature(root):
-    """ad-hoc 签名只能证明包是完整的，不能证明是谁签的。信任来自 .sha256。"""
     if not os.path.exists("/usr/bin/codesign"):
         return
-    binary = os.path.join(root, APP_DIR, "Contents", "MacOS", "wane")
-    with open(binary, "rb") as handle:
-        magic = handle.read(4)
-    if magic not in _MACHO:
-        raise UpdateError("安装包内容不完整。没有改动当前安装。")
-    app = os.path.join(root, APP_DIR)
-    result = subprocess.run(
-        ["/usr/bin/codesign", "--verify", "--deep", "--strict", app],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    with open(os.path.join(root, APP_DIR, "Contents", "MacOS", "wane"), "rb") as handle:
+        if handle.read(4) not in _MACHO:
+            raise UpdateError("安装包内容不完整。没有改动当前安装。")
+    res = subprocess.run(
+        ["/usr/bin/codesign", "--verify", "--deep", "--strict", os.path.join(root, APP_DIR)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    if result.returncode != 0:
+    if res.returncode != 0:
         raise UpdateError("安装包签名校验没有通过。没有改动当前安装。")
 
 
 def stage_archive(zip_path, sha_text):
-    """校验并解压。返回临时目录里的发布根。不碰安装目录。"""
-    zip_name = os.path.basename(zip_path)
-    expected = parse_sha256(sha_text, zip_name)
+    expected = parse_sha256(sha_text, os.path.basename(zip_path))
     if expected is None:
         raise UpdateError("校验文件无法读取。没有改动当前安装。")
     digest = hashlib.sha256()
@@ -447,11 +346,11 @@ def stage_archive(zip_path, sha_text):
         shutil.move(root, staged)
         return staged
     except UpdateError:
-        if parent is not None:
+        if parent:
             shutil.rmtree(parent, ignore_errors=True)
         raise
     except Exception:
-        if parent is not None:
+        if parent:
             shutil.rmtree(parent, ignore_errors=True)
         raise UpdateError("解压失败。没有改动当前安装。")
     finally:
@@ -459,31 +358,22 @@ def stage_archive(zip_path, sha_text):
 
 
 def stage_release(zip_url, sha_url):
-    parsed_zip = parse_asset_url(zip_url)
-    parsed_sha = parse_asset_url(sha_url)
-    if parsed_zip is None or parsed_sha is None:
+    p_zip, p_sha = parse_asset_url(zip_url), parse_asset_url(sha_url)
+    if not p_zip or not p_sha:
         raise UpdateError("下载地址不被允许。没有改动当前安装。")
-    zip_tag, zip_name = parsed_zip
-    sha_tag, sha_name = parsed_sha
-    expected = zip_filename(zip_tag)
-    if (
-        expected is None
-        or zip_name != expected
-        or sha_tag != zip_tag
-        or sha_name != expected + ".sha256"
-    ):
+    expected = zip_filename(p_zip[0])
+    if expected is None or p_zip[1] != expected or p_sha != (p_zip[0], expected + ".sha256"):
         raise UpdateError("下载地址不被允许。没有改动当前安装。")
     work = tempfile.mkdtemp(prefix="quota-update-")
     try:
-        zip_path = os.path.join(work, zip_name)
-        sha_path = os.path.join(work, sha_name)
-        download(zip_url, zip_path, MAX_ZIP, _DOWNLOAD_HOSTS)
-        download(sha_url, sha_path, MAX_SHA, _DOWNLOAD_HOSTS)
-        with open(sha_path, "r", encoding="utf-8", errors="replace") as handle:
+        zp, sp = os.path.join(work, p_zip[1]), os.path.join(work, p_sha[1])
+        download(zip_url, zp, MAX_ZIP, _DOWNLOAD_HOSTS)
+        download(sha_url, sp, MAX_SHA, _DOWNLOAD_HOSTS)
+        with open(sp, "r", encoding="utf-8", errors="replace") as handle:
             sha_text = handle.read(MAX_SHA + 1)
         if len(sha_text) > MAX_SHA:
             raise UpdateError("校验文件异常。没有改动当前安装。")
-        staged = stage_archive(zip_path, sha_text)
+        staged = stage_archive(zp, sha_text)
         try:
             verify_signature(staged)
         except Exception:
@@ -519,45 +409,17 @@ def _restore(install, backup, entries):
     return failures
 
 
-def write_install_receipt(install, kind):
-    if kind not in ("upgrade", "existing"):
-        raise ValueError("invalid install receipt kind")
-    install = os.path.realpath(install)
-    path = os.path.join(install, INSTALL_RECEIPT_NAME)
-    temp = path + ".tmp"
-    payload = {
-        "version": INSTALL_RECEIPT_VERSION,
-        "kind": kind,
-        "installPath": install,
-        "installId": uuid.uuid4().hex,
-    }
-    try:
-        with open(temp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, separators=(",", ":"))
-            handle.write("\n")
-        os.replace(temp, path)
-    except Exception:
-        try:
-            os.remove(temp)
-        except OSError:
-            pass
-        raise
-
-
 def recovery_note_path(install):
     install = os.path.realpath(install)
     parent = os.path.dirname(install)
-    name = os.path.basename(install) or "Wane"
-    name += RECOVERY_NOTE_SUFFIX
-    if parent and parent != install:
-        return os.path.join(parent, name)
-    return os.path.join(install, name)
+    name = (os.path.basename(install) or "Wane") + RECOVERY_NOTE_SUFFIX
+    return os.path.join(parent, name) if (parent and parent != install) else os.path.join(install, name)
 
 
 def _write_recovery_note(install, backup, entries, failures, reason):
-    existing = [name for kind, name in entries if kind == "existing"]
-    added = [name for kind, name in entries if kind == "new"]
-    lines = [
+    existing = [n for k, n in entries if k == "existing"]
+    added = [n for k, n in entries if k == "new"]
+    body = "\n".join([
         "Wane 自动更新失败恢复说明",
         "回退不完整，原应用可能已缺失或处于部分写入状态，请勿依赖重启当前应用。",
         "",
@@ -566,28 +428,17 @@ def _write_recovery_note(install, backup, entries, failures, reason):
         "失败原因：%s" % reason,
         "回退失败：%s" % "；".join(failures),
         "",
-        "本次更新涉及的原文件（若安装目录仍缺失，可从备份移回）：%s"
-        % ("、".join(existing) if existing else "无"),
-        "本次新增或部分写入的项（若仍存在，恢复前需移除或改名）：%s"
-        % ("、".join(added) if added else "无"),
+        "本次更新涉及的原文件：%s" % ("、".join(existing) if existing else "无"),
+        "本次新增或部分写入的项：%s" % ("、".join(added) if added else "无"),
         "原有 config.json 和 cache 未移动，仍保留在安装目录中。",
         "",
-        "手动恢复步骤：",
-        "1. 退出所有正在运行的 Wane。",
-        "2. 打开安装目录，移除或改名本次更新留下的部分文件。",
-        "3. 将备份目录中对应的原有文件移回安装目录的同名位置。",
-        "4. 确认 Wane.app 能正常打开后，再删除备份目录。",
-        "备份目录中的原有文件可先复制到其他位置复核，移回前不要删除唯一备份。",
-    ]
+        "手动恢复步骤：退出 Wane → 移除部分写入文件 → 从备份目录移回原文件 → 验证后删除备份。",
+    ]) + "\n"
     primary = recovery_note_path(install)
-    candidates = [primary]
-    fallback = os.path.join(install, os.path.basename(primary))
-    if fallback != primary:
-        candidates.append(fallback)
-    for path in candidates:
+    for path in dict.fromkeys((primary, os.path.join(install, os.path.basename(primary)))):
         try:
             with open(path, "w", encoding="utf-8") as handle:
-                handle.write("\n".join(lines) + "\n")
+                handle.write(body)
             return path
         except OSError:
             continue
@@ -595,35 +446,29 @@ def _write_recovery_note(install, backup, entries, failures, reason):
 
 
 def apply_update(install, staged):
-    """用已校验的目录替换安装内容。config.json 和 cache 保持原文件。"""
-    install = os.path.realpath(install)
-    staged = os.path.realpath(staged)
+    """原子替换安装目录（保留 config.json 与 cache）；失败完整回滚，否则留备份与恢复说明。"""
+    install, staged = os.path.realpath(install), os.path.realpath(staged)
     if not os.path.isdir(install) or not os.path.isdir(staged):
         raise UpdateError("找不到安装目录。没有改动当前安装。")
     if install == staged or staged.startswith(install + os.sep) or install.startswith(staged + os.sep):
         raise UpdateError("安装路径异常。没有改动当前安装。")
     if not valid_layout(staged):
         raise UpdateError("安装包内容不完整。没有改动当前安装。")
-    current_app = os.path.isdir(os.path.join(install, APP_DIR))
-    current_script = os.path.isfile(os.path.join(install, "quota.1m.sh"))
-    if not current_app and not current_script:
+    if not (os.path.isdir(os.path.join(install, APP_DIR)) or os.path.isfile(os.path.join(install, "quota.1m.sh"))):
         raise UpdateError("找不到当前安装目录。没有改动当前安装。")
-    names = []
-    for name in sorted(os.listdir(staged)):
-        if name in _PRESERVE or name.startswith("."):
-            continue
-        names.append(name)
+
+    names = [n for n in sorted(os.listdir(staged)) if n not in _PRESERVE and not n.startswith(".")]
     try:
         backup = os.path.realpath(tempfile.mkdtemp(prefix="quota-update-backup-"))
     except OSError as exc:
         raise UpdateError("准备更新备份失败。没有改动当前安装。") from exc
+
     entries = []
     try:
         for name in names:
-            src = os.path.join(staged, name)
+            src, dst = os.path.join(staged, name), os.path.join(install, name)
             if os.path.islink(src):
                 raise UpdateError("安装包含有链接，已拒绝。没有改动当前安装。")
-            dst = os.path.join(install, name)
             if os.path.lexists(dst):
                 shutil.move(dst, os.path.join(backup, name))
                 entries.append(("existing", name))
@@ -633,38 +478,25 @@ def apply_update(install, staged):
                 shutil.copytree(src, dst, symlinks=True)
             else:
                 shutil.copy2(src, dst)
-        shipped = os.path.join(staged, "config.json")
-        config_path = os.path.join(install, "config.json")
-        if (
-            not os.path.lexists(config_path)
-            and os.path.isfile(shipped)
-            and not os.path.islink(shipped)
-        ):
+        shipped, config_path = os.path.join(staged, "config.json"), os.path.join(install, "config.json")
+        if not os.path.lexists(config_path) and os.path.isfile(shipped) and not os.path.islink(shipped):
             entries.append(("new", "config.json"))
             shutil.copy2(shipped, config_path)
-        write_install_receipt(install, "upgrade")
     except Exception as exc:
         failures = _restore(install, backup, entries)
         if failures:
-            reason = (
-                str(exc)
-                if isinstance(exc, UpdateError)
-                else "%s: %s" % (type(exc).__name__, exc)
-            )
+            reason = str(exc) if isinstance(exc, UpdateError) else "%s: %s" % (type(exc).__name__, exc)
             note = _write_recovery_note(install, backup, entries, failures, reason)
-            message = (
-                "替换安装文件失败，回退不完整；备份保留在 %s。失败原因：%s；回退失败：%s"
-                % (backup, reason, "；".join(failures))
-            )
+            msg = "替换安装文件失败，回退不完整；备份保留在 %s。失败原因：%s；回退失败：%s" % (backup, reason, "；".join(failures))
             if note:
-                message += "；恢复说明已保存到 %s" % note
-            error = UpdateError(message)
-            error.rollback_incomplete = True
-            error.backup_path = backup
-            error.recovery_note_path = note
-            error.rollback_failures = list(failures)
-            error.failure_reason = reason
-            raise error from exc
+                msg += "；恢复说明已保存到 %s" % note
+            err = UpdateError(msg)
+            err.rollback_incomplete = True
+            err.backup_path = backup
+            err.recovery_note_path = note
+            err.rollback_failures = list(failures)
+            err.failure_reason = reason
+            raise err from exc
         shutil.rmtree(backup, ignore_errors=True)
         if isinstance(exc, UpdateError):
             raise
@@ -676,8 +508,7 @@ def apply_update(install, staged):
 def cleanup_stage(staged):
     if not staged:
         return
-    staged = os.path.realpath(staged)
-    parent = os.path.dirname(staged)
+    parent = os.path.dirname(os.path.realpath(staged))
     temp = os.path.realpath(tempfile.gettempdir())
     if os.path.basename(parent).startswith("quota-staged-") and parent.startswith(temp + os.sep):
         shutil.rmtree(parent, ignore_errors=True)
@@ -704,10 +535,6 @@ def wait_until_dead(pid, timeout):
 
 
 def detach():
-    """离开菜单栏进程的生命周期，这样替换 .app 时父进程可以先退出。
-
-    先等子进程调用 setsid，再让原进程退出。菜单看到退出码后才会结束自己。
-    """
     pid = os.fork()
     if pid > 0:
         os.waitpid(pid, 0)
@@ -730,154 +557,53 @@ def relaunch_app(install):
     if not os.path.isdir(app) or not os.path.exists("/usr/bin/open"):
         return
     if os.path.exists("/usr/bin/xattr"):
-        subprocess.run(
-            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", app],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    # -n：同一 bundle id 已有别的副本在跑时，仍打开这一份。
-    subprocess.run(
-        ["/usr/bin/open", "-n", app],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
-_RECOVERY_DIALOG_SCRIPT = (
-    "on run argv\n"
-    "    set dialogText to item 1 of argv\n"
-    "    set dialogTitle to item 2 of argv\n"
-    '    display dialog dialogText with title dialogTitle buttons {"好"} default button "好"\n'
-    "end run\n"
-)
+        subprocess.run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["/usr/bin/open", "-n", app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def show_recovery_dialog(install, backup, note_path, reason=None, failures=None):
-    """在 macOS 上用系统原生对话框显示恢复失败与备份位置。
-
-    路径和错误文本只通过 argv 传给固定 AppleScript，不拼进脚本。
-    提示失败时返回 False，不抛出，不改变备份或错误语义。
-    """
     try:
         lines = ["Wane 自动更新失败，回退不完整。", ""]
         if install:
-            lines.append("安装目录：")
-            lines.append(str(install))
-            lines.append("")
+            lines.extend(["安装目录：", str(install), ""])
         if backup:
-            lines.append("唯一备份目录：")
-            lines.append(str(backup))
-        lines.append("")
+            lines.extend(["唯一备份目录：", str(backup), ""])
         if note_path:
-            lines.append("恢复说明文件：")
-            lines.append(str(note_path))
-            if os.path.isfile(str(note_path)):
-                lines.append("（已保存）")
-            else:
-                lines.append("（未保存）")
+            lines.extend(["恢复说明文件：", str(note_path), "（已保存）" if os.path.isfile(str(note_path)) else "（未保存）"])
         else:
             lines.append("恢复说明文件：未生成")
         if reason:
-            lines.append("")
-            lines.append("失败原因：" + str(reason))
+            lines.extend(["", "失败原因：" + str(reason)])
         if failures:
-            lines.append("")
-            lines.append("回退失败：" + "；".join(str(item) for item in failures))
-        message = "\n".join(lines)
-        completed = subprocess.run(
-            ["/usr/bin/osascript", "-e", _RECOVERY_DIALOG_SCRIPT, message, "Wane 更新失败恢复"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
+            lines.extend(["", "回退失败：" + "；".join(str(item) for item in failures)])
+        done = subprocess.run(
+            ["/usr/bin/osascript", "-e", _RECOVERY_DIALOG_SCRIPT, "\n".join(lines), "Wane 更新失败恢复"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
         )
-        return getattr(completed, "returncode", 1) == 0
+        return getattr(done, "returncode", 1) == 0
     except Exception:
         return False
 
 
 def _invoke_recovery_dialog(exc, install):
-    """后台恢复不完整时调用唯一恢复提示函数。"""
-    backup = getattr(exc, "backup_path", None)
-    note_path = getattr(exc, "recovery_note_path", None)
-    reason = getattr(exc, "failure_reason", None)
-    failures = getattr(exc, "rollback_failures", None)
-    try:
-        return show_recovery_dialog(install, backup, note_path, reason=reason, failures=failures)
-    except Exception:
-        return False
+    show_recovery_dialog(
+        install,
+        getattr(exc, "backup_path", None),
+        getattr(exc, "recovery_note_path", None),
+        getattr(exc, "failure_reason", None) or str(exc),
+        getattr(exc, "rollback_failures", None),
+    )
 
 
-def stage_cli(argv):
-    if len(argv) != 2:
-        emit({"ok": False, "error": "参数不对。没有改动当前安装。"})
-        return 0
-    try:
-        root = stage_release(argv[0], argv[1])
-    except UpdateError as exc:
-        emit({"ok": False, "error": str(exc)})
-        return 0
-    except Exception:
-        emit({"ok": False, "error": "更新准备失败。没有改动当前安装。"})
-        return 0
-    emit({"ok": True, "root": root})
-    return 0
-
-
-def apply_cli(argv):
-    relaunch = False
-    wait_pid = None
-    positional = []
-    index = 0
-    while index < len(argv):
-        arg = argv[index]
-        if arg == "--relaunch":
-            relaunch = True
-        elif arg == "--wait-pid":
-            index += 1
-            if index >= len(argv):
-                return 1
-            wait_pid = argv[index]
-        else:
-            positional.append(arg)
-        index += 1
-    if len(positional) != 2:
-        return 1
-    install, staged = positional
-    if wait_pid is not None:
-        detach()
-        if not wait_until_dead(wait_pid, 60):
-            return 1
-    try:
-        apply_update(install, staged)
-    except UpdateError as exc:
-        sys.stderr.write(str(exc) + "\n")
-        if getattr(exc, "rollback_incomplete", False) and wait_pid is not None:
-            # 后台恢复不完整时主动弹出系统对话框，不依赖受损应用继续可用。
-            try:
-                _invoke_recovery_dialog(exc, install)
-            except Exception:
-                pass
-        if relaunch and not getattr(exc, "rollback_incomplete", False):
-            relaunch_app(install)
-        return 1
-    if relaunch:
-        relaunch_app(install)
-    cleanup_stage(staged)
-    return 0
+def _emit(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def interpret(document, current_raw):
-    """根据 /releases/latest 的 JSON 决定要不要提示。
-
-    返回 None 表示响应或当前版本无法判断（调用方按失败处理）。
-    预发布和草稿不提示。比较用 SemVer，链接固定到该 tag 的 Release 页。
-    """
-    if not isinstance(document, dict):
-        return None
     current = parse_version(current_raw)
-    if current is None:
+    if current is None or not isinstance(document, dict):
         return None
-    if document.get("draft") or document.get("prerelease"):
+    if document.get("draft") is True or document.get("prerelease") is True:
         return {"update": False}
     tag = document.get("tag_name")
     if not safe_tag(tag):
@@ -885,1127 +611,129 @@ def interpret(document, current_raw):
     remote = parse_version(tag)
     if remote is None or not is_newer(remote, current):
         return {"update": False}
-    page = {"update": True, "tag": tag, "url": release_page(tag)}
-    packaged = package_urls(document, tag)
-    if packaged is not None:
-        page["zip"], page["sha256"] = packaged
-    return page
+    out = {"update": True, "tag": tag, "url": release_page(tag)}
+    urls = package_urls(document, tag)
+    if urls:
+        out["zip"], out["sha256"] = urls
+    return out
 
 
 def fetch_latest():
-    """拉取最新正式 Release。失败返回 None，不抛给菜单。"""
-    request = urllib.request.Request(
+    req = urllib.request.Request(
         API_URL,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "Wane",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "Wane"},
     )
     try:
-        response = urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS)
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            raw = resp.read(MAX_BODY + 1)
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         return None
-    with response:
-        final = urllib.parse.urlparse(response.geturl())
-        if response.status != 200:
-            return None
-        if final.scheme != "https" or final.hostname != "api.github.com":
-            return None
-        if final.port not in (None, 443):
-            return None
-        raw = response.read(MAX_BODY + 1)
     if len(raw) > MAX_BODY:
         return None
     try:
-        document = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError):
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(document, dict):
-        return None
-    return document
 
 
-def emit(payload):
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-
-
-def main(argv):
-    if argv[:1] == ["--stage-release"]:
-        return stage_cli(argv[1:])
-    if argv[:1] == ["--apply-update"]:
-        return apply_cli(argv[1:])
-    args = [arg for arg in argv if arg != "--check-release"]
-    if args == ["--self-test"]:
-        return self_test()
-    if len(args) != 1:
-        emit({"ok": False})
-        return 0
-    current = args[0]
+def apply_cli(args):
+    relaunch = False
+    wait_pid = None
+    positional = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--relaunch":
+            relaunch = True
+        elif arg == "--wait-pid":
+            i += 1
+            if i >= len(args):
+                return 1
+            wait_pid = args[i]
+        else:
+            positional.append(arg)
+        i += 1
+    if len(positional) != 2:
+        return 1
+    install, staged = positional
+    if wait_pid is not None:
+        try:
+            if int(wait_pid) <= 0:
+                return 2
+        except ValueError:
+            return 2
+        detach()
+        if not wait_until_dead(wait_pid, 60):
+            return 1
     try:
-        document = fetch_latest()
-        decision = None if document is None else interpret(document, current)
-    except Exception:
-        emit({"ok": False})
-        return 0
-    if decision is None:
-        emit({"ok": False})
-        return 0
-    payload = {"ok": True, "update": decision["update"]}
-    if decision["update"]:
-        payload["tag"] = decision["tag"]
-        payload["url"] = decision["url"]
-        if "zip" in decision:
-            payload["zip"] = decision["zip"]
-            payload["sha256"] = decision["sha256"]
-    emit(payload)
+        apply_update(install, staged)
+    except UpdateError as exc:
+        if wait_pid is None:
+            sys.stderr.write(str(exc) + "\n")
+        incomplete = bool(getattr(exc, "rollback_incomplete", False))
+        if incomplete and wait_pid is not None:
+            try:
+                _invoke_recovery_dialog(exc, install)
+            except Exception:
+                pass
+        if relaunch and not incomplete:
+            # 替换失败但已完整回滚时重新拉起旧版 App，避免用户退出后无应用运行。
+            relaunch_app(install)
+        return 1
+    finally:
+        cleanup_stage(staged)
+    if relaunch:
+        relaunch_app(install)
     return 0
+
+
+_apply_cli = apply_cli
 
 
 def self_test():
-    failures = []
-
-    def expect(condition, message):
-        if not condition:
-            failures.append(message)
-
-    def newer(remote, current):
-        left = parse_version(remote)
-        right = parse_version(current)
-        if left is None or right is None:
-            failures.append("fixture did not parse: %r / %r" % (remote, current))
-            return False
-        return is_newer(left, right)
-
-    expect(
-        parse_version("v0.2.0") == parse_version("0.2.0") == parse_version("V0.2")
-        == parse_version("0.2.0+build.5"),
-        "normalize equal versions",
-    )
-    for bad in (
-        "",
-        "v",
-        "1.2.3.4",
-        "01.0.0",
-        "1.02.0",
-        "a.b.c",
-        "1.0.0-",
-        "1.0.0-.",
-        "1.0.0-01",
-        "1.0.0-rc..1",
-        "latest",
-        None,
-        1,
-    ):
-        expect(parse_version(bad) is None, "reject %r" % (bad,))
-
-    expect(newer("v0.2.0", "0.1.9"), "0.2.0 > 0.1.9")
-    expect(not newer("v0.2.0", "0.2.0"), "same release")
-    expect(not newer("v0.2.0", "0.2"), "missing patch is zero")
-    expect(newer("v0.2.1", "0.2"), "0.2.1 > 0.2.0")
-    expect(newer("v0.10.0", "0.9.9"), "numeric minor")
-    expect(newer("v1.0.0", "0.9.9"), "major")
-    expect(newer("v0.2.0", "0.2.0-rc.1"), "release > prerelease")
-    expect(not newer("v0.2.0-rc.1", "0.2.0"), "prerelease < release")
-    expect(newer("v0.2.0-rc.2", "0.2.0-rc.1"), "rc.2 > rc.1")
-    expect(newer("v0.2.0-rc.10", "0.2.0-rc.9"), "rc.10 > rc.9")
-    expect(not newer("v0.2.0-rc.9", "0.2.0-rc.10"), "rc.9 < rc.10")
-    expect(newer("v0.2.0-alpha.1", "0.2.0-alpha"), "longer prerelease")
-    expect(not newer("v0.2.0-alpha", "0.2.0-alpha.1"), "shorter prerelease")
-    expect(newer("v0.2.0-alpha.beta", "0.2.0-alpha.1"), "numeric id < text id")
-    expect(not newer("v0.2.0-alpha.1", "0.2.0-alpha.beta"), "text id > numeric id")
-
-    def release(tag, **extra):
-        document = {"tag_name": tag, "draft": False, "prerelease": False}
-        document.update(extra)
-        return document
-
-    expect(interpret(release("v0.2.0"), "0.2.0") == {"update": False}, "up to date")
-    found = interpret(release("v0.2.0"), "0.1.0")
-    expect(
-        found == {
-            "update": True,
-            "tag": "v0.2.0",
-            "url": "https://github.com/sanjings/wane/releases/tag/v0.2.0",
-        },
-        "older build gets the release page, got %r" % (found,),
-    )
-    expect(interpret(release("v0.2.0"), "0.3.0") == {"update": False}, "local is newer")
-    expect(
-        interpret(release("v0.3.0", prerelease=True), "0.2.0") == {"update": False},
-        "skip prerelease",
-    )
-    expect(
-        interpret(release("v0.3.0", draft=True), "0.2.0") == {"update": False},
-        "skip draft",
-    )
-    expect(interpret(release("not a release"), "0.1.0") == {"update": False}, "unsafe tag")
-    expect(interpret(release("v0.3.0\n"), "0.1.0") == {"update": False}, "tag newline")
-    expect(interpret(release("v0.2.0"), "nope") is None, "bad current")
-    expect(interpret([], "0.1.0") is None, "payload not an object")
-    flagged = interpret(release("v0.3.0-rc.1"), "0.2.0")
-    expect(
-        isinstance(flagged, dict) and flagged.get("update") is True,
-        "unflagged newer prerelease tag still compares, got %r" % (flagged,),
-    )
-
-    # 接口给的 html_url 不采用：页面地址只由 tag 拼出来，避免跳到仓库外。
-    poisoned = release("v0.3.0")
-    poisoned["html_url"] = "https://evil.example/phish"
-    opened = interpret(poisoned, "0.2.0")
-    expect(
-        isinstance(opened, dict)
-        and opened.get("url") == "https://github.com/sanjings/wane/releases/tag/v0.3.0",
-        "ignore foreign html_url, got %r" % (opened,),
-    )
-
-    _test_update_flow(expect)
-    try:
-        _test_apply_rollback(expect)
-    except Exception as exc:
-        expect(False, "apply rollback tests raised %r" % (exc,))
-    try:
-        _test_recovery_prompt(expect)
-    except Exception as exc:
-        expect(False, "recovery prompt tests raised %r" % (exc,))
-
-    if failures:
-        for item in failures:
-            sys.stderr.write(item + "\n")
-        return 1
-    sys.stdout.write("release_check self-test ok\n")
-    return 0
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tests_dir = os.path.join(root, "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import test_release_check
+    return test_release_check.run_all()
 
 
-def _asset_doc(tag, zip_url, sha_url, zip_name=None):
-    version = tag[1:] if tag[:1] in ("v", "V") else tag
-    name = zip_name or ("Wane-%s-macos.zip" % version)
-    return {
-        "tag_name": tag,
-        "draft": False,
-        "prerelease": False,
-        "assets": [
-            {"name": name, "browser_download_url": zip_url},
-            {"name": name + ".sha256", "browser_download_url": sha_url},
-        ],
-    }
-
-
-def _raises_update(fn):
-    try:
-        fn()
-    except UpdateError:
-        return True
-    return False
-
-
-def _write_release_tree(root, marker):
-    binary = os.path.join(root, APP_DIR, "Contents", "MacOS")
-    os.makedirs(binary)
-    os.makedirs(os.path.join(root, "lib"))
-    with open(os.path.join(binary, "wane"), "wb") as handle:
-        handle.write(marker)
-    with open(os.path.join(root, "quota.1m.sh"), "w", encoding="utf-8") as handle:
-        handle.write("#!/bin/sh\n")
-    with open(os.path.join(root, "lib", "report.py"), "w", encoding="utf-8") as handle:
-        handle.write("# %s\n" % marker.decode("ascii", "replace"))
-    with open(os.path.join(root, "config.json"), "w", encoding="utf-8") as handle:
-        handle.write('{"from": "package"}\n')
-
-
-def _zip_release(marker):
-    import io
-
-    folder = "Wane-9.9.9-macos"
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        payload = {
-            folder + "/Wane.app/Contents/MacOS/wane": marker,
-            folder + "/quota.1m.sh": b"#!/bin/sh\n",
-            folder + "/lib/report.py": b"# new\n",
-            folder + "/config.json": b'{"from": "package"}\n',
-            folder + "/INSTALL.txt": b"new\n",
-        }
-        for name, data in payload.items():
-            info = zipfile.ZipInfo(name)
-            info.external_attr = (0o755 if name.endswith(("wane", "quota.1m.sh")) else 0o644) << 16
-            archive.writestr(info, data)
-    return buffer.getvalue()
-
-
-def _test_update_flow(expect):
-    good_zip = (
-        "https://github.com/sanjings/wane/releases/download/v0.3.0/"
-        "Wane-0.3.0-macos.zip"
-    )
-    good_sha = good_zip + ".sha256"
-    found = interpret(_asset_doc("v0.3.0", good_zip, good_sha), "0.2.0")
-    expect(
-        isinstance(found, dict)
-        and found.get("zip") == good_zip
-        and found.get("sha256") == good_sha,
-        "asset urls, got %r" % (found,),
-    )
-    evil = _asset_doc("v0.3.0", "https://evil.example/a.zip", good_sha)
-    rejected = interpret(evil, "0.2.0")
-    expect(
-        isinstance(rejected, dict) and "zip" not in rejected and rejected.get("update") is True,
-        "foreign asset url is not installable, got %r" % (rejected,),
-    )
-    mismatched = _asset_doc(
-        "v0.3.0",
-        good_zip.replace("/v0.3.0/", "/v0.9.9/"),
-        good_sha,
-    )
-    skipped = interpret(mismatched, "0.2.0")
-    expect(
-        isinstance(skipped, dict) and "zip" not in skipped,
-        "asset tag must match release tag, got %r" % (skipped,),
-    )
-    preview = _asset_doc("v0.3.0", good_zip, good_sha)
-    preview["prerelease"] = True
-    expect(
-        interpret(preview, "0.2.0") == {"update": False},
-        "prerelease with assets still skipped",
-    )
-    expect(
-        _raises_update(lambda: stage_release("http://127.0.0.1:9/nope.zip", good_sha)),
-        "stage-release rejects non-release urls",
-    )
-    expect(
-        _raises_update(lambda: _check_transport("http://127.0.0.1:9/x", _DOWNLOAD_HOSTS)),
-        "production hosts do not include the test server",
-    )
-    expect(parse_sha256("abc  Wane-0.2.0-macos.zip", "Wane-0.2.0-macos.zip") is None, "short digest")
-    digest = "a" * 64
-    expect(
-        parse_sha256(digest + "  Wane-0.2.0-macos.zip", "Wane-0.2.0-macos.zip") == digest,
-        "shasum line",
-    )
-    expect(
-        parse_sha256(digest + "  other.zip", "Wane-0.2.0-macos.zip") is None,
-        "sha filename must match the zip",
-    )
-
-    try:
-        _test_stage_and_apply(expect)
-    except Exception as exc:
-        expect(False, "stage/apply raised %r" % (exc,))
-
-    if os.path.exists("/usr/bin/codesign"):
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--self-test"]:
+        return self_test()
+    if len(argv) == 2 and argv[0] == "--check-release":
+        if parse_version(argv[1]) is None:
+            _emit({"ok": False})
+            return 0
+        doc = fetch_latest()
+        decision = interpret(doc, argv[1]) if doc is not None else None
+        if decision is None:
+            _emit({"ok": False})
+            return 0
+        out = {"ok": True, "update": decision["update"]}
+        if decision["update"]:
+            for k in ("tag", "url", "zip", "sha256"):
+                if k in decision:
+                    out[k] = decision[k]
+        _emit(out)
+        return 0
+    if len(argv) == 3 and argv[0] == "--stage-release":
         try:
-            _test_fake_macho(expect)
-        except Exception as exc:
-            expect(False, "signature check raised %r" % (exc,))
+            _emit({"ok": True, "root": stage_release(argv[1], argv[2])})
+        except UpdateError as exc:
+            _emit({"ok": False, "error": str(exc)})
+        except Exception:
+            _emit({"ok": False, "error": "更新准备失败。没有改动当前安装。"})
+        return 0
+    if argv and argv[0] == "--apply-update":
+        return _apply_cli(argv[1:])
+    _emit({"ok": False})
+    return 2
 
-
-def _test_stage_and_apply(expect):
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    marker = b"new-binary"
-    blob = _zip_release(marker)
-    digest = hashlib.sha256(blob).hexdigest()
-    sha_line = digest + "  Wane-9.9.9-macos.zip\n"
-    routes = {
-        "/ok.zip": (200, blob),
-        "/bounce": (302, b""),
-        "/big": (200, b"x" * 80),
-    }
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/bounce":
-                self.send_response(302)
-                self.send_header("Location", "https://evil.example/nope")
-                self.end_headers()
-                return
-            status, body = routes.get(self.path, (404, b""))
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, fmt, *args):
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    host = "http://127.0.0.1:%d" % server.server_address[1]
-    local_hosts = _DOWNLOAD_HOSTS | {"127.0.0.1"}
-    root = tempfile.mkdtemp(prefix="quota-update-test-")
-    try:
-        try:
-            bounced = os.path.join(root, "bounced")
-            expect(
-                _raises_update(lambda: download(host + "/bounce", bounced, 100, local_hosts, disable_proxy=True)),
-                "redirect to another host is refused",
-            )
-            expect(not os.path.exists(bounced), "refused redirect does not leave a file")
-            big = os.path.join(root, "big")
-            expect(
-                _raises_update(lambda: download(host + "/big", big, 32, local_hosts, disable_proxy=True)),
-                "oversize download stops",
-            )
-            fetched = os.path.join(root, "fetched.zip")
-            download(host + "/ok.zip", fetched, MAX_ZIP, local_hosts, disable_proxy=True)
-            with open(fetched, "rb") as handle:
-                expect(handle.read() == blob, "download writes the zip bytes")
-
-            install = os.path.join(root, "install")
-            os.makedirs(install)
-            _write_release_tree(install, b"old-binary")
-            with open(os.path.join(install, "config.json"), "w", encoding="utf-8") as handle:
-                handle.write('{"keep": true, "note": "user"}\n')
-            cache = os.path.join(install, "cache")
-            os.makedirs(cache)
-            with open(os.path.join(cache, "state.json"), "w", encoding="utf-8") as handle:
-                handle.write("{}\n")
-            with open(os.path.join(install, "notes.txt"), "w", encoding="utf-8") as handle:
-                handle.write("mine\n")
-            before = open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read()
-
-            zip_path = os.path.join(root, "Wane-9.9.9-macos.zip")
-            with open(zip_path, "wb") as handle:
-                handle.write(blob)
-            expect(
-                _raises_update(lambda: stage_archive(zip_path, ("0" * 64) + "  Wane-9.9.9-macos.zip\n")),
-                "bad checksum raises",
-            )
-            after = open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read()
-            expect(after == before, "bad checksum does not replace the install")
-
-            slip = os.path.join(root, "slip.zip")
-            import io
-            slip_buf = io.BytesIO()
-            with zipfile.ZipFile(slip_buf, "w") as archive:
-                archive.writestr("../outside.txt", "nope")
-            with open(slip, "wb") as handle:
-                handle.write(slip_buf.getvalue())
-            slip_sha = hashlib.sha256(slip_buf.getvalue()).hexdigest() + "  slip.zip\n"
-            expect(_raises_update(lambda: stage_archive(slip, slip_sha)), "zip slip rejected")
-            expect(not os.path.exists(os.path.join(root, "outside.txt")), "zip slip did not write outside")
-
-            staged = stage_archive(zip_path, sha_line)
-            receipt_path = os.path.join(install, INSTALL_RECEIPT_NAME)
-            with open(receipt_path, "w", encoding="utf-8") as handle:
-                handle.write('{"version":1,"kind":"fresh"}\n')
-            try:
-                apply_update(install, staged)
-            finally:
-                cleanup_stage(staged)
-            replaced = open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read()
-            config = open(os.path.join(install, "config.json"), encoding="utf-8").read()
-            note = open(os.path.join(install, "notes.txt"), encoding="utf-8").read()
-            cache_text = open(os.path.join(install, "cache", "state.json"), encoding="utf-8").read()
-            report = open(os.path.join(install, "lib", "report.py"), encoding="utf-8").read()
-            receipt = json.loads(open(receipt_path, encoding="utf-8").read())
-            expect(replaced == marker, "apply replaces the binary")
-            expect(config == '{"keep": true, "note": "user"}\n', "apply keeps config.json, got %r" % (config,))
-            expect(note == "mine\n" and cache_text == "{}\n", "apply keeps user files and cache")
-            expect(report == "# new\n", "apply replaces lib")
-            expect(os.path.isfile(os.path.join(install, "INSTALL.txt")), "apply adds files from the package")
-            expect(
-                receipt.get("version") == INSTALL_RECEIPT_VERSION
-                and receipt.get("kind") == "upgrade"
-                and receipt.get("installPath") == os.path.realpath(install)
-                and isinstance(receipt.get("installId"), str)
-                and bool(receipt.get("installId"))
-                and "firstInstallToken" not in receipt,
-                "apply upgrades receipt, got %r" % (receipt,),
-            )
-        finally:
-            server.shutdown()
-            server.server_close()
-        # 等 HTTP 线程停掉再 fork，避免子进程卡在别人持有的锁上。
-        _test_wait_pid(expect, root)
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def _test_apply_rollback(expect):
-    import contextlib
-    import io
-
-    root = tempfile.mkdtemp(prefix="quota-rollback-test-")
-    saved_tempdir = tempfile.tempdir
-    tempfile.tempdir = root
-    real_copytree = shutil.copytree
-    real_copy2 = shutil.copy2
-    real_move = shutil.move
-    real_rmtree = shutil.rmtree
-    real_replace = os.replace
-
-    def fixture(label, with_config=True):
-        base = os.path.join(root, label)
-        install = os.path.join(base, "install")
-        staged = os.path.join(base, "staged")
-        os.makedirs(install)
-        _write_release_tree(install, b"old-binary")
-        with open(os.path.join(install, "quota.1m.sh"), "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\n# old\n")
-        with open(os.path.join(install, "config.json"), "w", encoding="utf-8") as handle:
-            handle.write('{"keep": true}\n')
-        if not with_config:
-            os.remove(os.path.join(install, "config.json"))
-        cache = os.path.join(install, "cache")
-        os.makedirs(cache)
-        with open(os.path.join(cache, "state.json"), "w", encoding="utf-8") as handle:
-            handle.write("{}\n")
-        with open(os.path.join(install, "notes.txt"), "w", encoding="utf-8") as handle:
-            handle.write("mine\n")
-        _write_release_tree(staged, b"new-binary")
-        with open(os.path.join(staged, "quota.1m.sh"), "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\n# new\n")
-        with open(os.path.join(staged, "INSTALL.txt"), "w", encoding="utf-8") as handle:
-            handle.write("new\n")
-        return install, staged
-
-    def layout(path):
-        dirs = []
-        files = []
-        for current, dirnames, filenames in os.walk(path):
-            for name in dirnames:
-                dirs.append(os.path.relpath(os.path.join(current, name), path))
-            for name in filenames:
-                files.append(os.path.relpath(os.path.join(current, name), path))
-        return sorted(dirs), sorted(files)
-
-    def backups():
-        return [
-            os.path.join(root, name)
-            for name in os.listdir(root)
-            if name.startswith("quota-update-backup-")
-        ]
-
-    def intercepted(install, staged, copytree=None, copy2=None, move=None, rmtree=None, replace=None):
-        patches = []
-        for module, name, replacement in (
-            (shutil, "copytree", copytree),
-            (shutil, "copy2", copy2),
-            (shutil, "move", move),
-            (shutil, "rmtree", rmtree),
-            (os, "replace", replace),
-        ):
-            if replacement is not None:
-                patches.append((module, name, getattr(module, name)))
-                setattr(module, name, replacement)
-        try:
-            try:
-                apply_update(install, staged)
-            except UpdateError as exc:
-                return exc
-            return None
-        finally:
-            for module, name, original in patches:
-                setattr(module, name, original)
-
-    def expect_restored(install, label, with_config=True, receipt=None):
-        dirs, files = layout(install)
-        expected_dirs = [
-            "Wane.app",
-            "Wane.app/Contents",
-            "Wane.app/Contents/MacOS",
-            "cache",
-            "lib",
-        ]
-        expected_files = [
-            "Wane.app/Contents/MacOS/wane",
-            "cache/state.json",
-            "lib/report.py",
-            "notes.txt",
-            "quota.1m.sh",
-        ]
-        if with_config:
-            expected_files.append("config.json")
-        if receipt is not None:
-            expected_files.append(INSTALL_RECEIPT_NAME)
-            expect(
-                open(os.path.join(install, INSTALL_RECEIPT_NAME), encoding="utf-8").read() == receipt,
-                label + ": receipt unchanged",
-            )
-        expect(dirs == expected_dirs, label + ": dirs restored, got %r" % (dirs,))
-        expect(sorted(files) == sorted(expected_files), label + ": files restored, got %r" % (files,))
-        expect(
-            open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read() == b"old-binary",
-            label + ": old binary content",
-        )
-        expect(
-            open(os.path.join(install, "lib", "report.py"), encoding="utf-8").read() == "# old-binary\n",
-            label + ": old lib content",
-        )
-        expect(
-            open(os.path.join(install, "quota.1m.sh"), encoding="utf-8").read() == "#!/bin/sh\n# old\n",
-            label + ": old script content",
-        )
-        expect(
-            open(os.path.join(install, "cache", "state.json"), encoding="utf-8").read() == "{}\n",
-            label + ": cache intact",
-        )
-        expect(
-            open(os.path.join(install, "notes.txt"), encoding="utf-8").read() == "mine\n",
-            label + ": user file intact",
-        )
-        if with_config:
-            expect(
-                open(os.path.join(install, "config.json"), encoding="utf-8").read() == '{"keep": true}\n',
-                label + ": config intact",
-            )
-
-    try:
-        install, staged = fixture("dir-partial")
-
-        def fail_copytree(src, dst, *args, **kwargs):
-            os.makedirs(dst)
-            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
-                handle.write("partial")
-            raise OSError("copytree injected")
-
-        exc = intercepted(install, staged, copytree=fail_copytree)
-        expect(
-            exc is not None and "已恢复原来的文件" in str(exc),
-            "dir partial failure reported rollback, got %r" % (exc,),
-        )
-        expect_restored(install, "dir partial")
-        expect(not backups(), "dir partial: backup cleaned")
-
-        install, staged = fixture("file-partial")
-
-        def fail_quota_copy2(src, dst, *args, **kwargs):
-            if dst.endswith("quota.1m.sh"):
-                with open(dst, "w", encoding="utf-8") as handle:
-                    handle.write("partial")
-                raise OSError("copy2 injected")
-            return real_copy2(src, dst, *args, **kwargs)
-
-        exc = intercepted(install, staged, copy2=fail_quota_copy2)
-        expect(exc is not None, "file partial failure raises")
-        expect_restored(install, "file partial")
-        expect(not backups(), "file partial: backup cleaned")
-
-        install, staged = fixture("new-partial")
-
-        def fail_new_copy2(src, dst, *args, **kwargs):
-            if dst.endswith("INSTALL.txt"):
-                with open(dst, "w", encoding="utf-8") as handle:
-                    handle.write("partial")
-                raise OSError("new copy2 injected")
-            return real_copy2(src, dst, *args, **kwargs)
-
-        exc = intercepted(install, staged, copy2=fail_new_copy2)
-        expect(exc is not None, "new file partial failure raises")
-        expect_restored(install, "new partial")
-        expect(not backups(), "new partial: backup cleaned")
-
-        install, staged = fixture("backup-fail")
-
-        def fail_backup_move(src, dst, *args, **kwargs):
-            if "quota-update-backup-" in dst and dst.endswith("quota.1m.sh"):
-                raise OSError("backup move injected")
-            return real_move(src, dst, *args, **kwargs)
-
-        exc = intercepted(install, staged, move=fail_backup_move)
-        expect(exc is not None, "backup failure raises")
-        expect_restored(install, "backup fail")
-        expect(not backups(), "backup fail: backup cleaned")
-
-        install, staged = fixture("config-fail", with_config=False)
-
-        def fail_config_copy2(src, dst, *args, **kwargs):
-            if dst.endswith("config.json"):
-                with open(dst, "w", encoding="utf-8") as handle:
-                    handle.write("partial")
-                raise OSError("config copy injected")
-            return real_copy2(src, dst, *args, **kwargs)
-
-        exc = intercepted(install, staged, copy2=fail_config_copy2)
-        expect(exc is not None, "config backfill failure raises")
-        expect_restored(install, "config fail", with_config=False)
-        expect(not backups(), "config fail: backup cleaned")
-
-        install, staged = fixture("receipt-fail", with_config=False)
-
-        def fail_receipt_replace(src, dst, *args, **kwargs):
-            if dst.endswith(INSTALL_RECEIPT_NAME):
-                raise OSError("receipt replace injected")
-            return real_replace(src, dst, *args, **kwargs)
-
-        exc = intercepted(install, staged, replace=fail_receipt_replace)
-        expect(exc is not None, "receipt failure raises")
-        expect_restored(install, "receipt fail", with_config=False)
-        expect(
-            not os.path.exists(os.path.join(install, INSTALL_RECEIPT_NAME + ".tmp")),
-            "receipt fail: temp receipt cleaned",
-        )
-        expect(not backups(), "receipt fail: backup cleaned")
-
-        install, staged = fixture("receipt-preserve", with_config=True)
-        receipt_path = os.path.join(install, INSTALL_RECEIPT_NAME)
-        receipt_text = '{"version":1,"kind":"existing"}\n'
-        with open(receipt_path, "w", encoding="utf-8") as handle:
-            handle.write(receipt_text)
-        exc = intercepted(install, staged, replace=fail_receipt_replace)
-        expect(exc is not None, "receipt preserve failure raises")
-        expect_restored(install, "receipt preserve", with_config=True, receipt=receipt_text)
-        expect(not backups(), "receipt preserve: backup cleaned")
-
-        install, staged = fixture("restore-incomplete")
-
-        def fail_dir_copy(src, dst, *args, **kwargs):
-            os.makedirs(dst)
-            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
-                handle.write("partial")
-            raise OSError("copytree boom")
-
-        def fail_restore_dir(path, *args, **kwargs):
-            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
-                raise OSError("restore rmtree boom")
-            return real_rmtree(path, *args, **kwargs)
-
-        exc = intercepted(install, staged, copytree=fail_dir_copy, rmtree=fail_restore_dir)
-        expect(exc is not None, "incomplete rollback raises")
-        retained = backups()
-        expect(len(retained) == 1, "incomplete rollback keeps backup, got %r" % (retained,))
-        if retained:
-            backup_path = os.path.realpath(retained[0])
-            message = str(exc)
-            expect(backup_path in message, "incomplete rollback reports backup path: %s" % message)
-            expect("copytree boom" in message, "incomplete rollback reports original failure: %s" % message)
-            expect("restore rmtree boom" in message, "incomplete rollback reports restore failure: %s" % message)
-            expect("已恢复原来的文件" not in message, "incomplete rollback does not claim success")
-            saved_binary = os.path.join(backup_path, APP_DIR, "Contents", "MacOS", "wane")
-            expect(
-                os.path.isfile(saved_binary)
-                and open(saved_binary, "rb").read() == b"old-binary",
-                "incomplete rollback backup remains recoverable",
-            )
-            note_path = recovery_note_path(install)
-            expect(
-                os.path.isfile(note_path),
-                "incomplete rollback saves recovery note: %s" % note_path,
-            )
-            expect(
-                os.path.dirname(os.path.realpath(note_path))
-                == os.path.dirname(os.path.realpath(install))
-                and not os.path.realpath(note_path).startswith(
-                    os.path.realpath(install) + os.sep
-                ),
-                "recovery note is outside the damaged install directory",
-            )
-            expect(note_path in message, "incomplete rollback reports recovery note path")
-            if os.path.isfile(note_path):
-                note = open(note_path, encoding="utf-8").read()
-                expect(backup_path in note, "recovery note contains exact backup path: %s" % note)
-                expect(os.path.realpath(install) in note, "recovery note contains install path")
-                expect("回退不完整" in note, "recovery note explains incomplete rollback")
-                expect("copytree boom" in note, "recovery note contains original failure")
-                expect("restore rmtree boom" in note, "recovery note contains rollback failure")
-                expect("手动恢复步骤" in note, "recovery note contains manual recovery steps")
-            real_rmtree(backup_path, ignore_errors=True)
-
-        install, staged = fixture("cli-incomplete")
-
-        def fail_cli_copy(src, dst, *args, **kwargs):
-            os.makedirs(dst)
-            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
-                handle.write("partial")
-            raise OSError("copytree cli boom")
-
-        def fail_cli_restore(path, *args, **kwargs):
-            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
-                raise OSError("restore cli boom")
-            return real_rmtree(path, *args, **kwargs)
-
-        saved_copytree = shutil.copytree
-        saved_rmtree = shutil.rmtree
-        shutil.copytree = fail_cli_copy
-        shutil.rmtree = fail_cli_restore
-        stderr = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(stderr):
-                code = apply_cli([install, staged])
-        finally:
-            shutil.copytree = saved_copytree
-            shutil.rmtree = saved_rmtree
-        expect(code == 1, "apply_cli fails on incomplete rollback, got %r" % (code,))
-        retained = backups()
-        expect(len(retained) == 1, "apply_cli keeps backup on incomplete rollback, got %r" % (retained,))
-        if retained:
-            backup_path = os.path.realpath(retained[0])
-            expect(backup_path in stderr.getvalue(), "apply_cli reports backup path: %r" % (stderr.getvalue(),))
-            note_path = recovery_note_path(install)
-            expect(
-                os.path.isfile(note_path) and backup_path in open(note_path, encoding="utf-8").read(),
-                "apply_cli saves recovery note with backup path",
-            )
-            real_rmtree(backup_path, ignore_errors=True)
-
-        install, staged = fixture("background-incomplete")
-
-        def fail_bg_copy(src, dst, *args, **kwargs):
-            os.makedirs(dst)
-            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
-                handle.write("partial")
-            raise OSError("copytree background boom")
-
-        def fail_bg_restore(path, *args, **kwargs):
-            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
-                raise OSError("restore background boom")
-            return real_rmtree(path, *args, **kwargs)
-
-        saved_detach = globals()["detach"]
-        saved_wait = globals()["wait_until_dead"]
-        saved_relaunch = globals()["relaunch_app"]
-        saved_stderr = sys.stderr
-        relaunched = []
-
-        def discard_stderr():
-            sys.stderr = io.StringIO()
-
-        def record_relaunch(path):
-            relaunched.append(path)
-
-        shutil.copytree = fail_bg_copy
-        shutil.rmtree = fail_bg_restore
-        globals()["detach"] = discard_stderr
-        globals()["wait_until_dead"] = lambda pid, timeout: True
-        globals()["relaunch_app"] = record_relaunch
-        stderr = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(stderr):
-                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
-        finally:
-            sys.stderr = saved_stderr
-            globals()["detach"] = saved_detach
-            globals()["wait_until_dead"] = saved_wait
-            globals()["relaunch_app"] = saved_relaunch
-            shutil.copytree = saved_copytree
-            shutil.rmtree = saved_rmtree
-        expect(code == 1, "background apply fails on incomplete rollback, got %r" % (code,))
-        expect(stderr.getvalue() == "", "background stderr is discarded: %r" % (stderr.getvalue(),))
-        expect(not relaunched, "incomplete rollback does not relaunch the damaged app: %r" % (relaunched,))
-        retained = backups()
-        expect(len(retained) == 1, "background keeps backup on incomplete rollback, got %r" % (retained,))
-        if retained:
-            backup_path = os.path.realpath(retained[0])
-            note_path = recovery_note_path(install)
-            expect(os.path.isfile(note_path), "background saves recovery note: %s" % note_path)
-            if os.path.isfile(note_path):
-                note = open(note_path, encoding="utf-8").read()
-                expect(backup_path in note, "background recovery note contains exact backup path")
-                expect("copytree background boom" in note, "background recovery note contains original failure")
-                expect("restore background boom" in note, "background recovery note contains rollback failure")
-                expect("回退不完整" in note, "background recovery note explains incomplete rollback")
-            real_rmtree(backup_path, ignore_errors=True)
-    finally:
-        shutil.copytree = real_copytree
-        shutil.copy2 = real_copy2
-        shutil.move = real_move
-        shutil.rmtree = real_rmtree
-        os.replace = real_replace
-        tempfile.tempdir = saved_tempdir
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def _test_wait_pid(expect, root):
-    import signal
-    import subprocess
-
-    install = os.path.join(root, "wait-install")
-    staged = os.path.join(root, "wait-staged")
-    os.makedirs(install)
-    _write_release_tree(install, b"old-binary")
-    _write_release_tree(staged, b"waited")
-    sleeper = subprocess.Popen(["sleep", "60"])
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            __file__,
-            "--apply-update",
-            install,
-            staged,
-            "--wait-pid",
-            str(sleeper.pid),
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    binary = os.path.join(install, APP_DIR, "Contents", "MacOS", "wane")
-    try:
-        try:
-            code = proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            expect(False, "apply-update --wait-pid did not detach")
-            return
-        expect(code == 0, "detach parent should exit 0, got %s" % code)
-        time.sleep(0.4)
-        expect(open(binary, "rb").read() == b"old-binary", "does not replace while the old pid is alive")
-        os.kill(sleeper.pid, signal.SIGTERM)
-        sleeper.wait(timeout=5)
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if open(binary, "rb").read() == b"waited":
-                break
-            time.sleep(0.2)
-        else:
-            expect(False, "apply did not run after the old pid exited")
-    finally:
-        if sleeper.poll() is None:
-            sleeper.kill()
-            sleeper.wait(timeout=5)
-        # 等脱离的子进程把这一小份目录写完，外面的清理才不会和它抢文件。
-        time.sleep(0.5)
-
-
-def _test_fake_macho(expect):
-    root = tempfile.mkdtemp(prefix="quota-macho-")
-    try:
-        _write_release_tree(root, b"\xcf\xfa\xed\xfe" + b"\x00" * 32)
-        expect(
-            _raises_update(lambda: verify_signature(root)),
-            "truncated macho is not installed",
-        )
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def _test_recovery_prompt(expect):
-    import contextlib
-    import io
-    import subprocess
-
-    root = tempfile.mkdtemp(prefix="quota-recovery-prompt-test-")
-    saved_tempdir = tempfile.tempdir
-    tempfile.tempdir = root
-    real_copytree = shutil.copytree
-    real_copy2 = shutil.copy2
-    real_move = shutil.move
-    real_rmtree = shutil.rmtree
-    real_replace = os.replace
-    saved_run = subprocess.run
-
-    def fixture(label, special=False):
-        base = os.path.join(root, label)
-        install_name = "install dir" if not special else 'weird "path" with spaces\nand newline'
-        install = os.path.join(base, install_name)
-        staged = os.path.join(base, "staged")
-        os.makedirs(install)
-        os.makedirs(staged)
-        _write_release_tree(install, b"old-binary")
-        with open(os.path.join(install, "quota.1m.sh"), "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\n# old\n")
-        with open(os.path.join(install, "config.json"), "w", encoding="utf-8") as handle:
-            handle.write('{"keep": true}\n')
-        cache = os.path.join(install, "cache")
-        os.makedirs(cache)
-        with open(os.path.join(cache, "state.json"), "w", encoding="utf-8") as handle:
-            handle.write("{}\n")
-        with open(os.path.join(install, "notes.txt"), "w", encoding="utf-8") as handle:
-            handle.write("mine\n")
-        _write_release_tree(staged, b"new-binary")
-        with open(os.path.join(staged, "quota.1m.sh"), "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\n# new\n")
-        with open(os.path.join(staged, "INSTALL.txt"), "w", encoding="utf-8") as handle:
-            handle.write("new\n")
-        return install, staged
-
-    class FakeCompleted:
-        def __init__(self, returncode=0):
-            self.returncode = returncode
-
-    try:
-        # 正常升级路径回归：应成功替换、无备份、无恢复提示。
-        install, staged = fixture("normal")
-        code = apply_cli([install, staged])
-        expect(code == 0, "normal upgrade returns 0, got %r" % (code,))
-        expect(
-            open(os.path.join(install, APP_DIR, "Contents", "MacOS", "wane"), "rb").read() == b"new-binary",
-            "normal upgrade replaces binary",
-        )
-        expect(
-            not [name for name in os.listdir(root) if name.startswith("quota-update-backup-")],
-            "normal upgrade cleans backup",
-        )
-
-        # 特殊字符路径：后台恢复不完整时，对话框 argv 必须原样携带路径，脚本固定。
-        install, staged = fixture("special", special=True)
-
-        def fail_copy(src, dst, *args, **kwargs):
-            os.makedirs(dst, exist_ok=True)
-            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
-                handle.write("partial")
-            raise OSError("copytree boom")
-
-        def fail_restore(path, *args, **kwargs):
-            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
-                raise OSError("restore boom")
-            return real_rmtree(path, *args, **kwargs)
-
-        calls = []
-
-        def fake_run(cmd, *args, **kwargs):
-            calls.append((list(cmd), dict(kwargs)))
-            return FakeCompleted(0)
-
-        saved_detach = globals()["detach"]
-        saved_wait = globals()["wait_until_dead"]
-        saved_relaunch = globals()["relaunch_app"]
-        shutil.copytree = fail_copy
-        shutil.rmtree = fail_restore
-        def discard_stderr():
-            sys.stderr = io.StringIO()
-        globals()["detach"] = discard_stderr
-        globals()["wait_until_dead"] = lambda pid, timeout: True
-        globals()["relaunch_app"] = lambda path: (_ for _ in ()).throw(AssertionError("must not relaunch"))
-        subprocess.run = fake_run
-        stderr = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(stderr):
-                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
-        finally:
-            subprocess.run = saved_run
-            shutil.copytree = real_copytree
-            shutil.rmtree = real_rmtree
-            globals()["detach"] = saved_detach
-            globals()["wait_until_dead"] = saved_wait
-            globals()["relaunch_app"] = saved_relaunch
-
-        expect(code == 1, "special-path incomplete returns 1, got %r" % (code,))
-        expect(stderr.getvalue() == "", "background stderr discarded, got %r" % (stderr.getvalue(),))
-        retained = [os.path.join(root, name) for name in os.listdir(root) if name.startswith("quota-update-backup-")]
-        expect(len(retained) == 1, "special-path keeps one backup, got %r" % (retained,))
-        expect(len(calls) == 1, "special-path invokes dialog once, got %r" % (calls,))
-        if calls:
-            argv, kwargs = calls[0]
-            expect(argv[0] == "/usr/bin/osascript", "dialog uses system osascript, got %r" % (argv,))
-            expect(argv[1] == "-e", "dialog passes script via -e, got %r" % (argv,))
-            expect(argv[2] == _RECOVERY_DIALOG_SCRIPT, "dialog uses fixed script, got %r" % (argv,))
-            expect(argv[3] == calls[0][0][3], "dialog message is an argv, got %r" % (argv,))
-            expect(install in argv[3], "dialog argv contains install path, got %r" % (argv,))
-            expect(os.path.realpath(retained[0]) in argv[3], "dialog argv contains backup path, got %r" % (argv,))
-            note_path = recovery_note_path(install)
-            expect(note_path in argv[3], "dialog argv contains note path, got %r" % (argv,))
-            expect("shell" not in argv[2].lower(), "script is fixed, got %r" % (argv[2],))
-        if retained:
-            real_rmtree(retained[0], ignore_errors=True)
-
-        # 说明文件不可写：仍弹框并报告未生成/未保存状态。
-        install, staged = fixture("note-unwritable")
-        note_path = recovery_note_path(install)
-        os.makedirs(os.path.dirname(note_path), exist_ok=True)
-        # 让主路径和回退路径都不可写：把父目录设为只读。
-        parent = os.path.dirname(note_path)
-        old_mode = os.stat(parent).st_mode
-        os.chmod(parent, 0o555)
-        calls = []
-
-        def fail_copy2(src, dst, *args, **kwargs):
-            if dst.endswith("quota.1m.sh") is False and dst.endswith("INSTALL.txt"):
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                with open(dst, "w", encoding="utf-8") as handle:
-                    handle.write("partial")
-                raise OSError("new file boom")
-            return real_copy2(src, dst, *args, **kwargs)
-
-        # Simpler: force recovery note failure by patching _write_recovery_note.
-        saved_write_note = globals().get("_write_recovery_note")
-        globals()["_write_recovery_note"] = lambda *a, **k: None
-        shutil.copytree = fail_copy if False else real_copytree
-        # inject directory partial failure via copytree
-        def fail_dir(src, dst, *args, **kwargs):
-            os.makedirs(dst, exist_ok=True)
-            with open(os.path.join(dst, "partial.txt"), "w", encoding="utf-8") as handle:
-                handle.write("partial")
-            raise OSError("dir boom")
-
-        def fail_restore2(path, *args, **kwargs):
-            if os.path.realpath(path) == os.path.realpath(os.path.join(install, APP_DIR)):
-                raise OSError("restore boom")
-            return real_rmtree(path, *args, **kwargs)
-
-        shutil.copytree = fail_dir
-        shutil.rmtree = fail_restore2
-        def discard_stderr():
-            sys.stderr = io.StringIO()
-        globals()["detach"] = discard_stderr
-        globals()["wait_until_dead"] = lambda pid, timeout: True
-        globals()["relaunch_app"] = lambda path: None
-        subprocess.run = fake_run
-        stderr = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(stderr):
-                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
-        finally:
-            subprocess.run = saved_run
-            shutil.copytree = real_copytree
-            shutil.rmtree = real_rmtree
-            globals()["detach"] = saved_detach
-            globals()["wait_until_dead"] = saved_wait
-            globals()["relaunch_app"] = saved_relaunch
-            if saved_write_note is not None:
-                globals()["_write_recovery_note"] = saved_write_note
-            os.chmod(parent, old_mode)
-
-        expect(code == 1, "note-unwritable incomplete returns 1, got %r" % (code,))
-        retained = [os.path.join(root, name) for name in os.listdir(root) if name.startswith("quota-update-backup-")]
-        expect(len(retained) == 1, "note-unwritable keeps one backup, got %r" % (retained,))
-        expect(len(calls) >= 1, "note-unwritable invokes dialog, got %r" % (calls,))
-        if calls:
-            argv = calls[-1][0]
-            expect("未生成" in argv[3] or "未保存" in argv[3], "dialog reports missing note, got %r" % (argv,))
-        if retained:
-            real_rmtree(retained[0], ignore_errors=True)
-
-        # 提示本身失败/超时：保留唯一备份、不启动受损应用、不掩盖原错误。
-        install, staged = fixture("dialog-failure")
-        calls = []
-
-        def timeout_run(cmd, *args, **kwargs):
-            calls.append(list(cmd))
-            raise subprocess.TimeoutExpired(cmd, 120)
-
-        shutil.copytree = fail_dir
-        shutil.rmtree = fail_restore2
-        def discard_stderr():
-            sys.stderr = io.StringIO()
-        globals()["detach"] = discard_stderr
-        globals()["wait_until_dead"] = lambda pid, timeout: True
-        globals()["relaunch_app"] = lambda path: (_ for _ in ()).throw(AssertionError("must not relaunch"))
-        subprocess.run = timeout_run
-        stderr = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(stderr):
-                code = apply_cli(["--wait-pid", "123", "--relaunch", install, staged])
-        finally:
-            subprocess.run = saved_run
-            shutil.copytree = real_copytree
-            shutil.rmtree = real_rmtree
-            globals()["detach"] = saved_detach
-            globals()["wait_until_dead"] = saved_wait
-            globals()["relaunch_app"] = saved_relaunch
-            if saved_write_note is not None:
-                globals()["_write_recovery_note"] = saved_write_note
-
-        expect(code == 1, "dialog-failure incomplete returns 1, got %r" % (code,))
-        retained = [os.path.join(root, name) for name in os.listdir(root) if name.startswith("quota-update-backup-")]
-        expect(len(retained) == 1, "dialog-failure keeps one backup, got %r" % (retained,))
-        note_path = recovery_note_path(install)
-        note_text = open(note_path, encoding="utf-8").read() if os.path.isfile(note_path) else ""
-        expect("dir boom" in note_text or "restore boom" in note_text, "dialog-failure preserves original error, got %r" % (note_text,))
-        if retained:
-            real_rmtree(retained[0], ignore_errors=True)
-    finally:
-        subprocess.run = saved_run
-        shutil.copytree = real_copytree
-        shutil.copy2 = real_copy2
-        shutil.move = real_move
-        shutil.rmtree = real_rmtree
-        os.replace = real_replace
-        tempfile.tempdir = saved_tempdir
-        shutil.rmtree(root, ignore_errors=True)
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

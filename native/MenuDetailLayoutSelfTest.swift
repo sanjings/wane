@@ -162,5 +162,25 @@ struct MenuDetailLayoutSelfTestMain {
                            "\(tone) \(dark ? "深色" : "亮色") 填充对底轨对比度不足：\(fillRatio)")
             }
         }
+
+        // 属性测试：fillWidth 严格落在 [0, w]，正用量至少保留圆头且不溢出。
+        var rng: UInt64 = 0x2026_1226
+        func nextDouble(_ lo: Double, _ hi: Double) -> Double {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            let u = Double(rng >> 11) / Double(1 << 53)
+            return lo + u * (hi - lo)
+        }
+        for _ in 0..<200 {
+            let w = nextDouble(-20, 300)
+            let p = nextDouble(-50, 150)
+            let f = MenuDetailLayout.fraction(p)
+            try expect(f >= 0 && f <= 1, "fraction 越界: \(f)")
+            let fw = MenuDetailLayout.fillWidth(meterWidth: w, fraction: f)
+            if w <= 0 || f <= 0 {
+                try expect(fw == 0, "空轨或非正宽度应返回 0")
+            } else {
+                try expect(fw >= min(w, MenuDetailLayout.barHeight) && fw <= w, "fillWidth 越界: \(fw) / \(w)")
+            }
+        }
     }
 }

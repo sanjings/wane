@@ -188,7 +188,8 @@ extension OnboardingGuide {
     }
 
     private static func expectEnvironmentChecks() throws {
-        let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let tempBase = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
+        let root = URL(fileURLWithPath: tempBase, isDirectory: true)
             .appendingPathComponent("wane-onboarding-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
