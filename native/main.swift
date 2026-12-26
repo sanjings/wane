@@ -394,7 +394,7 @@ private struct SessionGate {
     var allowed: Bool { onConsole && !locked && !asleep }
 
     mutating func observe(_ session: [String: Any]?) {
-        onConsole = (session?["kCGSessionOnConsoleKey"] as? Bool) == true
+        onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) == true
         // Unlocked console sessions normally omit the screen-lock key.
         locked = (session?["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
@@ -1077,12 +1077,18 @@ do {
     var gate = SessionGate()
     gate.observe(nil)
     precondition(!gate.allowed)
-    gate.observe(["kCGSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true])
+    // Independent fixture from CGSession.h, not the SDK symbol's spelling.
+    let unlocked = ["kCGSSessionOnConsoleKey": true]
+    gate.observe(unlocked)
+    precondition(gate.allowed)
+    gate.observe(["kCGSSessionOnConsoleKey": false])
+    precondition(!gate.allowed)
+    gate.observe(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true])
     precondition(!gate.allowed)
     gate.asleep = true
     gate.asleep = false
     precondition(!gate.allowed)
-    gate.observe(["kCGSessionOnConsoleKey": true])
+    gate.observe(unlocked)
     precondition(gate.allowed)
     gate.asleep = true
     precondition(!gate.allowed)
