@@ -388,6 +388,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private let fetchProcessLock = NSLock()
     private var activeFetchProcess: Process?
     private var isTerminating = false
+    private var isLocked = false
+    private var isAsleep = false
+    private var lockStateKnown = true
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
     private var isInstallingUpdate = false
@@ -413,6 +416,13 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         releaseTimer = Timer(timeInterval: releaseCheckInterval, repeats: true) { [weak self] _ in self?.checkForRelease() }
         RunLoop.main.add(releaseTimer!, forMode: .common)
 
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLocked), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenUnlocked), name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(appearanceChanged),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
@@ -433,12 +443,31 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let payload { apply(payload) }
     }
 
+    private var queryAllowed: Bool {
+        return lockStateKnown && !isLocked && !isAsleep
+    }
+
+    @objc private func screenLocked() { isLocked = true; lockStateKnown = true }
+    @objc private func screenUnlocked() {
+        let wasLocked = isLocked
+        isLocked = false; lockStateKnown = true
+        if wasLocked { refresh() }
+    }
+    @objc private func systemWillSleep() { isAsleep = true }
+    @objc private func systemDidWake() { isAsleep = false; if !isLocked { refresh() } }
+    @objc private func sessionResigned() { isLocked = true; lockStateKnown = true }
+    @objc private func sessionActive() {
+        isLocked = false; lockStateKnown = true
+        refresh()
+    }
+
     // MARK: 数据刷新
 
     @objc func refresh() { refresh(manual: false) }
     @objc private func manualRefresh() { refresh(manual: true) }
 
     private func refresh(manual: Bool) {
+        guard queryAllowed else { return }
         guard !isFetching else { return }
         isFetching = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -458,6 +487,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     private func runScript(manual: Bool = false) -> Payload? {
+        guard queryAllowed else { return nil }
         // 优先走常驻 worker（~1ms 热路径，带 45s 超时且可被 shutdown() 即刻中断），失败回退一次性脚本。
         let cmd = Data("{\"cmd\":\"refresh\",\"manual\":\(manual ? "true" : "false")}".utf8)
         if let data = worker.request(cmd, timeout: 45),

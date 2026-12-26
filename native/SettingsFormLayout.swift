@@ -260,7 +260,7 @@ enum SettingsFormLayout {
             title: "高级",
             advanced: true,
             rows: [.advancedHint, .deepseekService, .claudeService, .commandcodeService,
-                   .cacheFetch, .cacheLocal, .configPath]),
+                   .cacheFetch, .configPath]),
     ]
 
     enum SaveAction: Equatable {

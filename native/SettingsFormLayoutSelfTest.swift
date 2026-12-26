@@ -102,7 +102,7 @@ extension SettingsFormLayout {
             where !primaryRows.contains(row) || advancedRows.contains(row) {
             throw SettingsFormLayoutTestFailure(description: "常用开关或阈值不在首屏：\(row)")
         }
-        for row in [Row.deepseekService, .claudeService, .commandcodeService, .cacheFetch, .cacheLocal, .configPath]
+        for row in [Row.deepseekService, .claudeService, .commandcodeService, .cacheFetch, .configPath]
             where primaryRows.contains(row) || !advancedRows.contains(row) {
             throw SettingsFormLayoutTestFailure(description: "钥匙串、缓存或配置路径不应出现在首屏：\(row)")
         }
@@ -154,7 +154,6 @@ extension SettingsFormLayout {
             || fieldLabel(for: .claudeService) != "Claude 钥匙串服务名"
             || fieldLabel(for: .commandcodeService) != "Command Code 钥匙串服务名"
             || fieldLabel(for: .cacheFetch) != "网络缓存（秒）"
-            || fieldLabel(for: .cacheLocal) != "本地缓存（秒）"
             || fieldLabel(for: .configPath) != "配置文件" {
             throw SettingsFormLayoutTestFailure(description: "高级区字段名称不对")
         }
