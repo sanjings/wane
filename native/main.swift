@@ -1,122 +1,274 @@
-// wane — macOS 菜单栏原生组件
-//
-// 定位：**纯渲染层**。所有数据来自同项目的 Python 取数脚本
-//       (`quota.1m.sh --json`)。
-// 取数逻辑、阈值规则、降级策略仍集中在 Python 侧，
-// 因此调整这些内容不需要重新编译本程序。
-// 越线后发不发系统通知也由 Python 决定（lib/notify.py）。
-// 这里只负责弹出通知和处理系统权限。通知失败不影响取数。
-//
-// 菜单栏标题使用 QuotaBarView 自绘的两行布局（标签行 + 数值行）。
-//
-// 配色约定：菜单栏一律系统文字色（深色菜单栏下呈白色）。
-// 下拉详情的标题、主数字、次要说明和细进度轨见 MenuDetailLayout。
+// wane — macOS 菜单栏原生组件（通过常驻 ReportWorker 与 lib/report.py 通信，断线自动回退一次性脚本）。
 
 import Cocoa
+import Darwin
 
-// MARK: - 配置
+// MARK: - 脚本定位与常量
 
-/// 定位 quota.1m.sh。从可执行文件向上逐级查找，命中即停：
-/// - 源码树：`<仓库>/native/Wane.app`，脚本在仓库根
-/// - Release zip：解压目录里 `.app` 与 `quota.1m.sh` 同级
-/// 都找不到时回退到环境变量 WANE_HOME，再不行则交给 PATH。
 private func locateScriptPath() -> String {
     if let execURL = Bundle.main.executableURL {
-        var directory = execURL
-        // 第一次去掉可执行文件名，之后是 MacOS/、Contents/、.app/、再往上。
-        // 8 级盖住「native/ + 仓库根」，并给解压目录外面多留几层。
+        var dir = execURL
         for _ in 0..<8 {
-            directory.deleteLastPathComponent()
-            let candidate = directory.appendingPathComponent("quota.1m.sh").path
-            if FileManager.default.fileExists(atPath: candidate) {
-                return candidate
-            }
+            dir.deleteLastPathComponent()
+            let candidate = dir.appendingPathComponent("quota.1m.sh").path
+            if FileManager.default.fileExists(atPath: candidate) { return candidate }
         }
     }
     if let env = ProcessInfo.processInfo.environment["WANE_HOME"] {
         let candidate = (env as NSString).appendingPathComponent("quota.1m.sh")
-        if FileManager.default.fileExists(atPath: candidate) {
-            return candidate
-        }
+        if FileManager.default.fileExists(atPath: candidate) { return candidate }
     }
-    return "quota.1m.sh" // 兜底：PATH 查找
+    return "quota.1m.sh"
 }
+
 private let scriptPath = locateScriptPath()
-// App 统一 60s 调一次脚本；真正按 provider 分频在 Python 侧完成：
-// 网络类（Cursor/DeepSeek/Claude/Command Code）靠 300s 缓存挡住不重复发请求，
-// 本地类（ChatGPT 扫 Codex 会话文件）20s TTL 必然过期、每次重读，成本≈0。
-// Antigravity 走 fetch 档：每 5 分钟跑一次官方 `agy --print /usage`。
 private let refreshSeconds: TimeInterval = 60
-// 登录项会挂一整天。版本检查和 60 秒的额度刷新不是一条路径。
 private let releaseCheckInterval: TimeInterval = 6 * 60 * 60
 
-// MARK: - 数据结构（对应 Python 端 build_payload）
+// MARK: - 常驻 Python Worker 客户端（消灭每 60s 的进程启停与脚本重解析开销）
 
-private struct ColumnPayload: Decodable {
-    let label: String
-    let value: String
-    // color 字段刻意不解析：菜单栏统一用系统文字色，预警色只在下拉菜单出现
+/// 可中断、带超时且抗 SIGPIPE 的常驻 NDJSON Worker 客户端。
+/// 锁分离设计：requestLock 串行化请求帧；stateLock 仅做微秒级状态切换，
+/// shutdown() 通过 self-pipe + terminate() 在 <1ms 内打断阻塞读，绝不等待慢请求。
+private final class ReportWorker {
+    private let script: String
+    private let requestLock = NSLock()
+    private let stateLock = NSLock()
+    private var process: Process?
+    private var inPipe: Pipe?
+    private var outPipe: Pipe?
+    private var buffer = Data()
+    private var terminated = false
+    private var cancelReadFD: Int32 = -1
+    private var cancelWriteFD: Int32 = -1
+
+    init(scriptPath: String) {
+        self.script = scriptPath
+        ProcessRunner.ensureSigpipeIgnored()
+        var fds: [Int32] = [-1, -1]
+        if Darwin.pipe(&fds) == 0 {
+            cancelReadFD = fds[0]
+            cancelWriteFD = fds[1]
+            _ = fcntl(cancelReadFD, F_SETFL, O_NONBLOCK)
+            _ = fcntl(cancelWriteFD, F_SETFL, O_NONBLOCK)
+        }
+    }
+
+    deinit {
+        shutdown()
+        if cancelReadFD >= 0 { Darwin.close(cancelReadFD) }
+        if cancelWriteFD >= 0 { Darwin.close(cancelWriteFD) }
+    }
+
+    private var lastTimedOut = false
+
+    /// 发送一行 JSON 并等待单行响应；超时或 shutdown() 时立即返回 nil。
+    func request(_ jsonLine: Data, timeout: TimeInterval = 45) -> Data? {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        lastTimedOut = false
+        return performLocked(jsonLine, timeout: timeout)
+    }
+
+    var didTimeOut: Bool {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        return lastTimedOut
+    }
+
+    /// 非阻塞抢锁版本：若主刷新正在占用 worker，立即返回 nil 由调用方回退，避免队头阻塞。
+    func tryRequest(_ jsonLine: Data, timeout: TimeInterval = 8) -> Data? {
+        guard requestLock.try() else { return nil }
+        defer { requestLock.unlock() }
+        return performLocked(jsonLine, timeout: timeout)
+    }
+
+    /// 立即中断正在进行的读写并终止子进程，不等待 requestLock。
+    func shutdown() {
+        stateLock.lock()
+        terminated = true
+        let proc = process
+        process = nil
+        let wfd = cancelWriteFD
+        stateLock.unlock()
+        if wfd >= 0 {
+            var byte: UInt8 = 1
+            _ = Darwin.write(wfd, &byte, 1)
+        }
+        if let proc, proc.isRunning { proc.terminate() }
+    }
+
+    var isTerminated: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return terminated
+    }
+
+    private func performLocked(_ jsonLine: Data, timeout: TimeInterval) -> Data? {
+        let deadline = Date().addingTimeInterval(timeout)
+        var frame = jsonLine
+        if frame.last != 0x0A { frame.append(0x0A) }
+
+        for attempt in 0..<2 {
+            guard !isTerminated else { return nil }
+            guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
+                return nil
+            }
+            guard writeAll(fd: inH.fileDescriptor, data: frame) else {
+                stopIOLocked()
+                continue
+            }
+            switch readLineLocked(fd: outH.fileDescriptor, deadline: deadline) {
+            case .line(let data):
+                return data
+            case .eof:
+                stopIOLocked()
+                if attempt == 0 && !isTerminated && Date() < deadline { continue }
+                return nil
+            case .timeout:
+                lastTimedOut = true
+                stopIOLocked()
+                return nil
+            case .cancelled:
+                stopIOLocked()
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private func ensureRunningLocked() -> Bool {
+        stateLock.lock()
+        let running = (process?.isRunning == true) && !terminated
+        stateLock.unlock()
+        if running && inPipe != nil && outPipe != nil { return true }
+
+        stopIOLocked()
+        guard !isTerminated else { return false }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: script)
+        p.arguments = ["--worker"]
+        let newIn = Pipe(), newOut = Pipe()
+        p.standardInput = newIn
+        p.standardOutput = newOut
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+
+        stateLock.lock()
+        if terminated {
+            stateLock.unlock()
+            if p.isRunning { p.terminate() }
+            return false
+        }
+        process = p
+        stateLock.unlock()
+
+        inPipe = newIn
+        outPipe = newOut
+        buffer.removeAll(keepingCapacity: true)
+        return true
+    }
+
+    private enum ReadOutcome { case line(Data), eof, timeout, cancelled }
+
+    private func readLineLocked(fd: Int32, deadline: Date) -> ReadOutcome {
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while true {
+            if let nl = buffer.firstIndex(of: 0x0A) {
+                let line = Data(buffer[..<nl])
+                buffer.removeSubrange(...nl)
+                return .line(line)
+            }
+            if isTerminated { return .cancelled }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { return .timeout }
+            let waitMs = Int32(min(max(1, ceil(remaining * 1000)), Double(Int32.max)))
+
+            var fds: [pollfd] = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+            if cancelReadFD >= 0 {
+                fds.append(pollfd(fd: cancelReadFD, events: Int16(POLLIN), revents: 0))
+            }
+            let ready = fds.withUnsafeMutableBufferPointer { buf in
+                Darwin.poll(buf.baseAddress, nfds_t(buf.count), waitMs)
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return .eof
+            }
+            if ready == 0 { return .timeout }
+            if fds.count > 1 && (fds[1].revents & Int16(POLLIN)) != 0 { return .cancelled }
+            if isTerminated { return .cancelled }
+
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                buffer.append(contentsOf: chunk[..<n])
+            } else if n == 0 {
+                return .eof
+            } else if errno == EINTR {
+                continue
+            } else {
+                return .eof
+            }
+        }
+    }
+
+    private func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                if isTerminated { return false }
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private func stopIOLocked() {
+        if let inH = inPipe?.fileHandleForWriting { try? inH.close() }
+        if let outH = outPipe?.fileHandleForReading { try? outH.close() }
+        inPipe = nil
+        outPipe = nil
+        buffer.removeAll(keepingCapacity: false)
+        stateLock.lock()
+        let proc = process
+        process = nil
+        stateLock.unlock()
+        if let proc, proc.isRunning { proc.terminate() }
+    }
 }
 
+// MARK: - Payload 数据结构
+
+private struct ColumnPayload: Decodable { let label: String; let value: String }
+
 private struct SegmentEntry: Decodable {
-    let text: String
-    let color: String?
-    /// title / label / secondary / ok / warn / danger。优先于 color。
-    let tone: String?
-    /// "semibold" 时这一段用半粗，用来把标题和主数字跟说明分开。
-    let emphasis: String?
-    /// 百分比用等宽数字，刷新时个位不会左右跳。
-    let tabular: Bool?
+    let text: String; let color: String?; let tone: String?; let emphasis: String?; let tabular: Bool?
 }
 
 private struct MenuEntry: Decodable {
-    let kind: String
-    let title: String?
-    let color: String?
-    let mono: Bool?
-    let size: Int?
-    let href: String?
-    /// 应用内动作名（如 configure-cursor-token）。由 buildMenu 映射到选择器，
-    /// 与 href（打开链接）/ refresh（重取数据）并列，见下。
-    let action: String?
-    /// 动作的附加参数：DeepSeek / Claude 的 Keychain 服务名
-    /// （对应 config.json 里各自的 keychainService，改配置无需重编译）
-    let service: String?
-    /// 「去设置…」对应的数据源 key（codex / claude / agy / cursor / deepseek / commandcode）
-    let source: String?
-    let refresh: Bool?
-    /// tab 停靠位（pt）：title 里的 \t 会吸附到这些位置，用于菜单多列对齐。
-    /// 空格补齐对 CJK 无效（苹方回退宽度 ≠ 2×等宽 ASCII），tab 是系统级对齐。
-    let tabs: [Double]?
-    /// 右对齐 tab 停靠位（pt）：\t 后的文字以此位置为右缘（百分比列）。
-    let tabsRight: [Double]?
-    /// 分段着色：一行内不同片段用不同颜色（如「Cursor Pro  91.7%」）。
-    /// 存在时优先于 title/color。
-    let segments: [SegmentEntry]?
-    /// 整行的 tone / 层级。片段自己有 tone 时以片段为准。
-    let tone: String?
-    /// title / metric / note。决定缺省字号和标题是否半粗。
-    let style: String?
-    /// 0...100。没有这个字段时不画进度轨。
-    let progress: Double?
-    /// 进度轨宽度（pt）。配合 progress 使用。
-    let meter: Double?
+    let kind: String; let title: String?; let color: String?; let mono: Bool?; let size: Int?
+    let href: String?; let action: String?; let service: String?; let source: String?; let refresh: Bool?
+    let tabs: [Double]?; let tabsRight: [Double]?; let segments: [SegmentEntry]?
+    let tone: String?; let style: String?; let progress: Double?; let meter: Double?
 }
 
-private struct CredentialEntry: Decodable {
-    let status: String
-    let service: String
-}
+private struct CredentialEntry: Decodable { let status: String; let service: String }
 
 private struct Payload: Decodable {
     let stale: Bool
     let columns: [ColumnPayload]
     let menu: [MenuEntry]
-    /// 这一轮已经越过阈值的项。解析失败当成没有，菜单栏照常画。
     let alerts: [QuotaAlert]
-    /// 设置里的总开关。旧脚本没这个字段时按打开处理。
     let notificationsEnabled: Bool
-    /// 各数据源显式凭据状态（claude / cursor / deepseek / commandcode），不依赖菜单详情开关。
     let credentials: [String: CredentialEntry]?
 
     private enum CodingKeys: String, CodingKey {
@@ -124,45 +276,27 @@ private struct Payload: Decodable {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        stale = try container.decode(Bool.self, forKey: .stale)
-        columns = try container.decode([ColumnPayload].self, forKey: .columns)
-        menu = try container.decode([MenuEntry].self, forKey: .menu)
-        if let decoded = try? container.decode([QuotaAlert].self, forKey: .alerts) {
-            alerts = decoded
-        } else {
-            alerts = []
-        }
-        if let enabled = try? container.decode(Bool.self, forKey: .notificationsEnabled) {
-            notificationsEnabled = enabled
-        } else {
-            notificationsEnabled = true
-        }
-        credentials = try? container.decodeIfPresent([String: CredentialEntry].self, forKey: .credentials)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stale = try c.decode(Bool.self, forKey: .stale)
+        columns = try c.decode([ColumnPayload].self, forKey: .columns)
+        menu = try c.decode([MenuEntry].self, forKey: .menu)
+        alerts = (try? c.decode([QuotaAlert].self, forKey: .alerts)) ?? []
+        notificationsEnabled = (try? c.decode(Bool.self, forKey: .notificationsEnabled)) ?? true
+        credentials = try? c.decodeIfPresent([String: CredentialEntry].self, forKey: .credentials)
     }
 }
 
-// MARK: - 颜色工具
-
-private func parseHex(_ hex: String?) -> NSColor? {
-    guard let hex, hex.hasPrefix("#"), hex.count == 7 else { return nil }
-    var value: UInt64 = 0
-    guard Scanner(string: String(hex.dropFirst())).scanHexInt64(&value) else { return nil }
-    return NSColor(
-        srgbRed: CGFloat((value >> 16) & 0xFF) / 255.0,
-        green: CGFloat((value >> 8) & 0xFF) / 255.0,
-        blue: CGFloat(value & 0xFF) / 255.0,
-        alpha: 1.0)
-}
+// MARK: - 颜色、字体与菜单行自绘视图
 
 private var isDarkAppearance: Bool {
     NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
 }
 
-/// 旧数据里的十六进制色。详情现在走 tone，这里只留给还带 color 的行。
-private func adapt(_ color: NSColor) -> NSColor {
-    guard isDarkAppearance else { return color }
-    return color.blended(withFraction: 0.32, of: .white) ?? color
+private func parseHex(_ hex: String?) -> NSColor? {
+    guard let hex, hex.hasPrefix("#"), hex.count == 7 else { return nil }
+    var v: UInt64 = 0
+    guard Scanner(string: String(hex.dropFirst())).scanHexInt64(&v) else { return nil }
+    return NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
 }
 
 private func menuNSColor(_ rgb: MenuRGB) -> NSColor {
@@ -170,68 +304,35 @@ private func menuNSColor(_ rgb: MenuRGB) -> NSColor {
 }
 
 private func menuColor(tone: String?, hex: String?) -> NSColor? {
-    if let tone, let rgb = MenuDetailLayout.textColor(tone: tone, dark: isDarkAppearance) {
-        return menuNSColor(rgb)
-    }
-    if let parsed = parseHex(hex) {
-        return adapt(parsed)
-    }
-    return nil
+    if let tone, let rgb = MenuDetailLayout.textColor(tone: tone, dark: isDarkAppearance) { return menuNSColor(rgb) }
+    guard let parsed = parseHex(hex) else { return nil }
+    return isDarkAppearance ? (parsed.blended(withFraction: 0.32, of: .white) ?? parsed) : parsed
 }
 
 private func menuFont(entry: MenuEntry, segment: SegmentEntry?) -> NSFont {
-    let fallback = entry.style == "note" ? 12 : 13
-    let points = CGFloat(entry.size ?? fallback)
-    let semibold: Bool
-    if let emphasis = segment?.emphasis {
-        semibold = emphasis == "semibold"
-    } else {
-        semibold = segment == nil && entry.style == "title"
-    }
+    let pts = CGFloat(entry.size ?? (entry.style == "note" ? 12 : 13))
+    let semibold = (segment?.emphasis.map { $0 == "semibold" }) ?? (segment == nil && entry.style == "title")
     let weight: NSFont.Weight = semibold ? .semibold : .regular
-    if entry.mono == true {
-        return .monospacedSystemFont(ofSize: points, weight: weight)
-    }
-    if segment?.tabular == true {
-        return .monospacedDigitSystemFont(ofSize: points, weight: weight)
-    }
-    return .systemFont(ofSize: points, weight: weight)
+    if entry.mono == true { return .monospacedSystemFont(ofSize: pts, weight: weight) }
+    if segment?.tabular == true { return .monospacedDigitSystemFont(ofSize: pts, weight: weight) }
+    return .systemFont(ofSize: pts, weight: weight)
 }
 
 private func meterTone(of entry: MenuEntry) -> String {
-    if let segments = entry.segments {
-        for segment in segments.reversed() {
-            if let tone = segment.tone, MenuDetailLayout.textColor(tone: tone, dark: false) != nil,
-               tone == "ok" || tone == "warn" || tone == "danger" {
-                return tone
-            }
-        }
-    }
-    if let tone = entry.tone, tone == "ok" || tone == "warn" || tone == "danger" {
-        return tone
-    }
+    let valid: Set<String> = ["ok", "warn", "danger"]
+    if let t = entry.segments?.reversed().compactMap(\.tone).first(where: { valid.contains($0) }) { return t }
+    if let t = entry.tone, valid.contains(t) { return t }
     return "ok"
 }
 
-// MARK: - 菜单信息行自绘视图
-
-/// 信息行的文字起点要和系统菜单项对齐。像素实测：标准项文字原点比
-/// 自绘视图原点靠左 3.5pt，20 - 3.5 = 16.5。tab 停靠位按这个原点调校。
 private enum MenuRowMetrics {
     static let leadingInset: CGFloat = 16.5
-    /// 额度行名称的 tab，与 report.py 的 LABEL_TAB 相同。
-    /// 进度轨右缘留白要和「5小时额度」这一列的左缘相同，不是数据源标题。
-    static let rowIndent: CGFloat = 15
-    static let trailingInset: CGFloat = leadingInset + rowIndent
+    static let trailingInset: CGFloat = 31.5
     static let verticalPadding: CGFloat = 6
 
     static func frame(for content: NSAttributedString, minimumTextWidth: CGFloat) -> NSRect {
         let size = content.size()
-        return NSRect(
-            x: 0,
-            y: 0,
-            width: max(ceil(size.width), minimumTextWidth) + leadingInset + trailingInset,
-            height: ceil(size.height) + verticalPadding)
+        return NSRect(x: 0, y: 0, width: max(ceil(size.width), minimumTextWidth) + leadingInset + trailingInset, height: ceil(size.height) + verticalPadding)
     }
 
     static func draw(_ content: NSAttributedString, in bounds: NSRect) {
@@ -240,79 +341,36 @@ private enum MenuRowMetrics {
     }
 }
 
-/// 信息行不能点。自绘之后仍要把点击交回菜单，否则菜单不会像普通项那样收起。
-private class MenuInfoRowView: NSView {
+private final class MenuInfoRowView: NSView {
+    private let content: NSAttributedString
+    private let meter: (fraction: CGFloat, width: CGFloat, origin: CGFloat, fill: NSColor, track: NSColor)?
+
+    init(content: NSAttributedString, minimumTextWidth: CGFloat = 0,
+         meter: (fraction: CGFloat, width: CGFloat, origin: CGFloat, fill: NSColor, track: NSColor)? = nil) {
+        self.content = content
+        self.meter = meter
+        super.init(frame: .zero)
+        let minW = meter.map { $0.origin + $0.width } ?? minimumTextWidth
+        frame = MenuRowMetrics.frame(for: content, minimumTextWidth: minW)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
     override var isFlipped: Bool { true }
-
-    override func mouseUp(with event: NSEvent) {
-        enclosingMenuItem?.menu?.cancelTracking()
-    }
-}
-
-/// 禁用菜单项会把 attributedTitle 的显式色往白里掺。不能点击的信息行
-/// 改用本视图自绘，标题和次要说明才不会发灰。行高只跟文字走，不跟进度轨走。
-private final class MenuRowView: MenuInfoRowView {
-    private let content: NSAttributedString
-
-    init(content: NSAttributedString, minimumTextWidth: CGFloat = 0) {
-        self.content = content
-        super.init(frame: .zero)
-        frame = MenuRowMetrics.frame(for: content, minimumTextWidth: minimumTextWidth)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
+    override func mouseUp(with event: NSEvent) { enclosingMenuItem?.menu?.cancelTracking() }
 
     override func draw(_ dirtyRect: NSRect) {
         MenuRowMetrics.draw(content, in: bounds)
-    }
-}
-
-/// 细进度轨。高度与 MenuRowView 相同，关掉进度条时换回 MenuRowView，行高不变。
-/// 只用于不能点的用量行。刷新、配置、充值仍是系统菜单项。
-private final class MenuMeterRowView: MenuInfoRowView {
-    private let content: NSAttributedString
-    private let fraction: CGFloat
-    private let meterWidth: CGFloat
-    private let meterOrigin: CGFloat
-    private let fill: NSColor
-    private let track: NSColor
-
-    init(content: NSAttributedString, fraction: Double, meterWidth: CGFloat,
-         meterOrigin: CGFloat, fill: NSColor, track: NSColor) {
-        self.content = content
-        self.fraction = CGFloat(fraction)
-        self.meterWidth = meterWidth
-        self.meterOrigin = meterOrigin
-        self.fill = fill
-        self.track = track
-        super.init(frame: .zero)
-        frame = MenuRowMetrics.frame(
-            for: content,
-            minimumTextWidth: meterOrigin + meterWidth)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func draw(_ dirtyRect: NSRect) {
-        MenuRowMetrics.draw(content, in: bounds)
-        let barHeight = CGFloat(MenuDetailLayout.barHeight)
-        let trackRect = NSRect(
-            x: MenuRowMetrics.leadingInset + meterOrigin,
-            y: (bounds.height - barHeight) / 2,
-            width: meterWidth,
-            height: barHeight)
-        track.setFill()
-        NSBezierPath(roundedRect: trackRect, xRadius: barHeight / 2, yRadius: barHeight / 2).fill()
-        let fillWidth = CGFloat(MenuDetailLayout.fillWidth(
-            meterWidth: Double(meterWidth),
-            fraction: Double(fraction)))
-        if fillWidth > 0 {
-            fill.setFill()
-            let fillRect = NSRect(x: trackRect.minX, y: trackRect.minY,
-                                  width: min(meterWidth, fillWidth), height: barHeight)
-            NSBezierPath(roundedRect: fillRect, xRadius: barHeight / 2, yRadius: barHeight / 2).fill()
+        guard let m = meter else { return }
+        let barH = CGFloat(MenuDetailLayout.barHeight)
+        let trackRect = NSRect(x: MenuRowMetrics.leadingInset + m.origin, y: (bounds.height - barH) / 2, width: m.width, height: barH)
+        m.track.setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: barH / 2, yRadius: barH / 2).fill()
+        let fillW = CGFloat(MenuDetailLayout.fillWidth(meterWidth: Double(m.width), fraction: Double(m.fraction)))
+        if fillW > 0 {
+            m.fill.setFill()
+            NSBezierPath(roundedRect: NSRect(x: trackRect.minX, y: trackRect.minY, width: min(m.width, fillW), height: barH), xRadius: barH / 2, yRadius: barH / 2).fill()
         }
     }
 }
@@ -320,95 +378,55 @@ private final class MenuMeterRowView: MenuInfoRowView {
 // MARK: - 应用主体
 
 final class QuotaBarApp: NSObject, NSApplicationDelegate {
-
     private var statusItem: NSStatusItem!
     private let barView = QuotaBarView()
+    private let worker = ReportWorker(scriptPath: scriptPath)
     private var timer: Timer?
+    private var releaseTimer: Timer?
     private var payload: Payload?
     private var isFetching = false
     private let fetchProcessLock = NSLock()
     private var activeFetchProcess: Process?
     private var isTerminating = false
-    /// 比当前构建新的正式 Release。没有，或这次没问成，就是 nil。
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
     private var isInstallingUpdate = false
     private var releaseCompletions: [(ReleaseCheckOutcome) -> Void] = []
-    private var releaseTimer: Timer?
-    /// 配置弹窗里的输入框（「从剪贴板填入」按钮需要引用它）
     private weak var tokenField: NSSecureTextField?
-    /// 开机自启控制器与最近一次启动判定展示数据；供后续设置/引导 UI 接入。
     private var autoStartController: AutoStartController?
-    private var autoStartPresentation: AutoStartPresentation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            // 初始铺满按钮；入窗后 QuotaBarView.syncFrameToWindow 会把视图
-            // 扩到整个状态栏项窗口（窗口是新菜单栏高度，按钮仅 22pt）。
-            // 点击由视图转发（视图盖住按钮后按钮收不到点击）
             barView.frame = button.bounds
             button.addSubview(barView)
             barView.onClick = { [weak self] in self?.handleClick() }
         }
-
         setContent(.placeholder("额度 --"))
         QuotaNotifier.install()
         refresh()
 
-        let timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in self?.refresh() }
+        RunLoop.main.add(timer!, forMode: .common)
 
-        // 额度刷新已经在上面启动。版本检查失败只是菜单里不出现那一行。
         checkForRelease()
-        let releaseTimer = Timer(timeInterval: releaseCheckInterval, repeats: true) { [weak self] _ in
-            self?.checkForRelease()
-        }
-        RunLoop.main.add(releaseTimer, forMode: .common)
-        self.releaseTimer = releaseTimer
+        releaseTimer = Timer(timeInterval: releaseCheckInterval, repeats: true) { [weak self] _ in self?.checkForRelease() }
+        RunLoop.main.add(releaseTimer!, forMode: .common)
 
-        // 系统外观切换时重绘（否则深色模式下颜色不会跟着变）
         DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(appearanceChanged),
-            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
-            object: nil)
+            self, selector: #selector(appearanceChanged),
+            name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
 
-        // 开机自启判定延后到启动事件结束后执行，不阻塞菜单与取数。
         DispatchQueue.main.async { [weak self] in
-            self?.evaluateAutoStartOnLaunch()
+            _ = self?.autoStartControllerForUI().runLaunchCheck()
         }
     }
 
-    /// 启动时只判定并记录开机自启状态，不改变菜单、取数或首次引导。
-    private func evaluateAutoStartOnLaunch() {
-        let controller = autoStartControllerForUI()
-        autoStartPresentation = controller.runLaunchCheck().presentation
-    }
-
-    private func makeAutoStartController() -> AutoStartController {
-        let evidenceSource: AutoStartEvidenceSource
-        if let configPath = ConfigStore.configPath(besideScript: scriptPath),
-           let fileSource = FileAutoStartEvidenceSource(configPath: configPath) {
-            evidenceSource = fileSource
-        } else {
-            evidenceSource = MissingAutoStartEvidenceSource()
-        }
-        return AutoStartController(
-            service: AutoStartServiceFactory.make(),
-            store: AutoStartStore(),
-            evidenceSource: evidenceSource)
-    }
-
-    /// 设置窗打开时如果启动判定尚未完成，按同样方式建立控制器；只读展示，不改状态。
     private func autoStartControllerForUI() -> AutoStartController {
-        if let autoStartController { return autoStartController }
-        let controller = makeAutoStartController()
-        autoStartController = controller
-        return controller
+        if let existing = autoStartController { return existing }
+        let ctrl = AutoStartController(service: AutoStartServiceFactory.make(), store: AutoStartStore())
+        autoStartController = ctrl
+        return ctrl
     }
 
     @objc private func appearanceChanged() {
@@ -417,18 +435,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     // MARK: 数据刷新
 
-    @objc func refresh() {
-        refresh(manual: false)
-    }
-
-    @objc private func manualRefresh() {
-        refresh(manual: true)
-    }
+    @objc func refresh() { refresh(manual: false) }
+    @objc private func manualRefresh() { refresh(manual: true) }
 
     private func refresh(manual: Bool) {
         guard !isFetching else { return }
         isFetching = true
-
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let result = self.runScript(manual: manual)
@@ -439,73 +451,64 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                     self.payload = result
                     self.apply(result)
                 } else {
-                    self.setError()
+                    self.setContent(.error("额度 !"))
                 }
             }
         }
     }
 
     private func runScript(manual: Bool = false) -> Payload? {
+        // 优先走常驻 worker（~1ms 热路径，带 45s 超时且可被 shutdown() 即刻中断），失败回退一次性脚本。
+        let cmd = Data("{\"cmd\":\"refresh\",\"manual\":\(manual ? "true" : "false")}".utf8)
+        if let data = worker.request(cmd, timeout: 45),
+           let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+            return decoded
+        }
+        if worker.isTerminated || worker.didTimeOut { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: scriptPath)
         process.arguments = manual ? ["--json", "--manual"] : ["--json"]
         process.standardInput = FileHandle.nullDevice
-
         let out = Pipe()
         process.standardOutput = out
-        process.standardError = Pipe()
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
+        process.standardError = FileHandle.nullDevice
 
         fetchProcessLock.lock()
         if isTerminating {
             fetchProcessLock.unlock()
-            if process.isRunning {
-                process.terminate()
-            }
+            return nil
+        }
+        do { try process.run() } catch {
+            fetchProcessLock.unlock()
             return nil
         }
         activeFetchProcess = process
         fetchProcessLock.unlock()
         defer {
             fetchProcessLock.lock()
-            if activeFetchProcess === process {
-                activeFetchProcess = nil
-            }
+            if activeFetchProcess === process { activeFetchProcess = nil }
             fetchProcessLock.unlock()
         }
-
-        // 先读满再等待退出，避免大输出把管道缓冲写满造成死锁
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-
         guard process.terminationStatus == 0 else { return nil }
         return try? JSONDecoder().decode(Payload.self, from: data)
     }
 
-    /// 退出时终止当前抓取的脚本进程，避免留下 Wane 拉起的 python3 子进程。
     func applicationWillTerminate(_ notification: Notification) {
         fetchProcessLock.lock()
         isTerminating = true
-        let process = activeFetchProcess
+        let proc = activeFetchProcess
         activeFetchProcess = nil
         fetchProcessLock.unlock()
-        if let process, process.isRunning {
-            process.terminate()
-        }
+        worker.shutdown()
+        if let proc, proc.isRunning { proc.terminate() }
     }
 
-    // MARK: 版本提示（与额度刷新无关）
+    // MARK: 版本检查与更新
 
-    /// 问 GitHub 有没有更新的正式 Release。不碰 isFetching / payload。
     private func checkForRelease(completion: ((ReleaseCheckOutcome) -> Void)? = nil) {
-        if let completion {
-            releaseCompletions.append(completion)
-        }
+        if let completion { releaseCompletions.append(completion) }
         guard !isCheckingRelease else { return }
         guard let current = ReleaseCheck.currentMarketingVersion() else {
             finishReleaseCheck(.failed)
@@ -515,37 +518,28 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         let script = scriptPath
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let outcome = ReleaseCheck.run(scriptPath: script, current: current)
-            DispatchQueue.main.async {
-                self?.finishReleaseCheck(outcome)
-            }
+            DispatchQueue.main.async { self?.finishReleaseCheck(outcome) }
         }
     }
 
     private func finishReleaseCheck(_ outcome: ReleaseCheckOutcome) {
         isCheckingRelease = false
         switch outcome {
-        case .update(let notice):
-            updateNotice = notice
-        case .upToDate:
-            updateNotice = nil
-        case .failed:
-            break
+        case .update(let notice): updateNotice = notice
+        case .upToDate: updateNotice = nil
+        case .failed: break
         }
         let waiting = releaseCompletions
         releaseCompletions = []
-        for completion in waiting {
-            completion(outcome)
-        }
+        waiting.forEach { $0(outcome) }
     }
 
     private func autoUpdateEnabled() -> Bool {
         guard let path = ConfigStore.configPath(besideScript: scriptPath),
-              let root = try? ConfigStore.load(from: path)
-        else { return false }
+              let root = try? ConfigStore.load(from: path) else { return false }
         return ConfigStore.Form.read(from: root).autoUpdate
     }
 
-    /// 插在下拉菜单顶部。关闭自动安装时只打开 Release 页。
     private func addReleaseNotice(to menu: NSMenu) {
         guard let notice = updateNotice else { return }
         let item: NSMenuItem
@@ -553,37 +547,29 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             item = NSMenuItem(title: "正在准备更新…", action: nil, keyEquivalent: "")
             item.isEnabled = false
         } else if autoUpdateEnabled(), notice.zip != nil, notice.sha256 != nil {
-            item = NSMenuItem(
-                title: "发现新版本 \(notice.tag) · 立即更新",
-                action: #selector(installUpdate),
-                keyEquivalent: "")
+            item = NSMenuItem(title: "发现新版本 \(notice.tag) · 立即更新", action: #selector(installUpdate), keyEquivalent: "")
             item.target = self
-            item.isEnabled = true
         } else {
-            item = NSMenuItem(
-                title: "发现新版本 \(notice.tag) · 打开 Release",
-                action: #selector(openLink(_:)),
-                keyEquivalent: "")
+            item = NSMenuItem(title: "发现新版本 \(notice.tag) · 打开 Release", action: #selector(openLink(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = notice.url
-            item.isEnabled = true
         }
         menu.insertItem(item, at: 0)
-        // 额度菜单各段前面已经有分隔线，这里不再叠一条。
-        if menu.items.count > 1 && !menu.items[1].isSeparatorItem {
-            menu.insertItem(.separator(), at: 1)
-        }
+        if menu.items.count > 1 && !menu.items[1].isSeparatorItem { menu.insertItem(.separator(), at: 1) }
     }
 
-    /// 下载并校验。确认之后才退出并替换。不碰 isFetching / payload。
     @objc private func installUpdate() {
-        guard !isInstallingUpdate else { return }
-        guard let notice = updateNotice, let zip = notice.zip, let sha = notice.sha256 else { return }
-        guard let install = packagedInstallDirectory() else {
-            offerReleasePage(
-                "无法自动安装",
-                "这一份不是 Release 解压目录（Wane.app 与 quota.1m.sh 不在同一层）。没有替换任何文件。",
-                url: notice.url)
+        guard !isInstallingUpdate, let notice = updateNotice, let zip = notice.zip, let sha = notice.sha256 else { return }
+        let installDir = Bundle.main.bundleURL.deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: installDir.appendingPathComponent("quota.1m.sh").path) else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法自动安装"
+            alert.informativeText = "这一份不是 Release 解压目录（Wane.app 与 quota.1m.sh 不在同一层）。没有替换任何文件。"
+            alert.addButton(withTitle: "打开 Release")
+            alert.addButton(withTitle: "取消")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(notice.url) }
             return
         }
         setInstallingUpdate(true)
@@ -597,7 +583,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                     self.setInstallingUpdate(false)
                     self.showMessage("更新失败", message + "\n额度显示不受影响。", style: .warning)
                 case .ready(let root):
-                    self.confirmInstall(notice, staged: root, install: install)
+                    self.confirmInstall(notice, staged: root, install: installDir)
                 }
             }
         }
@@ -615,236 +601,121 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "立即安装")
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn else {
+        guard alert.runModal() == .alertFirstButtonReturn else {
             setInstallingUpdate(false)
             discardStage(staged)
             return
         }
-        guard beginSwap(install: install, staged: staged) else {
+        let args = ["--apply-update", install.path, staged.path, "--wait-pid", String(ProcessInfo.processInfo.processIdentifier), "--relaunch"]
+        guard let out = ProcessRunner.run(executable: scriptPath, arguments: args, timeout: 15), out.status == 0 else {
             setInstallingUpdate(false)
             discardStage(staged)
             showMessage("无法开始安装", "没有退出，也没有改动当前安装。\n额度显示不受影响。", style: .warning)
             return
         }
-        // 成功开始替换后保持更新中状态直到进程退出；避免退出过程中重新允许退出/重复安装。
+        // 成功开始替换后保持更新中状态直到进程退出，避免重复退出或重入安装。
         NSApp.terminate(nil)
-    }
-
-    /// 等当前进程退出后再替换，避免换到一半。失败时返回 false，调用方不退出。
-    private func beginSwap(install: URL, staged: URL) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: scriptPath)
-        process.arguments = [
-            "--apply-update",
-            install.path,
-            staged.path,
-            "--wait-pid",
-            String(ProcessInfo.processInfo.processIdentifier),
-            "--relaunch",
-        ]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
-    }
-
-    private func packagedInstallDirectory() -> URL? {
-        let install = Bundle.main.bundleURL.deletingLastPathComponent()
-        let script = install.appendingPathComponent("quota.1m.sh").path
-        guard FileManager.default.fileExists(atPath: script) else { return nil }
-        return install
     }
 
     private func discardStage(_ root: URL) {
         let parent = root.deletingLastPathComponent()
-        guard parent.lastPathComponent.hasPrefix("quota-staged-") else { return }
-        try? FileManager.default.removeItem(at: parent)
+        if parent.lastPathComponent.hasPrefix("quota-staged-") { try? FileManager.default.removeItem(at: parent) }
     }
 
-    private func offerReleasePage(_ title: String, _ body: String, url: URL) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = title
-        alert.informativeText = body
-        alert.addButton(withTitle: "打开 Release")
-        alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        NSWorkspace.shared.open(url)
-    }
+    // MARK: 设置与下拉菜单
 
-    /// 用量面板跟随设置里保存的数据源顺序。该子菜单没有 Antigravity。
     private func usagePanelOrder() -> [SettingsFormLayout.SourceID] {
         guard let path = ConfigStore.configPath(besideScript: scriptPath),
-              let root = try? ConfigStore.load(from: path)
-        else {
+              let root = try? ConfigStore.load(from: path) else {
             return SettingsFormLayout.usagePanelOrder(SettingsFormLayout.defaultSourceOrder)
         }
         return SettingsFormLayout.usagePanelOrder(ConfigStore.Form.read(from: root).sourceOrder)
     }
 
-    /// 页脚不进 Python 菜单。用量页是固定链接；设置打开的是本 App 的窗口。
     private func addSettingsItem(to menu: NSMenu) {
-        if menu.items.isEmpty || !menu.items[menu.items.count - 1].isSeparatorItem {
-            menu.addItem(.separator())
-        }
+        if menu.items.isEmpty || !menu.items.last!.isSeparatorItem { menu.addItem(.separator()) }
         let usage = NSMenuItem(title: "用量面板", action: nil, keyEquivalent: "")
         let pages = NSMenu()
         pages.autoenablesItems = false
-        let usagePages: [SettingsFormLayout.SourceID: (String, String)] = [
+        let links: [SettingsFormLayout.SourceID: (String, String)] = [
             .codex: ("ChatGPT", "https://chatgpt.com/settings/usage"),
             .claude: ("Claude", "https://claude.ai/settings/usage"),
             .cursor: ("Cursor", "https://cursor.com/dashboard?tab=spending"),
             .deepseek: ("DeepSeek", "https://platform.deepseek.com/usage"),
         ]
         for source in usagePanelOrder() {
-            guard let (title, href) = usagePages[source] else { continue }
-            let page = NSMenuItem(title: title, action: #selector(openLink(_:)), keyEquivalent: "")
-            page.target = self
-            page.representedObject = URL(string: href)
-            page.isEnabled = true
-            pages.addItem(page)
+            guard let (title, href) = links[source] else { continue }
+            let item = NSMenuItem(title: title, action: #selector(openLink(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = URL(string: href)
+            pages.addItem(item)
         }
         pages.addItem(.separator())
         let topUp = NSMenuItem(title: "DeepSeek 充值 ↗", action: #selector(openLink(_:)), keyEquivalent: "")
-        topUp.target = self
-        topUp.representedObject = URL(string: "https://platform.deepseek.com/top_up")
-        topUp.isEnabled = true
+        topUp.target = self; topUp.representedObject = URL(string: "https://platform.deepseek.com/top_up")
         pages.addItem(topUp)
         usage.submenu = pages
-        usage.isEnabled = true
-        // 两行都自带图标，左边才对齐。系统齿轮只认标题恰好是「设置…」。
         usage.image = NSImage(systemSymbolName: "chart.bar", accessibilityDescription: "用量面板")
         menu.addItem(usage)
-        let item = NSMenuItem(title: "设置 Settings", action: #selector(openSettings), keyEquivalent: "")
-        item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")
-        item.target = self
-        item.isEnabled = true
-        menu.addItem(item)
+
+        let settings = NSMenuItem(title: "设置 Settings", action: #selector(openSettings), keyEquivalent: "")
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")
+        settings.target = self
+        menu.addItem(settings)
     }
 
-    @objc private func openSettings() {
-        showSettings(focus: nil)
-    }
-
+    @objc private func openSettings() { showSettings(focus: nil) }
     @objc private func openSettingsFromMenu(_ sender: NSMenuItem) {
-        let source = (sender.representedObject as? String)
-            .flatMap(OnboardingGuide.Source.init(rawValue:))
-        showSettings(focus: source)
+        showSettings(focus: (sender.representedObject as? String).flatMap(OnboardingGuide.Source.init(rawValue:)))
     }
 
     private func showSettings(focus: OnboardingGuide.Source?) {
         guard let path = ConfigStore.configPath(besideScript: scriptPath) else {
-            showMessage(
-                "找不到配置",
-                "没有定位到取数脚本所在目录，无法读写 config.json。",
-                style: .warning)
+            showMessage("找不到配置", "没有定位到取数脚本所在目录，无法读写 config.json。", style: .warning)
             return
         }
-        // 菜单收起会让这个无 Dock 的 App 失活，同步开窗口会被一起藏起来。
         DispatchQueue.main.async { [weak self] in
             SettingsWindowController.show(
                 configPath: path,
                 initialGuideSource: focus,
-                onSaved: { [weak self] in
-                    QuotaNotifier.allowPromptAgain()
-                    self?.refresh()
-                },
+                onSaved: { [weak self] in QuotaNotifier.allowPromptAgain(); self?.refresh() },
                 onCheckUpdate: { [weak self] done in
-                    self?.checkForRelease { outcome in
-                        done(Self.releaseStatus(outcome))
-                    }
+                    self?.checkForRelease { done(Self.releaseStatus($0)) }
                 },
-                credentialStatus: { [weak self] kind, service in
-                    self?.credentialStatus(for: kind, service: service) ?? .missing
-                },
-                onConfigureCredential: { [weak self] kind, service, done in
-                    guard let self else {
-                        done(false)
-                        return
-                    }
-                    let spec: CredentialSpec
-                    switch kind {
-                    case .claude: spec = Self.claudeSpec
-                    case .cursor: spec = Self.cursorSpec
-                    case .deepseek: spec = Self.deepseekSpec
-                    case .commandcode: spec = Self.commandcodeSpec
-                    }
-                    done(self.configureCredential(spec, service: service))
+                credentialStatus: { [weak self] kind, svc in self?.credentialStatus(for: kind, service: svc) ?? .missing },
+                onConfigureCredential: { [weak self] kind, svc, done in
+                    guard let self else { done(false); return }
+                    done(self.configureCredential(Self.spec(for: kind), service: svc))
                 },
                 environmentStatus: { source in
-                    Self.environmentStatus(for: source)
+                    switch source {
+                    case .codex, .agy: return OnboardingGuide.Environment.configured(source) ? .configured : .missing
+                    default: return .missing
+                    }
                 },
-                onQuit: {
-                    NSApp.terminate(nil)
-                },
-                isInstallingUpdate: { [weak self] in
-                    self?.isInstallingUpdate ?? false
-                },
-                autoStartPresentation: { [weak self] in
-                    guard let self else { return .statusOnly(.notFound) }
-                    let presentation = self.autoStartControllerForUI().currentPresentation()
-                    self.autoStartPresentation = presentation
-                    return presentation
-                },
-                onAutoStartChange: { [weak self] enabled in
-                    guard let self else { return .statusOnly(.notFound) }
-                    let result = self.autoStartControllerForUI().setEnabled(enabled)
-                    self.autoStartPresentation = result.presentation
-                    return result.presentation
-                })
+                onQuit: { NSApp.terminate(nil) },
+                isInstallingUpdate: { [weak self] in self?.isInstallingUpdate ?? false },
+                autoStartPresentation: { [weak self] in self?.autoStartControllerForUI().currentPresentation() ?? .statusOnly(.notFound) },
+                onAutoStartChange: { [weak self] on in self?.autoStartControllerForUI().setEnabled(on).presentation ?? .statusOnly(.notFound) })
         }
     }
-
-    /// 引导用的本机环境检查，只查本地文件/可执行文件，不发网络请求。
-    private static func environmentStatus(
-        for source: OnboardingGuide.Source
-    ) -> SettingsFormLayout.CredentialStatus {
-        switch source {
-        case .codex, .agy:
-            return OnboardingGuide.Environment.configured(source) ? .configured : .missing
-        case .claude, .cursor, .deepseek, .commandcode:
-            return .missing
-        }
-    }
-
-    // MARK: 菜单栏两行标题（自绘）
 
     private func apply(_ payload: Payload) {
         setContent(.columns(payload.columns.map { QuotaColumn(label: $0.label, value: $0.value) }))
-        // 菜单栏已经画完。后面的通知失败停在 QuotaNotifier 里。
         QuotaNotifier.deliver(
             alerts: payload.alerts,
             enabled: payload.notificationsEnabled,
-            scriptPath: scriptPath)
+            scriptPath: scriptPath,
+            planner: { [weak self] data in self?.worker.tryRequest(data, timeout: 8) })
     }
 
-    /// 更新视图内容并同步状态项宽度（自绘视图需要显式给定长度）
     private func setContent(_ content: QuotaBarContent) {
         barView.content = content
         statusItem.length = barView.intrinsicContentSize.width
-        // 宽度变化后立即对齐；不能只依赖后续 layout 回调（不一定再触发）。
         barView.syncFrameToWindow()
     }
 
-    private func setError() {
-        setContent(.error("额度 !"))
-    }
-
-    // MARK: 下拉菜单
-
     @objc private func handleClick() {
-        guard let payload else {
-            refresh()
-            return
-        }
+        guard let payload else { refresh(); return }
         let menu = Self.buildMenu(payload, target: self)
         addReleaseNotice(to: menu)
         addSettingsItem(to: menu)
@@ -856,296 +727,136 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private static func buildMenu(_ payload: Payload, target: QuotaBarApp) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-
-        // 默认文字色：禁用项会把"接近 labelColor 的值"替换成 disabled 灰
-        // （实测动态 labelColor、其烘焙形态、纯白均被替换，渲染亮度仅 ~80；
-        // 而显式非默认色全部忠实渲染）。96%/4% 灰白视觉等同黑/白，
-        // 但不等于 labelColor 的值，可逃过替换
         let defaultColor = NSColor(white: isDarkAppearance ? 0.96 : 0.04, alpha: 1)
 
         for entry in payload.menu {
-            if entry.kind == "sep" {
-                menu.addItem(.separator())
-                continue
-            }
-
+            if entry.kind == "sep" { menu.addItem(.separator()); continue }
             let item = NSMenuItem()
-            let isActionable = entry.href != nil || entry.refresh == true || entry.action != nil
-
-            var paragraphStyle: NSMutableParagraphStyle?
+            let actionable = entry.href != nil || entry.refresh == true || entry.action != nil
+            var pStyle: NSMutableParagraphStyle?
             if entry.tabs != nil || entry.tabsRight != nil {
-                let style = NSMutableParagraphStyle()
-                // 左对齐列（名称）+ 右对齐列（百分比）。进度轨不占 tab，
-                // 关掉之后百分比仍停在同一条右缘上。
-                style.tabStops = (entry.tabs ?? []).map {
-                    NSTextTab(textAlignment: .left, location: CGFloat($0))
-                } + (entry.tabsRight ?? []).map {
-                    NSTextTab(textAlignment: .right, location: CGFloat($0))
-                }
-                paragraphStyle = style
+                let s = NSMutableParagraphStyle()
+                s.tabStops = (entry.tabs ?? []).map { NSTextTab(textAlignment: .left, location: CGFloat($0)) }
+                    + (entry.tabsRight ?? []).map { NSTextTab(textAlignment: .right, location: CGFloat($0)) }
+                pStyle = s
             }
-
             let text = NSMutableAttributedString()
-            if let segments = entry.segments {
-                for segment in segments {
-                    var attributes: [NSAttributedString.Key: Any] = [
-                        .font: menuFont(entry: entry, segment: segment),
-                    ]
-                    if let paragraphStyle { attributes[.paragraphStyle] = paragraphStyle }
-                    if let painted = menuColor(tone: segment.tone, hex: segment.color) {
-                        attributes[.foregroundColor] = painted
-                    } else if isActionable {
-                        // 可点项的无色段不设颜色：系统默认色，悬停时反白。
-                    } else {
-                        attributes[.foregroundColor] = defaultColor
-                    }
-                    text.append(NSAttributedString(string: segment.text, attributes: attributes))
+            let pieces: [(String, SegmentEntry?, String?, String?)] = entry.segments?.map { ($0.text, $0, $0.tone, $0.color) }
+                ?? entry.title.map { [($0, nil, entry.tone, entry.color)] } ?? []
+            for (str, seg, tone, hex) in pieces {
+                var attrs: [NSAttributedString.Key: Any] = [.font: menuFont(entry: entry, segment: seg)]
+                if let pStyle { attrs[.paragraphStyle] = pStyle }
+                if let painted = menuColor(tone: tone, hex: hex) {
+                    attrs[.foregroundColor] = painted
+                } else if !actionable {
+                    attrs[.foregroundColor] = defaultColor
                 }
-            } else if let title = entry.title {
-                var attributes: [NSAttributedString.Key: Any] = [
-                    .font: menuFont(entry: entry, segment: nil),
-                ]
-                if let paragraphStyle { attributes[.paragraphStyle] = paragraphStyle }
-                if entry.tone == nil && entry.color == nil && isActionable {
-                    // 配置、充值这类整行可点的项把颜色交给系统。
-                } else if let painted = menuColor(tone: entry.tone, hex: entry.color) {
-                    attributes[.foregroundColor] = painted
-                } else if !isActionable {
-                    attributes[.foregroundColor] = defaultColor
-                }
-                text.append(NSAttributedString(string: title, attributes: attributes))
+                text.append(NSAttributedString(string: str, attributes: attrs))
             }
 
-            let percentEdge = entry.tabsRight?.max()
-            let meterOrigin = MenuDetailLayout.meterOrigin(percentRight: percentEdge)
             let meterWidth = entry.meter ?? MenuDetailLayout.defaultMeterPoints
-            let minimumTextWidth = CGFloat(entry.tabsRight?.max() ?? 0)
-            // 不能点的信息行自绘，避免禁用态把标题和说明洗灰。
-            // sub 仍走系统项：MenuRowView 不认 indentationLevel。
-            // 可点行永远不用自绘视图，刷新和配置才能点。
-            if isActionable || entry.kind == "sub" {
-                item.attributedTitle = text
-            } else if MenuDetailLayout.showsMeter(
-                progress: entry.progress, meter: meterWidth, actionable: isActionable) {
-                item.attributedTitle = text
-                item.view = MenuMeterRowView(
-                    content: text,
-                    fraction: MenuDetailLayout.fraction(entry.progress ?? 0),
-                    meterWidth: CGFloat(meterWidth),
-                    meterOrigin: CGFloat(meterOrigin),
-                    fill: menuNSColor(MenuDetailLayout.meterFill(
-                        tone: meterTone(of: entry), dark: isDarkAppearance)),
-                    track: menuNSColor(MenuDetailLayout.trackColor(dark: isDarkAppearance)))
-            } else {
-                item.attributedTitle = text
-                item.view = MenuRowView(content: text, minimumTextWidth: minimumTextWidth)
+            let meterOrigin = MenuDetailLayout.meterOrigin(percentRight: entry.tabsRight?.max())
+            item.attributedTitle = text
+            if !actionable && entry.kind != "sub" {
+                let meterSpec = MenuDetailLayout.showsMeter(progress: entry.progress, meter: meterWidth, actionable: actionable)
+                    ? (fraction: CGFloat(MenuDetailLayout.fraction(entry.progress ?? 0)),
+                       width: CGFloat(meterWidth), origin: CGFloat(meterOrigin),
+                       fill: menuNSColor(MenuDetailLayout.meterFill(tone: meterTone(of: entry), dark: isDarkAppearance)),
+                       track: menuNSColor(MenuDetailLayout.trackColor(dark: isDarkAppearance)))
+                    : nil
+                item.view = MenuInfoRowView(content: text, minimumTextWidth: CGFloat(entry.tabsRight?.max() ?? 0), meter: meterSpec)
             }
 
             if let href = entry.href, let url = URL(string: href) {
-                item.target = target
-                item.action = #selector(openLink(_:))
-                item.representedObject = url
+                item.target = target; item.action = #selector(openLink(_:)); item.representedObject = url
             } else if entry.refresh == true {
-                item.target = target
-                item.action = #selector(manualRefresh)
+                item.target = target; item.action = #selector(manualRefresh)
             } else if let action = entry.action {
                 item.target = target
                 switch action {
-                case "configure-cursor-token":
-                    item.action = #selector(configureCursorToken)
-                case "configure-deepseek-key":
-                    item.action = #selector(configureDeepSeekKey(_:))
-                    if let service = entry.service {
-                        item.representedObject = service
-                    }
-                case "configure-claude-key":
-                    item.action = #selector(configureClaudeKey(_:))
-                    if let service = entry.service {
-                        item.representedObject = service
-                    }
-                case "open-settings":
-                    item.action = #selector(openSettingsFromMenu(_:))
-                    if let source = entry.source {
-                        item.representedObject = source
-                    }
-                default:
-                    break
+                case "configure-cursor-token": item.action = #selector(configureCursorToken)
+                case "configure-deepseek-key": item.action = #selector(configureDeepSeekKey(_:)); item.representedObject = entry.service
+                case "configure-claude-key": item.action = #selector(configureClaudeKey(_:)); item.representedObject = entry.service
+                case "open-settings": item.action = #selector(openSettingsFromMenu(_:)); item.representedObject = entry.source
+                default: break
                 }
             }
-
-            // 只有带动作的项才可点击：无动作的信息行禁用后不参与 hover 高亮。
             item.isEnabled = item.action != nil
-
-            if entry.kind == "sub" {
-                item.indentationLevel = 1
-            }
+            if entry.kind == "sub" { item.indentationLevel = 1 }
             menu.addItem(item)
         }
-
         return menu
     }
 
     private static func releaseStatus(_ outcome: ReleaseCheckOutcome) -> String {
         switch outcome {
-        case .update(let notice):
-            return "发现新版本 \(notice.tag)。"
-        case .upToDate:
-            return "已是最新的正式版。"
-        case .failed:
-            return "这次没有检查到。额度显示不受影响。"
+        case .update(let n): return "发现新版本 \(n.tag)。"
+        case .upToDate: return "已是最新的正式版。"
+        case .failed: return "这次没有检查到。额度显示不受影响。"
         }
     }
 
     @objc private func openLink(_ sender: NSMenuItem) {
-        if let url = sender.representedObject as? URL {
-            NSWorkspace.shared.open(url)
+        if let url = sender.representedObject as? URL { NSWorkspace.shared.open(url) }
+    }
+
+    // MARK: 凭据配置
+
+    private struct VerifyResult: Decodable { let ok: Bool; let error: String?; let summary: String? }
+    private struct CredentialSpec {
+        let kind: SettingsFormLayout.CredentialKind
+        let title: String; let hint: String; let placeholder: String
+        let service: String; let verifyFlag: String; let noun: String
+    }
+
+    private static func spec(for kind: SettingsFormLayout.CredentialKind) -> CredentialSpec {
+        switch kind {
+        case .cursor:
+            return CredentialSpec(
+                kind: .cursor, title: "配置 Cursor token",
+                hint: "① 在 Cursor 里按 ⌘⇧P 打开命令面板，输入 Toggle Developer Tools，回车\n② 切到 Network 面板，过滤框输入 cursor.sh\n③ 触发一次请求：点右上角齿轮打开 Cursor Settings，直到出现 api2.cursor.sh\n④ 点开它 → Headers → Request Headers → 复制 authorization: Bearer eyJ... 整行粘贴到下面\n\ntoken 等同登录凭证，只保存在本机 Keychain，约 2 个月后需更新。",
+                placeholder: "eyJ...（纯 token 或整行 authorization 都可以）",
+                service: kind.defaultService, verifyFlag: "--verify-cursor-token", noun: "token")
+        case .deepseek:
+            return CredentialSpec(
+                kind: .deepseek, title: "配置 DeepSeek 密钥",
+                hint: "在 https://platform.deepseek.com/api_keys 创建一个 API Key（以 sk- 开头），粘贴到下面。\n建议用专用 Key，便于将来单独撤销。密钥不会过期。",
+                placeholder: "sk-...",
+                service: kind.defaultService, verifyFlag: "--verify-deepseek-key", noun: "密钥")
+        case .claude:
+            return CredentialSpec(
+                kind: .claude, title: "配置 Claude 密钥",
+                hint: "这是 claude.ai 的 sessionKey，不是 API Key。\n① 浏览器打开 https://claude.ai/settings/usage 并登录\n② 开发者工具 → Application → Cookies → https://claude.ai\n③ 复制 sessionKey 的值（以 sk-ant-sid 开头，粘贴 sessionKey=... 整段也可以）\n\n只写本机 Keychain；退出 claude.ai 或过期后需重新配置。",
+                placeholder: "sk-ant-sid...",
+                service: kind.defaultService, verifyFlag: "--verify-claude-key", noun: "密钥")
+        case .commandcode:
+            return CredentialSpec(
+                kind: .commandcode, title: "配置 Command Code 密钥",
+                hint: "① 浏览器打开 https://commandcode.ai 并登录\n② 进入 Studio → API Keys 创建 API Key\n③ 复制 API Key 粘贴到下面\n\n密钥只写入本机 Keychain，不保存明文，也不读取命令行登录文件。",
+                placeholder: "API Key",
+                service: kind.defaultService, verifyFlag: "--verify-commandcode-key", noun: "密钥")
         }
     }
 
-    // MARK: - 菜单内配置凭证（Cursor token / DeepSeek 密钥共用）
-
-    private struct VerifyResult: Decodable {
-        let ok: Bool
-        let error: String?
-        /// 成功摘要由 Python 侧拼好：各数据源的字段不同（百分比 vs 余额），
-        /// 格式化集中在一处，Swift 只负责显示
-        let summary: String?
-    }
-
-    /// 校验结果：成功带数据，失败带可直接展示的中文原因
-    private enum VerifyOutcome {
-        case ok(VerifyResult)
-        case failed(String)
-    }
-
-    /// 一种可配置凭证的静态描述：各数据源只差文案、Keychain 服务名与校验参数
-    private struct CredentialSpec {
-        let kind: SettingsFormLayout.CredentialKind
-        let title: String
-        let hint: String
-        let placeholder: String
-        let service: String
-        let verifyFlag: String
-        /// 出现在提示语里的名词（"token" / "密钥"）
-        let noun: String
-    }
-
-    private static let cursorSpec = CredentialSpec(
-        kind: .cursor,
-        title: "配置 Cursor token",
-        hint: """
-        ① 在 Cursor 里按 ⌘⇧P 打开命令面板，输入 Toggle Developer Tools，回车
-        ② 切到 Network 面板，过滤框输入 cursor.sh
-        ③ 触发一次请求：点右上角齿轮打开 Cursor Settings（或点左下角账户头像），
-           直到列表里出现 api2.cursor.sh
-        ④ 点开它 → Headers → Request Headers → 复制
-           authorization: Bearer eyJ... 整行，粘贴到下面
-
-        看不到请求时：命令面板执行 Reload Window 后重试。
-
-        token 等同登录凭证，只保存在本机 Keychain，约 2 个月后需更新。
-        """,
-        placeholder: "eyJ...（纯 token 或整行 authorization 都可以）",
-        service: SettingsFormLayout.CredentialKind.cursor.defaultService,
-        verifyFlag: "--verify-cursor-token",
-        noun: "token")
-
-    private static let deepseekSpec = CredentialSpec(
-        kind: .deepseek,
-        title: "配置 DeepSeek 密钥",
-        hint: """
-        在 https://platform.deepseek.com/api_keys 创建一个 API Key
-        （以 sk- 开头），粘贴到下面。
-
-        余额是账户级的，同一账号下任意一个 Key 查询结果都相同；
-        建议用专用 Key，便于将来单独撤销。密钥不会过期。
-        """,
-        placeholder: "sk-...",
-        service: SettingsFormLayout.CredentialKind.deepseek.defaultService,
-        verifyFlag: "--verify-deepseek-key",
-        noun: "密钥")
-
-    private static let claudeSpec = CredentialSpec(
-        kind: .claude,
-        title: "配置 Claude 密钥",
-        hint: """
-        这是 claude.ai 的 sessionKey，不是 API Key，也不是 sk-ant-admin。
-
-        ① 浏览器打开 https://claude.ai/settings/usage 并登录
-        ② 开发者工具 → Application → Cookies → https://claude.ai
-        ③ 复制 sessionKey 的值（以 sk-ant-sid 开头）。粘贴 sessionKey=... 整段也可以
-
-        它等同网页登录态，只写本机 Keychain。退出 claude.ai 或过期后需重新配置。
-        这里显示的是订阅已用百分比，不是 Console 里的预付费余额。
-        """,
-        placeholder: "sk-ant-sid...",
-        service: SettingsFormLayout.CredentialKind.claude.defaultService,
-        verifyFlag: "--verify-claude-key",
-        noun: "密钥")
-
-    private static let commandcodeSpec = CredentialSpec(
-        kind: .commandcode,
-        title: "配置 Command Code 密钥",
-        hint: """
-        ① 浏览器打开 https://commandcode.ai 并登录
-        ② 进入 Studio → API Keys 创建 API Key
-        ③ 复制 API Key，粘贴到下面
-
-        只用于读取 Command Code 的 5 小时 / 周额度与月度额度或余额。
-        密钥只写入本机 Keychain，不保存明文，也不读取命令行登录文件。
-        """,
-        placeholder: "API Key",
-        service: SettingsFormLayout.CredentialKind.commandcode.defaultService,
-        verifyFlag: "--verify-commandcode-key",
-        noun: "密钥")
-
-    @objc private func configureCursorToken() {
-        _ = configureCredential(Self.cursorSpec, service: Self.cursorSpec.service)
-    }
-
-    /// DeepSeek 的服务名以菜单项带来的为准（对应 config.json 的
-    /// deepseek.keychainService），这样改配置不需要重编译
+    @objc private func configureCursorToken() { _ = configureCredential(Self.spec(for: .cursor), service: Self.spec(for: .cursor).service) }
     @objc private func configureDeepSeekKey(_ sender: NSMenuItem) {
-        let service = (sender.representedObject as? String) ?? Self.deepseekSpec.service
-        _ = configureCredential(Self.deepseekSpec, service: service)
+        let s = Self.spec(for: .deepseek)
+        _ = configureCredential(s, service: (sender.representedObject as? String) ?? s.service)
     }
-
-    /// Claude 的服务名以菜单项带来的为准（对应 config.json 的 claude.keychainService）
     @objc private func configureClaudeKey(_ sender: NSMenuItem) {
-        let service = (sender.representedObject as? String) ?? Self.claudeSpec.service
-        _ = configureCredential(Self.claudeSpec, service: service)
+        let s = Self.spec(for: .claude)
+        _ = configureCredential(s, service: (sender.representedObject as? String) ?? s.service)
     }
 
-    private func credentialStatus(
-        for kind: SettingsFormLayout.CredentialKind,
-        service: String
-    ) -> SettingsFormLayout.CredentialStatus {
-        if let entry = payload?.credentials?[kind.rawValue],
-           entry.service == service,
+    private func credentialStatus(for kind: SettingsFormLayout.CredentialKind, service: String) -> SettingsFormLayout.CredentialStatus {
+        if let entry = payload?.credentials?[kind.rawValue], entry.service == service,
            let parsed = SettingsFormLayout.CredentialStatus(wireValue: entry.status) {
             return parsed
         }
-        return hasKeychainItem(service: service) ? .configured : .missing
+        return ProcessRunner.run(executable: "/usr/bin/security", arguments: ["find-generic-password", "-s", service], timeout: 5)?.status == 0
+            ? .configured : .missing
     }
 
-    private func hasKeychainItem(service: String) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", service]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
-    }
-
-    /// 弹窗粘贴 → 校验 → 写 Keychain → 刷新菜单。
-    /// 校验放在写入之前，失败不会覆盖掉当前仍可用的凭证。
     @discardableResult
     private func configureCredential(_ spec: CredentialSpec, service: String) -> Bool {
         let alert = NSAlert()
@@ -1153,20 +864,15 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         alert.informativeText = spec.hint
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
-
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 56))
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 28, width: 420, height: 24))
         field.placeholderString = spec.placeholder
         container.addSubview(field)
         tokenField = field
-
-        let pasteButton = NSButton(title: "从剪贴板填入",
-                                   target: self,
-                                   action: #selector(fillTokenFromClipboard))
-        pasteButton.bezelStyle = .rounded
-        pasteButton.frame = NSRect(x: 0, y: 0, width: 130, height: 24)
-        container.addSubview(pasteButton)
-
+        let pasteBtn = NSButton(title: "从剪贴板填入", target: self, action: #selector(fillTokenFromClipboard))
+        pasteBtn.bezelStyle = .rounded
+        pasteBtn.frame = NSRect(x: 0, y: 0, width: 130, height: 24)
+        container.addSubview(pasteBtn)
         alert.accessoryView = container
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
@@ -1176,126 +882,81 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             showMessage("没有输入内容", "请粘贴\(spec.noun)后重试。", style: .warning)
             return false
         }
-
-        // 1) 先校验：不写入、不改缓存
-        switch verify(secret, flag: spec.verifyFlag) {
-        case .failed(let message):
-            showMessage("\(spec.noun)校验失败", message, style: .warning)
+        guard let result = verify(secret, spec: spec) else {
+            showMessage("\(spec.noun)校验失败", "脚本返回了无法解析的结果", style: .warning)
             return false
-        case .ok(let result):
-            // 2) 校验通过才落库
-            if let writeError = writeToKeychain(secret, service: service) {
-                showMessage("写入 Keychain 失败", writeError, style: .critical)
-                return false
-            }
-            if spec.kind == .commandcode {
-                enableCommandCodeDetail()
-            }
-            showMessage("配置成功", result.summary ?? "已保存。")
-            refresh(manual: true)
-            return true
         }
+        guard result.ok else {
+            showMessage("\(spec.noun)校验失败", result.error ?? "未知错误", style: .warning)
+            return false
+        }
+        if let writeErr = writeToKeychain(secret, service: service) {
+            showMessage("写入 Keychain 失败", writeErr, style: .critical)
+            return false
+        }
+        if spec.kind == .commandcode { enableCommandCodeDetail() }
+        showMessage("配置成功", result.summary ?? "已保存。")
+        refresh(manual: true)
+        return true
     }
 
-    /// 首次配置 Command Code 验证成功后自动打开详情，菜单栏仍保持默认关闭。
-    /// 只改 commandcode 段，保留其他字段与已有菜单开关。
     private func enableCommandCodeDetail() {
         guard let path = ConfigStore.configPath(besideScript: scriptPath) else { return }
         do {
             let root = try ConfigStore.load(from: path)
-            let section = ConfigStore.child("commandcode", in: root)
-            let menuOn = (section["menu"] as? NSNumber)?.boolValue ?? false
-            section["menu"] = NSNumber(value: menuOn)
-            section["detail"] = NSNumber(value: true)
-            section["enabled"] = NSNumber(value: true)
+            let sec = ConfigStore.child("commandcode", in: root)
+            let menuOn = (sec["menu"] as? NSNumber)?.boolValue ?? false
+            sec["menu"] = NSNumber(value: menuOn)
+            sec["detail"] = NSNumber(value: true)
+            sec["enabled"] = NSNumber(value: true)
             try ConfigStore.save(root, to: path)
-        } catch {
-            // 密钥已写入且校验通过；详情开关写入失败时保留原配置，下轮刷新照常。
-        }
+        } catch {}
     }
 
     @objc private func fillTokenFromClipboard() {
-        guard let text = NSPasteboard.general.string(forType: .string) else { return }
-        tokenField?.stringValue = text
+        if let text = NSPasteboard.general.string(forType: .string) { tokenField?.stringValue = text }
     }
 
-    private func verify(_ secret: String, flag: String) -> VerifyOutcome {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: scriptPath)
-        process.arguments = [flag]
-        let input = Pipe()
-        let out = Pipe()
-        process.standardInput = input
-        process.standardOutput = out
-        process.standardError = Pipe()
-        do {
-            try process.run()
-        } catch {
-            return .failed("无法执行取数脚本：\(error.localizedDescription)")
+    /// 设置页交互式校验独立于后台刷新 worker，避免与 30s 慢刷新争用同一串行通道冻住 UI。
+    private func verify(_ secret: String, spec: CredentialSpec) -> VerifyResult? {
+        guard let out = ProcessRunner.run(executable: scriptPath, arguments: [spec.verifyFlag], stdin: Data(secret.utf8), timeout: 20) else {
+            return nil
         }
-        // 先写满 stdin 再关，避免对方阻塞在读 stdin 上
-        input.fileHandleForWriting.write(Data(secret.utf8))
-        try? input.fileHandleForWriting.close()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard let result = try? JSONDecoder().decode(VerifyResult.self, from: data) else {
-            return .failed("脚本返回了无法解析的结果")
-        }
-        return result.ok ? .ok(result) : .failed(result.error ?? "未知错误")
+        return try? JSONDecoder().decode(VerifyResult.self, from: out.data)
     }
 
+    /// 与 Python normalize_token / normalize_claude_session 严格一致（修复 CE2：去引号 & 反向匹配 sessionKey=）。
     private static func normalizeToken(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Claude 的 Cookie 头里有空格。先抽出 sessionKey，避免只剩单词 Cookie。
-        if let range = text.range(of: "sessionkey=", options: [.caseInsensitive]) {
+        func stripQuotes(_ s: String) -> String {
+            var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            while t.count >= 2, let f = t.first, (f == "\"" || f == "'") && t.last == f {
+                t = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return t.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        }
+        var text = stripQuotes(raw)
+        if let range = text.range(of: "sessionkey=", options: [.caseInsensitive, .backwards]) {
             text = String(text[range.upperBound...])
-            if let semi = text.firstIndex(of: ";") {
-                text = String(text[..<semi])
-            }
-            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.count >= 2, let first = text.first, first == text.last,
-               first == "\"" || first == "'" {
-                text = String(text.dropFirst().dropLast())
-            }
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
-                .components(separatedBy: .whitespacesAndNewlines).first ?? ""
+            if let semi = text.firstIndex(of: ";") { text = String(text[..<semi]) }
+            return stripQuotes(text).components(separatedBy: .whitespacesAndNewlines).first ?? ""
         }
         if let range = text.range(of: "bearer ", options: [.caseInsensitive, .backwards]) {
             text = String(text[range.upperBound...])
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .components(separatedBy: .whitespacesAndNewlines).first ?? ""
+        return stripQuotes(text).components(separatedBy: .whitespacesAndNewlines).first ?? ""
     }
 
-    /// 写 Keychain。密码从 stdin 交给脚本，由脚本用 security 的交互提示写入，
-    /// 不把明文放进 argv（ps 看不到）。条目仍由 security 创建，之后 Python
-    /// 再用 security 读取时不会弹出授权框。
+    /// 写 Keychain 走独立短生命周期子进程，避免与后台刷新 worker 互相阻塞。
     private func writeToKeychain(_ secret: String, service: String) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: scriptPath)
-        process.arguments = ["--store-keychain", service]
-        let input = Pipe()
-        let err = Pipe()
-        process.standardInput = input
-        // 丢掉 stdout。挂上管道却不读，输出一多会把子进程堵死。
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = err
-        do {
-            try process.run()
-        } catch {
-            return "无法执行取数脚本：\(error.localizedDescription)"
+        guard let out = ProcessRunner.run(executable: scriptPath, arguments: ["--store-keychain", service], stdin: Data(secret.utf8), timeout: 15, captureStderr: true) else {
+            return "无法执行取数脚本"
         }
-        input.fileHandleForWriting.write(Data(secret.utf8))
-        try? input.fileHandleForWriting.close()
-        let data = err.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus != 0 else { return nil }
-        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return text.isEmpty ? "写入 Keychain 失败（退出码 \(process.terminationStatus)）" : text
+        guard out.status != 0 else { return nil }
+        let msg = String(data: out.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return msg.isEmpty ? "写入 Keychain 失败（退出码 \(out.status)）" : msg
     }
 
-    private func showMessage(_ title: String, _ body: String,
-                             style: NSAlert.Style = .informational) {
+    private func showMessage(_ title: String, _ body: String, style: NSAlert.Style = .informational) {
         let alert = NSAlert()
         alert.alertStyle = style
         alert.messageText = title
@@ -1310,8 +971,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 extension QuotaBarApp {
     static func previewMenu(payloadJSON: String, target: QuotaBarApp) -> NSMenu? {
         guard let data = payloadJSON.data(using: .utf8),
-              let payload = try? JSONDecoder().decode(Payload.self, from: data)
-        else { return nil }
+              let payload = try? JSONDecoder().decode(Payload.self, from: data) else { return nil }
         return buildMenu(payload, target: target)
     }
 }
@@ -1321,7 +981,70 @@ extension QuotaBarApp {
 
 #if PREVIEW
 PreviewMain.run()
+#elseif WORKER_SELFTEST
+// 离屏自测 ReportWorker：中断退出、读超时、SIGPIPE 防崩溃、tryRequest 非阻塞。
+signal(SIGPIPE, SIG_IGN)
+do {
+    let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
+    let dir = URL(fileURLWithPath: base).appendingPathComponent("wane-worker-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func writeScript(_ name: String, _ body: String) throws -> String {
+        let p = dir.appendingPathComponent(name)
+        try Data(body.utf8).write(to: p)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p.path)
+        return p.path
+    }
+
+    // 1. 31s 慢请求期间 shutdown() 必须 <1s 打断阻塞读；同时 tryRequest 非阻塞立即返回 nil。
+    let slow = try writeScript("slow.sh", "#!/bin/sh\nread line\n/bin/sleep 31\necho '{\"ok\":true}'\n")
+    let w1 = ReportWorker(scriptPath: slow)
+    let sem = DispatchSemaphore(value: 0)
+    var reqElapsed: TimeInterval = 99
+    var reqResult: Data? = Data([1])
+    let start1 = Date()
+    DispatchQueue.global().async {
+        reqResult = w1.request(Data("{\"cmd\":\"ping\"}".utf8), timeout: 45)
+        reqElapsed = Date().timeIntervalSince(start1)
+        sem.signal()
+    }
+    Thread.sleep(forTimeInterval: 0.15)
+    let tryStart = Date()
+    let tryRes = w1.tryRequest(Data("{\"cmd\":\"ping\"}".utf8), timeout: 5)
+    let tryElapsed = Date().timeIntervalSince(tryStart)
+    precondition(tryRes == nil && tryElapsed < 0.1, "tryRequest blocked: \(tryElapsed)s")
+
+    let shutStart = Date()
+    w1.shutdown()
+    let shutElapsed = Date().timeIntervalSince(shutStart)
+    _ = sem.wait(timeout: .now() + 3)
+    precondition(shutElapsed < 0.2, "shutdown blocked: \(shutElapsed)s")
+    precondition(reqResult == nil && reqElapsed < 1.5, "slow request not interrupted: \(reqElapsed)s")
+
+    // 2. 读超时必须在指定 timeout 附近返回 nil（不无限阻塞）。
+    let w2 = ReportWorker(scriptPath: slow)
+    let t2 = Date()
+    let r2 = w2.request(Data("{\"cmd\":\"ping\"}".utf8), timeout: 0.35)
+    let e2 = Date().timeIntervalSince(t2)
+    precondition(r2 == nil && w2.didTimeOut && e2 >= 0.3 && e2 < 1.5, "timeout broken: \(e2)s")
+    w2.shutdown()
+
+    // 3. 异常断管（SIGPIPE）不得杀掉宿主进程，且可优雅返回 nil。
+    let crash = try writeScript("crash.sh", "#!/bin/sh\nexit 1\n")
+    let w3 = ReportWorker(scriptPath: crash)
+    let r3 = w3.request(Data(repeating: 0x41, count: 1024), timeout: 2)
+    precondition(r3 == nil, "crashing worker should return nil without SIGPIPE death")
+    w3.shutdown()
+
+    print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs)", shutElapsed, reqElapsed, tryElapsed, e2))
+} catch {
+    fputs("worker self-test failed: \(error)\n", stderr)
+    exit(1)
+}
 #else
+// 忽略 SIGPIPE：子进程异常退出导致写管道返回 EPIPE 时由调用方处理，绝不杀掉整个菜单栏应用。
+signal(SIGPIPE, SIG_IGN)
 let application = NSApplication.shared
 let appDelegate = QuotaBarApp()
 application.delegate = appDelegate

@@ -27,6 +27,35 @@ extension SettingsFormLayout {
         try expectCloseBehavior()
         try expectQuitAndActionRow()
         try expectHeightFitsLaptop()
+        try expectProperties()
+    }
+
+    private static func expectProperties() throws {
+        var rng: UInt64 = 0x517C_C1B7_2722_0A95
+        func nextInt(_ lo: Int, _ hi: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return lo + Int(rng % UInt64(hi - lo + 1))
+        }
+        let pool = SourceID.allCases.map(\.rawValue) + ["unknown", "", "dup"]
+        for _ in 0..<200 {
+            let raw = (0..<nextInt(0, 10)).map { _ in pool[nextInt(0, pool.count - 1)] }
+            let norm = normalizeSourceOrder(raw)
+            if norm.count != SourceID.allCases.count || Set(norm) != Set(SourceID.allCases) {
+                throw SettingsFormLayoutTestFailure(description: "normalizeSourceOrder 非双射排列")
+            }
+            if normalizeSourceOrder(norm.map(\.rawValue)) != norm {
+                throw SettingsFormLayoutTestFailure(description: "normalizeSourceOrder 不幂等")
+            }
+            let contentW = Double(nextInt(200, 700))
+            let qw = Double(nextInt(40, 120)), aw = Double(nextInt(40, 100)), sw = Double(nextInt(60, 140))
+            let stW = Double(nextInt(0, 400))
+            let placement = actionRowStatusPlacement(contentWidth: contentW, quitWidth: qw, applyWidth: aw, saveCloseWidth: sw, statusWidth: stW)
+            if case .inline(let maxW) = placement {
+                if maxW <= 0 || stW > maxW || qw + actionRowMinSideGap + stW + actionRowSpacing * 2 + aw + sw > contentW + 1e-6 {
+                    throw SettingsFormLayoutTestFailure(description: "inline 状态布局溢出")
+                }
+            }
+        }
     }
 
     private static func expectSections() throws {

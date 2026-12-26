@@ -32,7 +32,8 @@ extension ConfigStore {
             throw SettingsConfigTestFailure(description: "没有目录的脚本路径不应猜 config.json")
         }
 
-        let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let tempBase = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
+        let root = URL(fileURLWithPath: tempBase, isDirectory: true)
             .appendingPathComponent("quota-bar-settings-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -206,6 +207,25 @@ extension ConfigStore {
         if let message = pythonReadsShowBarsFalse(configURL.path) {
             throw SettingsConfigTestFailure(description: message + "\n" + text)
         }
+
+        // 属性测试：任意数值钳制后必满足 >= 60 且幂等；数字解析/格式化往返稳定。
+        var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func nextInt(_ lo: Int, _ hi: Int) -> Int {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            return lo + Int(rng % UInt64(hi - lo + 1))
+        }
+        for _ in 0..<150 {
+            let v = Double(nextInt(-500, 3600)) / 2.0
+            let first = clampCacheFetch(NSNumber(value: v))
+            let second = clampCacheFetch(first.value)
+            if first.value.doubleValue < Double(minimumCacheFetchSeconds) || second.value.doubleValue != first.value.doubleValue || second.clamped {
+                throw SettingsConfigTestFailure(description: "clampCacheFetch 不满足下限或幂等：\(v)")
+            }
+            let fmt = formatNumber(NSNumber(value: v))
+            guard let reparsed = parseNumber(fmt), abs(reparsed.doubleValue - v) < 1e-9 else {
+                throw SettingsConfigTestFailure(description: "数字往返解析不一致：\(v) -> \(fmt)")
+            }
+        }
     }
 
     private static func mustParse(_ text: String) throws -> NSNumber {
@@ -254,7 +274,8 @@ extension ConfigStore {
         assert cfg["notifications"]["enabled"] is False
         """
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        let pyBin = ProcessInfo.processInfo.environment["WANE_PYTHON"] ?? "/usr/bin/python3"
+        process.executableURL = URL(fileURLWithPath: pyBin)
         process.arguments = ["-c", source, path]
         process.standardOutput = FileHandle.nullDevice
         let errors = Pipe()
