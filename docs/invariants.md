@@ -17,10 +17,9 @@
 | **CE3** | `parse_version` 全定义不抛异常，`is_newer` 构成严格弱序 | Python `str.isdigit()` 对 Unicode `"²"` 返回 `True`，`int("²")` 抛出未捕获 `ValueError`（`parse_version("v1.².0")` 崩溃，`v1.0.0-²` 在 `is_newer` 崩溃） | `lib/release_check.py` 引入 `_ascii_digits` 并限定 `_pre_ok` 为 ASCII（`tests/test_release_check.py` 400 组 Unicode PBT） |
 | **CE4** | 已过期的 429 退避不再污染防连点回显 | `resolve_guarded(..., skip_fetch=True)` 无条件传递 `backoff["error"]`，未校验 `now < until`，把健康缓存标为 `stale=True, err="HTTP 429"` | 仅当 `0 < until - now <= BACKOFF_MAX_SECONDS` 时视为活跃退避（`tests/test_report.py` 3,840 态全空间模型检测） |
 | **CE5** | 系统时钟回拨不导致缓存/冷却/退避永久锁死或历史误清 | `is_fresh` / `agy_cooldown` 在 `now < ts` 时永久命中；`notify.plan_notifications` 在 `now < at` 时永久困住已恢复条目；`append_history_samples` 用全系列最大时间戳作 `reference`，单系列异常未来点会清空其余正常系列 | 全部时间窗改用 `0 <= elapsed < limit`（回拨视为过期/释放）；退避超 `BACKOFF_MAX_SECONDS` 自动清除；历史清理仅以当前 `sample_ts` 为基准 |
-| **CE6** | `newest_codex_limits` 窗口合并与文件/行顺序无关（满足交换律） | 原 `anchorReset` 锁定首个遇到的 `resets_at`，链式抖动 `[90%@10000, 80%@10080, 50%@10130]` 正序得 `50%`、逆序得 `80%`，均丢失最高值 `90%` | 改为对全量观测按 `resets_at` 排序后自右向左做 1D 单链接聚类（相邻差 $\le 120\text{s}$ 归同簇），簇内取最大 `used_percent`（见下文证明） |
 | **CE7** | ISO-8601 解析在目标运行时（Python 3.9.6）兼容 RFC 3339 | Python 3.9 `fromisoformat` 仅认 0/3/6 位小数且不认小写 `z`，纳秒级时间戳如 `...123456789Z` 解析失败返回 `0`/`None` | 统一 `_parse_iso_epoch` 正则归一化任意小数位至 6 位微秒并兼容 `z`/`Z`（`tests/test_report.py` PBT） |
 | **CE8** | 子进程 stdout 管道在任意输出长度下不死锁 | `QuotaNotifier.swift` 与 `UpdateCheck.swift` 先 `while process.isRunning { sleep }` 再读 stdout，输出超 macOS 64KB 管道缓冲必死锁 | 统一抽象为 `ProcessRunner`（`native/UpdateCheck.swift`），并发线程排空管道 + 信号量超时 |
-| **CE9** | `normalize_config` 产出必定合法且满足 `warn <= danger` | `cacheSeconds.local`、阈值、`barWidth` 非法类型可令主流程抛 `TypeError`；设置窗允许保存 `warn > danger` 导致 `warn` 状态不可达 | `normalize_config` 全面校验并钳制所有数值字段且强制 `warn <= danger`；`SettingsWindow.swift` 保存前校验并弹窗阻断 |
+| **CE9** | `normalize_config` 产出必定合法且满足 `warn <= danger` | `cacheSeconds.fetch`、阈值、`barWidth` 非法类型可令主流程抛 `TypeError`；设置窗允许保存 `warn > danger` 导致 `warn` 状态不可达 | `normalize_config` 全面校验并钳制所有数值字段且强制 `warn <= danger`；`SettingsWindow.swift` 保存前校验并弹窗阻断 |
 | **CE10** | 凭据标为 `invalid`（登录已过期）时绝不继续显示旧缓存数值 | 非 `CredentialError` 的 `HttpStatusError(403)` 置 `circuit(403)` 却保留旧缓存返回 `stale=True`，同时 `build_credential_states` 标为 `invalid`，语义冲突 | `resolve_guarded` 将 401/403 熔断与异常统一归为丢缓存且不降级展示旧值（3,840 态全空间证明） |
 
 *(额外加固：1) `scripts/install.sh` 补齐 `.sha256` 文件名校验与 zip 符号链接拒绝；2) `ReportWorker` 改为 `requestLock`/`stateLock` 锁分离 + POSIX self-pipe `poll()` 读超时，退出 `<1ms` 中断 31s 慢请求，设置页校验/写 Keychain 独立走 `ProcessRunner`，入口与 `ProcessRunner` 统一 `signal(SIGPIPE, SIG_IGN)`；3) `lib/release_check.py:apply_cli` 恢复 `--wait-pid` 60 秒等待上限及“失败但完整回滚后重开旧版 App”；4) `WorkerContext` Keychain 缓存改为入线程池前单次校验指纹 + `threading.Lock` 保护。)*
@@ -51,11 +50,15 @@
   - 若均为预发布版，按元素 $\kappa$ 字典序比较，前缀相同时较长者大。
   - 因为 $\mathbb{N}$、$\{0,1\}$、$\{0,1\}\times(\mathbb{N}\cup\Sigma^*)$ 均为全序，其有限字典序积为严格全序；又 $\phi$ 在 $V$ 上单射，故 `is_newer` 是 $V$ 上的**严格全序（必然满足反自反、非对称、传递性与不可比即相等）**。$\blacksquare$
 
-### 2. Codex 单链接聚类合并的交换律与单调性证明（`lib/report.py`）
-- 设有限观测多重集 $S = \{(r_i, p_i, e_i, m_i)\}_{i=1}^n$（均含正 `resets_at`）。
-- `_merge_codex_window(S)` 首先按 $r_i$ 排序得到 $r_{(1)} \le \dots \le r_{(n)}$，再从右向左取最大后缀簇 $C(S) = \{x \in S \mid \forall \text{相邻对 } (u,v) \text{ 在 } [x, r_{(n)}] \text{ 间}, v - u \le 120\}$。
-- **顺序无关性（交换律）**：多重集排序后的序列 $r_{(1)} \le \dots \le r_{(n)}$ 仅依赖 $S$ 的元素频次，与输入文件和行顺序完全无关；因此簇 $C(S)$ 与顺序无关。簇内最大用量 $\max_{x \in C(S)} (x.\text{pct}, x.\text{reset})$ 及最新时间戳 $\max_{x \in C(S)} (\mathbb{1}_{e\neq\text{None}}, e, m, r)$ 均为全序上的最大值，与输入排列无关。
-- **同窗口单调性**：向当前活跃窗口新增任意观测 $y$（满足 $|y.\text{reset} - r_{(n)}| \le 120$）后，$C(S \cup \{y\}) \supseteq C(S) \cup \{y\}$，故 $\max_{x \in C(S\cup\{y\})} x.\text{pct} \ge \max(\max_{x \in C(S)} x.\text{pct}, y.\text{pct})$，用量绝不因抖动倒退。$\blacksquare$
+### 2. Codex 查询与展示
+
+官方 `codex app-server --stdio` 在独立进程组运行。按顺序发送 `initialize`、`initialized`、`account/rateLimits/read`，只接受匹配的响应，单帧最多 1 MiB，单调时钟总预算 10 秒。只选 codex 桶，按 300 / 10080 分钟映射窗口。缺窗或已重置时不补零，陈旧值不告警。仅新快照采样，旧索引不再访问。
+
+1. 独立保存 `guardrails.codex`，不依赖 Keychain 凭据指纹。
+2. 未登录、401、403 和未知拒绝清空展示并跨重启暂停，显式重新检测成功才解除。
+3. 429 退避 15 / 30 / 60 分钟，手动操作不能绕过，冷却 10 秒。
+4. 串行刷新，发前持久化尝试时间。自动间隔取 `min(600, max(300, fetch))`，失败同样计时。
+5. 每次刷新单独授权，锁屏、睡眠、会话失活与退出撤销许可。启动和每帧发送前复核，取消时终止进程组。EOF 重发和单次脚本回退不携带许可。
 
 ### 3. `normalize_source_order` 幂等性与双射完整性（`lib/report.py` 与 `native/SettingsFormLayout.swift`）
 - 设 $D = \text{SOURCE\_ORDER\_DEFAULT}$（$|D| = 6$，元素互异）。函数 $f(L)$ 先按首次出现顺序收集 $L \cap D$，再按 $D$ 顺序追加 $D \setminus (L \cap D)$。
@@ -76,7 +79,7 @@
 
 | 领域 | 历史修复提交 | 对应属性/契约测试 |
 |---|---|---|
-| Codex 窗口合并与归档扫描（6） | `06f2a88` `b295452` `27c9fca` `7edcce5` `a232cc0` `de30030` | `tests/test_report.py` (`codex_merge_order_independent_and_monotonic`, `_check_codex_archived_and_incremental`) |
+| Codex 协议与调度 | 离线假进程和时钟 | `tests/test_codex.py` |
 | 刷新节流、熔断、退避与 `lastErrors`（6） | `c1d8d77` `17d3fd7` `7edcce5` `2c76ac5` `e3e3623` `62f99ea` | `tests/test_report.py` (`resolve_guarded_fsm` 3,840 态, `backoff_bounds_and_monotonicity`, `manual_throttled_clock_rollback`) |
 | 凭据状态、校验与禁用源隔离（4） | `39ebf2e` `35a39e5` `64ce875` `4c734bc` | `tests/test_report.py` (`_check_credentials_and_disabled_sources`) + `native/SettingsFormLayoutSelfTest.swift` |
 | Command Code 窗口与趋势抑制（6） | `ee361b4` `2a80735` `aa93fc7` `9b6ac8d` `e9c2f74` `592931c` | `tests/test_report.py` (`commandcode_window_idle_and_expired`, `_check_commandcode_properties`) |
