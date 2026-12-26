@@ -3,6 +3,7 @@
 """Wane 额度采集、缓存风控、趋势计算与结构化输出（支持单次 --json 与常驻 --worker）。"""
 
 import base64
+import fcntl
 import hashlib
 import json
 import math
@@ -68,7 +69,7 @@ DEFAULT_CONFIG = {
     "claude": {"enabled": True, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
     "agy": {"enabled": False},
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
-    "display": {"cacheSeconds": {"fetch": FETCH_CACHE_DEFAULT_SECONDS, "local": 20}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
+    "display": {"cacheSeconds": {"fetch": FETCH_CACHE_DEFAULT_SECONDS}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
     "thresholds": {"warn": 50.0, "danger": 80.0},
     "notifications": {"enabled": True},
 }
@@ -164,7 +165,7 @@ def normalize_config(user_cfg):
     cache = display["cacheSeconds"] if isinstance(display.get("cacheSeconds"), dict) else dict(DEFAULT_CONFIG["display"]["cacheSeconds"])
     display["cacheSeconds"] = cache
     cache["fetch"] = clamp_fetch_cache_seconds(cache.get("fetch"))
-    cache["local"] = _num_or_default(cache.get("local"), 20, minimum=0)
+    cache.pop("local", None)
     display["barWidth"] = _num_or_default(display.get("barWidth"), 8, minimum=0, as_int=True)
     display["showBars"] = bool(display.get("showBars", True))
     raw_order = display.get("sourceOrder")
@@ -211,8 +212,9 @@ def _atomic_write_json(path, data, **dump_kw):
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, **dump_kw)
         os.replace(tmp, path)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def load_state():
@@ -220,7 +222,7 @@ def load_state():
 
 
 def save_state(state):
-    _atomic_write_json(STATE_PATH, state)
+    return _atomic_write_json(STATE_PATH, state)
 
 
 def _parse_iso_epoch(text, require_tz=False):
@@ -257,10 +259,6 @@ def parse_time(value):
         return num / 1000.0 if num > 1e12 else num
     ep = _parse_iso_epoch(str(value), require_tz=False)
     return ep if ep is not None else 0
-
-
-def _epoch_from_iso(ts):
-    return _parse_iso_epoch(ts, require_tz=False)
 
 
 # --------------------------------------------------------------------------
@@ -950,10 +948,6 @@ def claude_column_value(pcts):
 
 
 # --------------------------------------------------------------------------
-# ChatGPT Codex（增量索引扫描 + 顺序无关单调窗口合并）
-# --------------------------------------------------------------------------
-
-# --------------------------------------------------------------------------
 # Antigravity (agy CLI)
 # --------------------------------------------------------------------------
 
@@ -983,366 +977,244 @@ def find_agy():
     candidates.extend([os.path.join(HOME, ".local", "bin", "agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"])
     return next((c for c in candidates if os.path.isfile(c) and os.access(c, os.X_OK)), None)
 
+# ChatGPT: only the installed CLI owns authentication and network access.
 _CODEX_FRAME_MAX_BYTES = 1024 * 1024
 _CODEX_TIMEOUT_DEFAULT = 10
-_current_codex_proc = None
+_stopping = False
 
 
-def _codex_explicit_path(cfg=None):
-    if cfg is None:
-        try:
-            cfg = load_config()
-        except Exception:
-            cfg = {}
-    if isinstance(cfg, dict):
-        sec = cfg.get("codex") if isinstance(cfg.get("codex"), dict) else {}
-        for key in ("cliPath", "codexPath", "executable", "path"):
-            val = sec.get(key) if isinstance(sec, dict) else None
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    for env_key in ("CODEX_CLI", "CODEX_CLI_PATH", "CODEX_PATH", "WANE_CODEX"):
-        val = os.environ.get(env_key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
+def find_codex(cfg):
+    explicit = cfg["codex"].get("cliPath") if isinstance(cfg.get("codex"), dict) else None
+    if explicit is not None:
+        candidates = [explicit]
+    else:
+        dirs = os.environ.get("PATH", "").split(os.pathsep)
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".local/bin")])
+        candidates = [os.path.join(d, "codex") for d in dirs if os.path.isabs(d)]
+    for path in candidates:
+        if isinstance(path, str) and os.path.isabs(path):
+            real = os.path.realpath(path)
+            if os.path.isfile(real) and os.access(real, os.X_OK):
+                return real
+    raise FileNotFoundError("未安装 Codex")
 
 
-def find_codex(cfg=None):
-    """定位官方 codex CLI：显式配置绝对路径优先，其次 PATH 绝对目录、常见目录。"""
-    global _current_codex_proc
-    explicit = _codex_explicit_path(cfg)
-    if explicit:
-        resolved = os.path.realpath(explicit)
-        if not (os.path.isfile(resolved) and os.access(resolved, os.X_OK)):
-            raise RuntimeError("Codex CLI 路径无效：%s" % explicit)
-        return resolved
-    candidates = []
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        if d and os.path.isabs(d):
-            candidates.append(os.path.join(d, "codex"))
-    candidates.extend([
-        os.path.join(HOME, ".local", "bin", "codex"),
-        "/opt/homebrew/bin/codex",
-        "/usr/local/bin/codex",
-    ])
-    for c in candidates:
-        try:
-            resolved = os.path.realpath(c)
-        except OSError:
-            resolved = c
-        if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
-            return resolved
-    return None
+class CodexRejected(RuntimeError):
+    """Pause until an explicit successful check, without guessing an HTTP status."""
 
 
-class CodexAuthError(CredentialError):
-    pass
-
-
-class CodexRateLimitError(HttpStatusError):
-    pass
-
-
-class CodexBackendRejected(RuntimeError):
-    pass
-
-
-def classify_codex_error(frame):
-    """将 JSON-RPC 错误帧分类为 (category, status, safe_message)。"""
-    if not isinstance(frame, dict):
-        return ("unknown", None, "Codex 返回无效响应")
-    err = frame.get("error")
-    if not isinstance(err, dict):
-        return ("unknown", None, "Codex 返回无效响应")
-    code = err.get("code")
-    message = err.get("message")
-    safe = "Codex 请求失败"
-    data = err.get("data")
-    # 结构化状态优先
+def raise_codex_error(error):
+    if not isinstance(error, dict):
+        raise ValueError()
+    data = error.get("data")
+    message = str(error.get("message") or "")
+    code = error.get("code")
     status = None
     if isinstance(data, dict):
-        for key in ("status", "statusCode", "httpStatus", "code"):
-            val = data.get(key)
-            if isinstance(val, int) and 100 <= val <= 599:
-                status = val
+        for key in ("status", "statusCode", "httpStatus", "httpStatusCode"):
+            if re.fullmatch(r"[1-5]\d\d", str(data.get(key))):
+                status = int(data[key])
                 break
-    # -32600 明确鉴权
-    if code == -32600:
-        text = str(message or "").lower()
-        if any(t in text for t in ("codex account", "chatgpt authentication required", "authentication required", "not logged in", "unauthorized", "unauthenticated")):
-            return ("auth", 401, "未登录 Codex")
-        # 仅明确提示才鉴权，不把任意 -32600 当鉴权失败
-    # -32603 包装上游 HTTP 错误：仅匹配已知前缀 GET ... failed: 401/403/429
-    if code == -32603 or status in (401, 403, 429):
-        text = str(message or "")
-        import re as _re
-        m = _re.search(r"GET\s+[^\s]+\s+failed:\s*(401|403|429)", text, _re.IGNORECASE)
-        if m:
-            st = int(m.group(1))
-            if st in (401, 403):
-                return ("auth", st, "登录已过期")
-            if st == 429:
-                return ("rate_limit", 429, "请求受限")
-        if status in (401, 403):
-            return ("auth", status, "登录已过期")
-        if status == 429:
-            return ("rate_limit", 429, "请求受限")
-    if status in (401, 403):
-        return ("auth", status, "登录已过期")
+    if status is None and code == -32600 and re.search(
+            r"codex account|chatgpt authentication required|not logged in", message, re.I):
+        raise CodexRejected("未登录 Codex")
+    if status is None and code == -32603:
+        match = re.match(r"^(?:failed to (?:fetch|read|get) (?:account )?rate limits: )?GET \S+ failed: (401|403|429)\b", message, re.I)
+        if match:
+            status = int(match[1])
+        elif re.match(r"^(?:failed to (?:fetch|read|get) (?:account )?rate limits: )?(?:error sending request|connection refused|network is unreachable|dns error)", message, re.I):
+            raise ConnectionError()
     if status == 429:
-        return ("rate_limit", 429, "请求受限")
-    # 未分类后端拒绝
-    if code is not None:
-        return ("backend", None, "Codex 后端拒绝请求")
-    return ("unknown", None, "Codex 请求失败")
+        raise HttpStatusError(429, "请求受限，稍后自动重试")
+    if status in (401, 403):
+        raise CredentialError("登录已过期", status)
+    raise CodexRejected("请重新登录 Codex")
 
 
-def _kill_current_codex():
-    global _current_codex_proc
-    p = _current_codex_proc
-    if p is not None and p.poll() is None:
+def _stop_codex(proc):
+    # The group can outlive its leader (e.g. an npm wrapper).
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
         try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except OSError:
-            try:
-                p.terminate()
-            except OSError:
-                pass
-        try:
-            p.wait(timeout=2)
+            proc.wait(timeout=0.15)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                try:
-                    p.kill()
-                except OSError:
-                    pass
-            try:
-                p.wait(timeout=2)
-            except Exception:
-                pass
-    _current_codex_proc = None
+            pass
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if proc.poll() is None:
+            proc.kill()
+    proc.wait()
 
 
-def _run_codex_app_server(bin_path, timeout=10):
-    global _current_codex_proc
-    deadline = time.monotonic() + max(1, int(timeout or 1))
-    proc = subprocess.Popen(
-        [bin_path, "app-server", "--stdio"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    _current_codex_proc = proc
+def _run_codex_app_server(path, allowed):
+    deadline = time.monotonic() + _CODEX_TIMEOUT_DEFAULT
+
+    def remaining():
+        if _stopping or not allowed():
+            raise InterruptedError()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError()
+        return left
+
+    remaining()
+    proc = subprocess.Popen([path, "app-server", "--stdio"], start_new_session=True,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     buf = bytearray()
 
-    def send(obj):
-        if proc.stdin is None:
-            raise RuntimeError("Codex stdin 不可用")
-        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-        proc.stdin.write(data)
+    def send(frame):
+        remaining()
+        proc.stdin.write(json.dumps(frame).encode() + b"\n")
         proc.stdin.flush()
 
-    def read_frame(target_id=None):
-        nonlocal buf
+    def receive(expected):
         while True:
-            if deadline - time.monotonic() <= 0:
-                raise RuntimeError("刷新超时")
-            if b"\n" in buf:
-                idx = buf.index(b"\n")
-                line = bytes(buf[:idx])
-                del buf[:idx+1]
-                text = line.decode("utf-8", errors="replace").strip()
-                if not text:
+            left = remaining()
+            end = buf.find(b"\n")
+            if (len(buf) if end < 0 else end) > _CODEX_FRAME_MAX_BYTES:
+                raise ValueError()
+            if end < 0:
+                if not select.select([proc.stdout], [], [], min(left, 0.05))[0]:
                     continue
-                if len(text) > _CODEX_FRAME_MAX_BYTES:
-                    continue
-                try:
-                    frame = json.loads(text)
-                except ValueError:
-                    continue
-                if not isinstance(frame, dict):
-                    continue
-                if target_id is not None and frame.get("id") != target_id:
-                    # 跳过通知与其它 id
-                    if "method" in frame and "id" not in frame:
-                        continue
-                    if frame.get("id") is None:
-                        continue
-                    # 错误帧仍按 id 过滤
-                    continue
-                return frame
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise RuntimeError("刷新超时")
-            fd = proc.stdout.fileno() if proc.stdout else None
-            if fd is None:
-                raise RuntimeError("Codex stdout 不可用")
-            ready, _, _ = select.select([fd], [], [], rem)
-            if not ready:
-                raise RuntimeError("刷新超时")
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                raise EOFError("Codex 进程提前退出")
-            buf.extend(chunk)
-            if len(buf) > _CODEX_FRAME_MAX_BYTES * 2:
-                raise RuntimeError("Codex 输出过大")
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise EOFError()
+                buf.extend(chunk)
+                continue
+            frame = json.loads(buf[:end].decode("utf-8"))
+            del buf[:end + 1]
+            if not isinstance(frame, dict):
+                raise ValueError()
+            if type(frame.get("id")) is not int or frame["id"] != expected:
+                continue
+            if "error" in frame:
+                raise_codex_error(frame["error"])
+            if not isinstance(frame.get("result"), dict):
+                raise ValueError()
+            return frame["result"]
 
-    result_frame = None
     try:
-        send({"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "wane", "title": "Wane", "version": "0.5.0"}, "capabilities": {}}})
-        init_frame = read_frame(1)
-        if isinstance(init_frame, dict) and init_frame.get("error"):
-            cat, status, safe = classify_codex_error(init_frame)
-            if cat == "auth":
-                raise CodexAuthError(safe, status=status or 401)
-            if cat == "rate_limit":
-                raise CodexRateLimitError(429, safe)
-            if cat == "backend":
-                raise CodexBackendRejected(safe)
-            raise RuntimeError(safe)
+        send({"method": "initialize", "id": 1, "params": {
+            "clientInfo": {"name": "wane", "title": "Wane", "version": "0.5.0"}, "capabilities": {}}})
+        receive(1)
         send({"method": "initialized"})
-        send({"method": "account/rateLimits/read", "id": 2, "params": {"excludeResetCreditDetails": True}})
-        result_frame = read_frame(2)
-        if isinstance(result_frame, dict) and result_frame.get("error"):
-            cat, status, safe = classify_codex_error(result_frame)
-            if cat == "auth":
-                raise CodexAuthError(safe, status=status or 401)
-            if cat == "rate_limit":
-                raise CodexRateLimitError(429, safe)
-            if cat == "backend":
-                raise CodexBackendRejected(safe)
-            raise RuntimeError(safe)
-        # close stdin
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=max(0.1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("刷新超时")
-        _current_codex_proc = None
-        result = result_frame.get("result") if isinstance(result_frame, dict) else None
-        selected = _select_codex_rate_limits(result)
-        return selected, result
-    except Exception:
-        # terminate process group
-        if proc.poll() is None:
+        send({"method": "account/rateLimits/read", "id": 2,
+              "params": {"excludeResetCreditDetails": True}})
+        result = receive(2)
+        proc.stdin.close()
+        while proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=2)
+                proc.wait(timeout=min(remaining(), 0.05))
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
-        _current_codex_proc = None
+                continue
+        remaining()
+        return result
+    except BaseException:
+        _stop_codex(proc)
         raise
+    finally:
+        proc.stdout.close()
+        proc.stdin.close()
 
 
-def _select_codex_rate_limits(result):
-    if not isinstance(result, dict):
+def codex_snapshot(result, now):
+    if "rateLimitsByLimitId" in result:
+        buckets = result["rateLimitsByLimitId"]
+        bucket = buckets.get("codex") if isinstance(buckets, dict) else None
+    else:
+        bucket = result.get("rateLimits")
+        if not isinstance(bucket, dict) or bucket.get("limitId") != "codex":
+            bucket = None
+    snapshot = {"source": "app-server-v1", "ts": now}
+    if not isinstance(bucket, dict):
+        return snapshot
+    for window in (bucket.get("primary"), bucket.get("secondary")):
+        if not isinstance(window, dict):
+            continue
+        minutes = window.get("windowDurationMins")
+        key = "primary" if minutes == 300 else "secondary" if minutes == 10080 else None
+        pct = _finite_number(window.get("usedPercent"))
+        reset = _finite_number(window.get("resetsAt"))
+        if key and pct is not None and pct >= 0 and reset and now < reset < 253402214400:
+            snapshot[key + "Pct"] = pct
+            snapshot[key + "ResetsAt"] = int(reset)
+    return snapshot
+
+
+def codex_visible(snapshot, now):
+    if not snapshot or snapshot.get("source") != "app-server-v1":
         return None
-    by = result.get("rateLimitsByLimitId")
-    if isinstance(by, dict):
-        if "codex" in by and isinstance(by["codex"], dict):
-            return by["codex"]
-        # 映射缺失且仅单桶时兼容 result.rateLimits
-    rl = result.get("rateLimits")
-    if isinstance(rl, dict):
-        lid = rl.get("limitId") if rl.get("limitId") is not None else rl.get("limit_id")
-        if lid in (None, "codex"):
-            return rl
-    return None
+    out = dict(snapshot)
+    for key in ("primary", "secondary"):
+        if (_finite_number(out.get(key + "ResetsAt")) or 0) <= now:
+            out.pop(key + "Pct", None)
+            out.pop(key + "ResetsAt", None)
+    return out if "primaryPct" in out or "secondaryPct" in out else None
 
 
-def _codex_window_to_dict(window):
-    if not isinstance(window, dict):
-        return None
-    pct = _finite_number(window.get("usedPercent") if window.get("usedPercent") is not None else window.get("used_percent"))
-    if pct is None or pct < 0:
-        return None
-    reset_raw = window.get("resetsAt") if window.get("resetsAt") is not None else window.get("resets_at")
-    reset = 0
-    num = _finite_number(reset_raw)
-    if num is not None and num > 0:
-        reset = int(num) if num < 1e12 else int(num / 1000.0)
-    elif isinstance(reset_raw, str) and reset_raw:
-        ep = _parse_iso_epoch(reset_raw)
-        if ep:
-            reset = int(ep)
-    return pct, reset
+def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
+    guard = _guardrails_entry(state, "codex", create=True)
+    errors = state.setdefault("lastErrors", {})
+    paused = guard.get("paused")
+    backoff = _read_backoff(state, "codex")
+    limited = _backoff_active(backoff, now)
+    last = _finite_number(guard.get("attempt"))
+    ttl = min(600, max(300, cfg["display"]["cacheSeconds"]["fetch"]))
+    due = last is None or now - last >= ttl
+    # Only reuse a snapshot observed by this worker. A restart loses login continuity.
+    cached = codex_visible(state.get("codex"), now)
+    if not ctx or not cached or ctx.codex_ts != cached.get("ts") or paused:
+        cached = None
+    error = errors.get("codex")
+    if paused and not limited and error == "请求受限，稍后自动重试":
+        error = paused
+    if limited or (paused and not recover) or not allowed() or _stopping or (
+            manual_throttled(guard, now) if manual or recover else not due):
+        return cached, error, bool(error and cached), False
 
-
-def fetch_codex(run=None, bin_path=None, now=None, timeout=None, index=None, **kwargs):
-    if bin_path is None:
-        bin_path = kwargs.get("codex_bin") or kwargs.get("cli") or kwargs.get("path")
-    if bin_path is None and callable(run):
-        try:
-            r = run()
-            if isinstance(r, str) and os.path.isfile(r):
-                bin_path = r
-            elif isinstance(r, dict) and r.get("bin_path"):
-                bin_path = r.get("bin_path")
-        except Exception:
-            pass
-    if bin_path is None:
-        try:
-            bin_path = find_codex()
-        except RuntimeError:
-            raise
-    if not bin_path:
-        raise RuntimeError("未安装")
-    tnow = time.time() if now is None else float(now)
-    timeout_val = 10 if timeout is None else timeout
-    selected, _ = _run_codex_app_server(bin_path, timeout=timeout_val)
-    if not isinstance(selected, dict):
-        raise RuntimeError("Codex 会话中没有额度数据")
-    primary = selected.get("primary") or selected.get("primaryWindow") or selected.get("primary_window")
-    secondary = selected.get("secondary") or selected.get("secondaryWindow") or selected.get("secondary_window")
-    p_pct, p_reset = 0.0, 0
-    if isinstance(primary, dict):
-        r = _codex_window_to_dict(primary)
-        if r is not None:
-            p_pct, p_reset = r
-    s_pct, s_reset = 0.0, 0
-    if isinstance(secondary, dict):
-        r = _codex_window_to_dict(secondary)
-        if r is not None:
-            s_pct, s_reset = r
-    if primary is None and secondary is None and not selected.get("primary") and not selected.get("secondary"):
-        # maybe flat fields
-        if "primaryPct" in selected:
-            p_pct = float(selected.get("primaryPct") or 0.0)
-            p_reset = int(selected.get("primaryResetsAt") or 0)
-        if "secondaryPct" in selected:
-            s_pct = float(selected.get("secondaryPct") or 0.0)
-            s_reset = int(selected.get("secondaryResetsAt") or 0)
-    if p_reset == 0 and s_reset == 0 and p_pct == 0 and s_pct == 0:
-        # no usable window
-        pass
-    return {
-        "ts": tnow,
-        "primaryPct": float(p_pct),
-        "primaryResetsAt": int(p_reset or 0),
-        "secondaryPct": float(s_pct),
-        "secondaryResetsAt": int(s_reset or 0),
-    }
+    guard["attempt"] = now
+    if manual or recover:
+        guard["manualTs"] = now
+    if not save_state(state):
+        return cached, paused or "暂时离线", bool(cached), False
+    try:
+        result = _run_codex_app_server(find_codex(cfg), allowed)
+        snapshot = codex_snapshot(result, time.time())
+        if paused and not codex_visible(snapshot, time.time()):
+            raise CodexRejected(paused)
+    except (CredentialError, CodexRejected) as exc:
+        error = str(exc)
+        guard["paused"] = error
+        guard.pop("backoff", None)
+        cached = None
+    except HttpStatusError as exc:
+        count = (backoff["count"] if backoff else 0) + 1
+        error = str(exc)
+        _set_backoff(state, "codex", count, now + compute_backoff_seconds(count), error, now)
+    except FileNotFoundError:
+        error, cached = "未安装 Codex", None
+    except TimeoutError:
+        error = "刷新超时"
+    except Exception:
+        error = "暂时离线"
+    else:
+        guard.pop("paused", None)
+        guard.pop("backoff", None)
+        errors.pop("codex", None)
+        state["codex"] = snapshot
+        if ctx:
+            ctx.codex_ts = snapshot["ts"]
+        save_state(state)
+        return codex_visible(snapshot, time.time()), None, False, True
+    if paused and error in ("暂时离线", "刷新超时"):
+        error = paused
+    errors["codex"] = error
+    if not cached:
+        state.pop("codex", None)
+    save_state(state)
+    return cached, error, bool(cached), False
 
 
 def parse_agy_usage(stdout, now=None):
@@ -1893,8 +1765,7 @@ def update_last_errors(last_errors, entries, skip_network=False):
 
 
 def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=None,
-                    manual=False, now=None, skip_fetch=False, last_error=None,
-                    bypass_backoff=True, allow_circuit_clear=False, recover=False):
+                    manual=False, now=None, skip_fetch=False, last_error=None):
     if not enabled:
         return None, None, False, False
     now_val = time.time() if now is None else float(now)
@@ -1915,17 +1786,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         return skipped_result(fallback, cached_err, read_last_error(last_error, current_cid), circ_err, active_backoff["error"] if active_backoff else None)
 
     if circuit is not None:
-        clear = False
-        if recover:
-            clear = True
-        elif allow_circuit_clear:
-            clear = True
-        elif current_cid is not None and current_cid != circuit["credId"]:
-            clear = True
-        elif manual and current_cid is not None:
-            # 网络源手动刷新可清熔断；Codex 等无凭据源由 allow_circuit_clear/recover 控制
-            clear = True
-        if clear:
+        if current_cid is None or current_cid != circuit["credId"] or manual:
             _clear_circuit(state, key)
             circuit = None
             if manual:
@@ -1935,10 +1796,8 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             return None, circuit["error"], False, True
 
     if active_backoff is not None:
-        if manual and bypass_backoff:
+        if manual:
             fresh = False
-        elif manual and not bypass_backoff:
-            return (fallback, active_backoff["error"], True, False) if fallback else (None, active_backoff["error"], False, False)
         else:
             return (fallback, active_backoff["error"], True, False) if fallback else (None, active_backoff["error"], False, False)
 
@@ -1948,18 +1807,15 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
     try:
         data = fetcher()
     except CredentialError as exc:
-        if getattr(exc, "status", None) in (401, 403):
-            cid = current_cid if current_cid else ("codex" if key == "codex" else None)
-            if cid:
-                _set_circuit(state, key, exc.status, cid, str(exc), now_val)
-                _clear_backoff(state, key)
+        if getattr(exc, "status", None) in (401, 403) and current_cid:
+            _set_circuit(state, key, exc.status, current_cid, str(exc), now_val)
+            _clear_backoff(state, key)
         return None, str(exc), False, True
     except Exception as exc:
         status = getattr(exc, "status", None)
         if status in (401, 403):
-            cid = current_cid if current_cid else ("codex" if key == "codex" else None)
-            if cid:
-                _set_circuit(state, key, status, cid, str(exc), now_val)
+            if current_cid:
+                _set_circuit(state, key, status, current_cid, str(exc), now_val)
                 _clear_backoff(state, key)
             return None, str(exc), False, True
         if status == 429:
@@ -2075,12 +1931,13 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     def add_col(label, value, tone):
         columns.append({"label": label, "value": value, "color": COLOR[tone]})
 
+    codex = codex_visible(codex, time.time())
+    codex_status = codex_err or ("正常" if codex else "暂无数据")
     if places["codex"][0]:
-        if codex:
-            p, s = codex.get("primaryPct", 0.0), codex.get("secondaryPct", 0.0)
-            add_col("ChatGPT", "%d%%\u200a/\u200a%d%%" % (int(round(p)), int(round(s))), level(max(p, s), warn, danger))
-        elif codex_err:
-            add_col("ChatGPT", "--", "danger")
+        values = [(codex or {}).get(k + "Pct") for k in ("primary", "secondary")]
+        valid = [v for v in values if v is not None]
+        value = "\u200a/\u200a".join("--" if v is None else "%d%%" % round(v) for v in values)
+        add_col("ChatGPT", value if valid else "--", level(max(valid), warn, danger) if valid else "muted")
     if places["claude"][0]:
         cp = claude_primary_pcts(claude)
         if cp:
@@ -2174,12 +2031,18 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
 
     if places["codex"][1]:
         blk = blocks["codex"]
-        if codex:
-            blk.extend([sep, section_title("ChatGPT")])
-            append_window(blk, "codex", "primary", "5小时额度", codex.get("primaryPct", 0.0), codex.get("primaryResetsAt", 0))
-            append_window(blk, "codex", "secondary", "周额度", codex.get("secondaryPct", 0.0), codex.get("secondaryResetsAt", 0))
-        elif codex_err:
-            blk.extend([sep] + empty_rows("ChatGPT 不可用", codex_err, source="codex"))
+        blk.extend([sep, section_title("ChatGPT")])
+        if codex_err or not codex:
+            line = codex_status
+            if codex:
+                stamp = datetime.fromtimestamp(codex["ts"])
+                line += " · 快照于 " + stamp.strftime("%H:%M" if stamp.date() == datetime.fromtimestamp(time.time()).date() else "%m/%d %H:%M")
+            blk.append(note(line))
+        for key, label in (("primary", "5小时额度"), ("secondary", "周额度")):
+            if codex and key + "Pct" in codex:
+                append_window(blk, "codex", key, label, codex[key + "Pct"], codex[key + "ResetsAt"], suppress_trend=codex_stale)
+            elif codex:
+                blk.append(note("\t" + label + "  --"))
 
     if places["claude"][1]:
         blk = blocks["claude"]
@@ -2314,7 +2177,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         "claude": (claude, claude_stale), "agy": (agy, agy_stale), "commandcode": (commandcode, commandcode_stale),
     }
     stale = any((places[k][0] or places[k][1]) and st for k, (_, st) in sources_map.items())
-    if stale:
+    if any(st and any(places[k]) for k, (_, st) in sources_map.items() if k != "codex"):
         menu.append(item("数据为缓存值（刷新失败）", tone="warn", style="note", size=12))
     shown = {k: (d if (places[k][0] or places[k][1]) else None) for k, (d, _) in sources_map.items()}
     data_ts = latest_ts(*shown.values())
@@ -2325,7 +2188,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     try:
         import notify
         notify_on = notify.notifications_enabled(cfg)
-        alert_list = notify.collect_alerts(cfg, shown["cursor"], shown["deepseek"], shown["codex"], level, shown["claude"], shown["agy"], shown["commandcode"])
+        alert_list = notify.collect_alerts(cfg, shown["cursor"], shown["deepseek"], None if codex_stale or codex_err else shown["codex"], level, shown["claude"], shown["agy"], shown["commandcode"])
     except Exception:
         alert_list = []
 
@@ -2335,7 +2198,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             claude=claude, claude_err=claude_err, commandcode=commandcode, commandcode_err=commandcode_err,
         )
     return {
-        "updatedAtEpoch": time.time(), "stale": stale, "columns": columns, "menu": menu,
+        "codexStatus": codex_status, "updatedAtEpoch": time.time(), "stale": stale, "columns": columns, "menu": menu,
         "sourceOrder": order, "notificationsEnabled": notify_on, "alerts": alert_list, "credentials": credentials,
     }
 
@@ -2360,9 +2223,10 @@ def _keychain_db_fingerprint():
 
 
 class WorkerContext:
-    """常驻 worker 内存缓存：复用配置、Codex 增量索引和线程安全的 Keychain 指纹缓存。"""
+    """常驻 worker 内存缓存：复用配置和线程安全的 Keychain 指纹缓存。"""
 
     def __init__(self):
+        self.codex_ts = None
         self.cfg_sig = None
         self.cfg = None
         self.kc_lock = threading.Lock()
@@ -2440,26 +2304,26 @@ def _read_provider_secret(key, cfg, ctx=None, force=False):
     return res
 
 
-def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kwargs):
+def run_refresh(manual=False, ctx=None, recover_codex=False, permit=None):
+    # Serialize the state transaction across worker and single-shot fallback.
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(os.path.join(CACHE_DIR, "refresh.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _refresh(manual, ctx, recover_codex, lambda: bool(permit and os.path.isfile(permit)))
+
+
+def _refresh(manual, ctx, recover_codex, allowed):
     cfg = ctx.get_config() if ctx is not None else load_config()
     state = load_state()
     now = time.time()
     manual_net, skip_net = network_manual_skip(manual, state, now)
-    recover_set = set()
-    if recover is True:
-        recover_set.add("codex")
-    if recover is False:
-        pass
-    if isinstance(recover, str):
-        recover_set.add(recover)
-    if isinstance(recover, (list, tuple, set)):
-        recover_set.update(recover)
-    if recover_codex or kwargs.get("recoverCodex") or kwargs.get("recover_codex"):
-        recover_set.add("codex")
-    if isinstance(state.get("codexRecover"), (int, float)) and state.get("codexRecover"):
-        recover_set.add("codex")
-        state.pop("codexRecover", None)
-    last_errors = state.get("lastErrors") if isinstance(state.get("lastErrors"), dict) else {}
+    if not isinstance(state.get("lastErrors"), dict):
+        state["lastErrors"] = {}
+    last_errors = state["lastErrors"]
+    if not isinstance(state.get("codex"), dict) or state["codex"].get("source") != "app-server-v1":
+        state.pop("codex", None)
+        if not (state.get("guardrails") or {}).get("codex"):
+            last_errors.pop("codex", None)
     ttl = cfg["display"]["cacheSeconds"]
 
     def cached(key):
@@ -2468,6 +2332,8 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
 
     enabled = {k: any(source_places(cfg, k, default=(k not in ("agy", "commandcode")))) for k in SOURCE_ORDER_DEFAULT}
     net_keys = ("claude", "cursor", "deepseek", "commandcode")
+    if recover_codex:
+        enabled["codex"] = True
 
     # 1. 进入线程池前统一检查 Keychain 指纹，仅将未命中缓存的启用源提交线程池并发读取
     secrets, cred_snapshot = {}, {k: None for k in net_keys}
@@ -2494,21 +2360,21 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
             if ctx is not None and kc_fp is not None:
                 ctx.store_keychain_results(kc_fp, fetched_kc)
 
-    def is_fresh(key, local=False):
+    def is_fresh(key):
         c = cached(key)
         if not c or c.get("error"):
             return False
-        if not local and key != "agy":
+        if key not in ("agy", "codex"):
             cid = cred_snapshot.get(key)
             if not cid or c.get("credId") != cid:
                 return False
             if key == "cursor" and "grok" not in c:
                 return False
         ts = _finite_number(c.get("ts") or 0)
-        limit = ttl["local"] if local else ttl["fetch"]
+        limit = ttl["fetch"]
         return ts is not None and 0 <= (now - ts) < limit
 
-    fresh_map = {k: (is_fresh(k, local=(k == "codex")) if enabled[k] else False) for k in SOURCE_ORDER_DEFAULT}
+    fresh_map = {k: (is_fresh(k) if enabled[k] else False) for k in SOURCE_ORDER_DEFAULT}
 
     # 2. 并发执行所有到期数据源采集（各源只读写各自状态槽）
     fetchers = {
@@ -2516,13 +2382,11 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
         "deepseek": lambda: fetch_deepseek(cfg["deepseek"]["keychainService"], key=secrets.get("deepseek")),
         "claude": lambda: fetch_claude(claude_service_name(cfg), key=secrets.get("claude")),
         "commandcode": lambda: fetch_commandcode(commandcode_service_name(cfg), key=secrets.get("commandcode")),
-        "codex": lambda: fetch_codex(),
         "agy": fetch_agy,
     }
     results = {}
     cache_hits = {k: False for k in SOURCE_ORDER_DEFAULT}
-    guard_keys = net_keys + ("codex",)
-    sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in guard_keys}
+    sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in net_keys}
 
     def run_one(k):
         if k in net_keys:
@@ -2533,14 +2397,10 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
                 manual=manual_net, skip_fetch=skip_net, last_error=last_errors.get(k), now=now,
             )
         if k == "codex":
-            c = cached("codex")
-            cache_hits["codex"] = bool(enabled["codex"] and not manual and fresh_map["codex"] and c is not None and not c.get("error"))
-            return resolve_guarded(
-                "codex", enabled["codex"], fetchers["codex"], c, fresh_map["codex"] and not manual,
-                sub_states["codex"], current_cid=None, manual=manual, skip_fetch=skip_net,
-                last_error=last_errors.get("codex"), now=now, bypass_backoff=False,
-                allow_circuit_clear=False, recover=("codex" in recover_set),
-            )
+            data, err, stale, sampled = resolve_codex(
+                cfg, state, time.time(), manual, recover_codex, lambda: not skip_net and allowed(), ctx)
+            cache_hits[k] = not sampled
+            return data, err, stale, False
         # agy
         if not enabled["agy"]:
             return None, None, False, False
@@ -2567,7 +2427,7 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
 
     # 合并 guardrails 子状态回主 state
     merged_guardrails = dict(state.get("guardrails") or {})
-    for k in guard_keys:
+    for k in net_keys:
         g_entry = (sub_states[k].get("guardrails") or {}).get(k)
         if g_entry:
             merged_guardrails[k] = g_entry
@@ -2592,6 +2452,8 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
 
     for k in SOURCE_ORDER_DEFAULT:
         d, drop = data_map[k], results[k][3]
+        if k == "codex":
+            continue
         if drop:
             state.pop(k, None)
         elif d is not None and not d.get("error"):
@@ -2600,7 +2462,7 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
     err_entries = [
         (k, data_map[k], results[k][1], results[k][2], fresh_map[k] and not manual_net, cred_snapshot[k])
         for k in net_keys
-    ] + [("codex", data_map["codex"], results["codex"][1], results["codex"][2], fresh_map["codex"] and not manual)] + [("agy", data_map["agy"], results["agy"][1], results["agy"][2], fresh_map["agy"] and not manual_net)]
+    ] + [("agy", data_map["agy"], results["agy"][1], results["agy"][2], fresh_map["agy"] and not manual_net)]
     update_last_errors(last_errors, err_entries, skip_network=skip_net)
     if last_errors:
         state["lastErrors"] = last_errors
@@ -2613,7 +2475,7 @@ def run_refresh(manual=False, ctx=None, recover=False, recover_codex=False, **kw
         k: data_map[k]
         for k in SOURCE_ORDER_DEFAULT
         if enabled[k] and not cache_hits[k] and not results[k][2] and not results[k][1]
-        and (k == "codex" or not skip_net) and isinstance(data_map[k], dict) and not data_map[k].get("error")
+        and not skip_net and isinstance(data_map[k], dict) and not data_map[k].get("error")
     }
     try:
         record_histories(cfg, fetched, now)
@@ -2648,13 +2510,11 @@ def run_worker():
     """常驻 NDJSON worker：消灭每 60s 的 bash + python3 进程启停与模块重解析开销。"""
     import notify
     def _handle_term(signum, frame):
-        _kill_current_codex()
+        global _stopping
+        _stopping = True
         raise SystemExit(0)
-    try:
-        signal.signal(signal.SIGTERM, _handle_term)
-        signal.signal(signal.SIGINT, _handle_term)
-    except Exception:
-        pass
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
     ctx = WorkerContext()
     verifiers = {"cursor": verify_cursor_token, "deepseek": verify_deepseek_key, "claude": verify_claude_key, "commandcode": verify_commandcode_key}
     for raw in sys.stdin:
@@ -2667,7 +2527,8 @@ def run_worker():
             if cmd == "ping":
                 out = {"ok": True}
             elif cmd == "refresh":
-                out = run_refresh(manual=bool(req.get("manual")), ctx=ctx)
+                out = run_refresh(manual=bool(req.get("manual")), ctx=ctx,
+                                  recover_codex=req.get("recoverCodex") is True, permit=req.get("codexPermit"))
             elif cmd == "plan-notifications":
                 out = notify.cli_plan(req)
             elif cmd == "verify" and req.get("kind") in verifiers:

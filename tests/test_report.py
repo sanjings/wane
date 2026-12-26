@@ -3,7 +3,7 @@
 """Property tests & exhaustive FSM verification for lib/report.py.
 
 Covers ALL historical report.py bug fixes (38-commit audit) plus counterexamples
-CE2, CE4, CE5, CE6, CE7, CE9, CE10, plus incremental Codex scan & worker mode.
+CE2, CE4, CE5, CE6, CE7, CE9, CE10, plus Codex stdio & worker mode.
 """
 
 import json
@@ -23,28 +23,6 @@ import report
 from pbt import Gen, check_exhaustive, forall
 
 
-def _write_jsonl(path, records):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec) + "\n")
-
-
-def _codex_rec(ts, p_pct=None, p_reset=None, s_pct=None, s_reset=None, limit_id="codex"):
-    rl = {}
-    if limit_id is not None:
-        rl["limit_id"] = limit_id
-    if p_pct is not None:
-        rl["primary"] = {"used_percent": p_pct}
-        if p_reset is not None:
-            rl["primary"]["resets_at"] = p_reset
-    if s_pct is not None:
-        rl["secondary"] = {"used_percent": s_pct}
-        if s_reset is not None:
-            rl["secondary"]["resets_at"] = s_reset
-    return {"timestamp": ts, "payload": {"rate_limits": rl}}
-
-
 def run_all():
     # --- P3 (CE7): RFC 3339 / ISO-8601 parsing with 1-9 fractional digits & z/Z ---
     @forall(
@@ -58,7 +36,7 @@ def run_all():
         text = "2026-12-26T09:00:00%s%s" % (frac, tz)
         ep = report.parse_time(text)
         assert ep > 1_700_000_000, "failed to parse %r -> %r" % (text, ep)
-        assert report._epoch_from_iso(text) is not None
+        assert report._parse_iso_epoch(text) is not None
 
     # --- P4 (c1d8d77 + CE9): normalize_config safety & invariants ---
     @forall(
@@ -77,7 +55,7 @@ def run_all():
             "deepseek": {"lowBalanceThreshold": local_s},
         })
         assert cfg["display"]["cacheSeconds"]["fetch"] >= report.FETCH_CACHE_MIN_SECONDS
-        assert cfg["display"]["cacheSeconds"]["local"] >= 0
+        assert "local" not in cfg["display"]["cacheSeconds"]
         assert math.isfinite(cfg["thresholds"]["warn"]) and math.isfinite(cfg["thresholds"]["danger"])
         assert cfg["thresholds"]["warn"] <= cfg["thresholds"]["danger"]
         assert cfg["display"]["barWidth"] >= 0
@@ -121,6 +99,8 @@ def run_all():
 
     # --- P10: Menu payload, Agy parsing, Worker NDJSON protocol ---
     _check_menu_agy_and_worker()
+    import test_codex
+    test_codex.run()
 
     sys.stdout.write("report self-test ok (guardrails-fsm=%d states)\n" % fsm_states)
     return 0
