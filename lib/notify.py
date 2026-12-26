@@ -170,12 +170,16 @@ def collect_alerts(cfg, cursor, deepseek, codex, level_fn, claude=None, agy=None
         if alert:
             alerts.append(alert)
 
-    if isinstance(codex, dict):
+    if isinstance(codex, dict) and not codex.get("error"):
+        now_ts = time.time()
         for metric, key, p_key, r_key in (
             ("5小时额度", "codex.primary", "primaryPct", "primaryResetsAt"),
             ("周额度", "codex.secondary", "secondaryPct", "secondaryResetsAt"),
         ):
-            add(_usage_alert(level_fn, "ChatGPT", metric, key, codex.get(p_key, 0.0), codex.get(r_key, 0), warn, danger))
+            reset = codex.get(r_key) or 0
+            if not reset or reset <= now_ts:
+                continue
+            add(_usage_alert(level_fn, "ChatGPT", metric, key, codex.get(p_key, 0.0), reset, warn, danger))
 
     if isinstance(cursor, dict):
         cycle_end = cursor.get("cycleEnd") or 0
