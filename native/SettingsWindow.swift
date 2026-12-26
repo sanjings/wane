@@ -28,7 +28,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var checkingGuide = false
     private let recheck: () -> Void
     private var codexStatus: String
-    private let codexLabel = NSTextField(labelWithString: "")
+    private let codexLabel = wrappingLabel("", size: 12, color: .secondaryLabelColor, maxWidth: 270)
     private lazy var detect = NSButton(title: "重新检测", target: self, action: #selector(checkCodex))
 
     static func updateCodex(_ status: String?) {
@@ -40,9 +40,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func renderCodex() {
-        codexLabel.stringValue = codexStatus
+        codexLabel.stringValue = SettingsFormLayout.codexGuidance(codexStatus)
         detect.isEnabled = SettingsFormLayout.canCheckCodex(codexStatus)
-        if guideSession?.current == .codex { renderGuide(); resizeDocument() }
+        if guideSession?.current == .codex { renderGuide() }
+        resizeDocument()
     }
 
     @objc private func checkCodex() {
@@ -198,7 +199,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                             row.orientation = .vertical
                             row.alignment = .leading
                             row.addArrangedSubview(top)
-                            codexLabel.textColor = .secondaryLabelColor
                             row.addArrangedSubview(makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [codexLabel, detect]))
                             renderCodex()
                         }

@@ -22,6 +22,15 @@ extension SettingsFormLayout {
     }
 
     private static func runSelfTest() throws {
+        precondition(codexGuidance("未安装 Codex").contains("安装 Codex"))
+        for status in ["未登录 Codex", "已安装，待登录", "登录已过期", "请重新登录 Codex"] {
+            precondition(codexGuidance(status).contains("登录") && canCheckCodex(status))
+        }
+        for status in ["请求受限，稍后自动重试", "暂时离线", "刷新超时"] {
+            precondition(codexGuidance(status).contains("自动重试"))
+        }
+        precondition(codexGuidance("暂时离线").contains("检查网络"))
+        precondition(codexGuidance("正在检测…") == "正在检测…")
         for status in ["未安装 Codex", "未登录 Codex", "登录已过期"] { precondition(canCheckCodex(status)) }
         for status in ["正常", "请求受限，稍后自动重试", "暂时离线", "刷新超时", "正在检测…"] {
             precondition(!canCheckCodex(status))
