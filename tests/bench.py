@@ -18,48 +18,6 @@ def _ms(sec):
     return sec * 1000.0
 
 
-def bench_codex_incremental():
-    with tempfile.TemporaryDirectory() as td:
-        filler = json.dumps({"type": "response_item", "payload": {"text": "x" * 4000}}) + "\n"
-        rl = json.dumps({
-            "timestamp": "2026-12-26T09:00:00Z",
-            "payload": {"rate_limits": {"limit_id": "codex", "primary": {"used_percent": 42, "resets_at": 1_800_000_000}, "secondary": {"used_percent": 15, "resets_at": 1_800_500_000}}},
-        }) + "\n"
-        files = []
-        for i in range(30):
-            p = os.path.join(td, "rollout-%02d.jsonl" % i)
-            with open(p, "w", encoding="utf-8") as f:
-                for _ in range(500):
-                    f.write(filler)
-                f.write(rl)
-            files.append((1_700_000_000.0 + i, p))
-        files.sort(reverse=True)
-
-        t0 = time.perf_counter()
-        report.newest_codex_limits(files)
-        cold_full_ms = _ms(time.perf_counter() - t0)
-
-        index = {}
-        report.newest_codex_limits(files, index=index)
-        runs = 20
-        t0 = time.perf_counter()
-        for _ in range(runs):
-            report.newest_codex_limits(files, index=index)
-        warm_hit_ms = _ms(time.perf_counter() - t0) / runs
-
-        # Append one new turn to newest file
-        with open(files[0][1], "a", encoding="utf-8") as f:
-            f.write(json.dumps({
-                "timestamp": "2026-12-26T09:05:00Z",
-                "payload": {"rate_limits": {"limit_id": "codex", "primary": {"used_percent": 55, "resets_at": 1_800_000_000}}},
-            }) + "\n")
-        t0 = time.perf_counter()
-        merged, _ = report.newest_codex_limits(files, index=index)
-        append_inc_ms = _ms(time.perf_counter() - t0)
-        assert merged["primary"]["used_percent"] == 55
-        return cold_full_ms, warm_hit_ms, append_inc_ms
-
-
 def bench_worker_vs_oneshot():
     py = sys.executable
     report_py = os.path.join(ROOT, "lib", "report.py")
@@ -111,13 +69,10 @@ def bench_selftests():
 
 
 def main():
-    cold_codex, warm_codex, inc_codex = bench_codex_incremental()
     cold_import, oneshot_notify, worker_notify = bench_worker_vs_oneshot()
     tests = bench_selftests()
 
     print("=== Wane Benchmark Results ===")
-    print("Codex 60MB scan (30 x 2MB): cold=%.2f ms | warm_hit=%.3f ms (%.1fx) | append_1_turn=%.3f ms (%.1fx)"
-          % (cold_codex, warm_codex, cold_codex / max(warm_codex, 1e-6), inc_codex, cold_codex / max(inc_codex, 1e-6)))
     print("Notify plan dispatch: one-shot=%.2f ms | warm_worker=%.3f ms (%.1fx)"
           % (oneshot_notify, worker_notify, oneshot_notify / max(worker_notify, 1e-6)))
     print("Python import report.py (-B): %.2f ms (before refactor: ~33.5 ms)" % cold_import)

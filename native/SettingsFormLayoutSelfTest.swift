@@ -22,6 +22,19 @@ extension SettingsFormLayout {
     }
 
     private static func runSelfTest() throws {
+        precondition(codexGuidance("未安装 Codex").contains("安装 Codex"))
+        for status in ["未登录 Codex", "已安装，待登录", "登录已过期", "请重新登录 Codex"] {
+            precondition(codexGuidance(status).contains("登录") && canCheckCodex(status))
+        }
+        for status in ["请求受限，稍后自动重试", "暂时离线", "刷新超时"] {
+            precondition(codexGuidance(status).contains("自动重试"))
+        }
+        precondition(codexGuidance("暂时离线").contains("检查网络"))
+        precondition(codexGuidance("正在检测…") == "正在检测…")
+        for status in ["未安装 Codex", "未登录 Codex", "登录已过期"] { precondition(canCheckCodex(status)) }
+        for status in ["正常", "请求受限，稍后自动重试", "暂时离线", "刷新超时", "正在检测…"] {
+            precondition(!canCheckCodex(status))
+        }
         try expectSections()
         try expectCopy()
         try expectCloseBehavior()
@@ -102,7 +115,7 @@ extension SettingsFormLayout {
             where !primaryRows.contains(row) || advancedRows.contains(row) {
             throw SettingsFormLayoutTestFailure(description: "常用开关或阈值不在首屏：\(row)")
         }
-        for row in [Row.deepseekService, .claudeService, .commandcodeService, .cacheFetch, .cacheLocal, .configPath]
+        for row in [Row.deepseekService, .claudeService, .commandcodeService, .cacheFetch, .configPath]
             where primaryRows.contains(row) || !advancedRows.contains(row) {
             throw SettingsFormLayoutTestFailure(description: "钥匙串、缓存或配置路径不应出现在首屏：\(row)")
         }
@@ -154,7 +167,6 @@ extension SettingsFormLayout {
             || fieldLabel(for: .claudeService) != "Claude 钥匙串服务名"
             || fieldLabel(for: .commandcodeService) != "Command Code 钥匙串服务名"
             || fieldLabel(for: .cacheFetch) != "网络缓存（秒）"
-            || fieldLabel(for: .cacheLocal) != "本地缓存（秒）"
             || fieldLabel(for: .configPath) != "配置文件" {
             throw SettingsFormLayoutTestFailure(description: "高级区字段名称不对")
         }

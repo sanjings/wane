@@ -227,6 +227,14 @@ jobs:
             native/QuotaBarView.swift native/QuotaBarViewSelfTest.swift
           "$tmp/quota-bar-view-test"
 
+          swiftc -D WORKER_SELFTEST -o "$tmp/worker-test" \
+            native/main.swift native/MenuDetailLayout.swift native/QuotaBarView.swift \
+            native/UpdateCheck.swift native/SettingsConfig.swift native/SettingsFormLayout.swift \
+            native/OnboardingGuide.swift native/AutoStart.swift native/AutoStartSMAppService.swift \
+            native/SettingsWindow.swift native/QuotaNotifier.swift \
+            -framework Cocoa -framework UserNotifications -framework ServiceManagement
+          "$tmp/worker-test"
+
       - name: Python self-tests
         run: |
           set -euo pipefail

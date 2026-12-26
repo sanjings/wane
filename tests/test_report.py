@@ -3,7 +3,7 @@
 """Property tests & exhaustive FSM verification for lib/report.py.
 
 Covers ALL historical report.py bug fixes (38-commit audit) plus counterexamples
-CE2, CE4, CE5, CE6, CE7, CE9, CE10, plus incremental Codex scan & worker mode.
+CE2, CE4, CE5, CE6, CE7, CE9, CE10, plus Codex stdio & worker mode.
 """
 
 import json
@@ -23,82 +23,7 @@ import report
 from pbt import Gen, check_exhaustive, forall
 
 
-def _write_jsonl(path, records):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec) + "\n")
-
-
-def _codex_rec(ts, p_pct=None, p_reset=None, s_pct=None, s_reset=None, limit_id="codex"):
-    rl = {}
-    if limit_id is not None:
-        rl["limit_id"] = limit_id
-    if p_pct is not None:
-        rl["primary"] = {"used_percent": p_pct}
-        if p_reset is not None:
-            rl["primary"]["resets_at"] = p_reset
-    if s_pct is not None:
-        rl["secondary"] = {"used_percent": s_pct}
-        if s_reset is not None:
-            rl["secondary"]["resets_at"] = s_reset
-    return {"timestamp": ts, "payload": {"rate_limits": rl}}
-
-
 def run_all():
-    # --- P1 (CE6 + 06f2a88 + b295452 + 27c9fca): Codex merge commutativity & monotonicity ---
-    @forall(
-        "codex_merge_order_independent_and_monotonic",
-        Gen.ints(1, 5),
-        Gen.ints(0, 99999),
-        trials=120,
-    )
-    def _(n_records, subseed):
-        rng = random.Random(subseed)
-        base_reset = 1_800_000_000
-        # Generate records across 1 or 2 windows with jitter within each window
-        recs = []
-        w2 = rng.choice([False, True])
-        for i in range(n_records):
-            in_w2 = w2 and (i == n_records - 1 or rng.random() < 0.4)
-            anchor = base_reset + (18000 if in_w2 else 0)
-            jitter = rng.randint(-50, 50)
-            pct = round(rng.uniform(0.0, 100.0), 1)
-            ts = "2026-12-26T09:%02d:%02dZ" % (i // 60, i % 60)
-            recs.append(_codex_rec(ts, p_pct=pct, p_reset=anchor + jitter, s_pct=pct / 2, s_reset=base_reset + 500_000 + jitter))
-        # Also sprinkle a non-codex premium bucket that MUST be ignored
-        recs.append(_codex_rec("2026-12-26T10:00:00Z", p_pct=99.0, p_reset=base_reset + 999999, limit_id="premium"))
-        with tempfile.TemporaryDirectory() as td:
-            p1 = os.path.join(td, "f1.jsonl")
-            p2 = os.path.join(td, "f2.jsonl")
-            _write_jsonl(p1, recs)
-            perm = list(recs)
-            rng.shuffle(perm)
-            _write_jsonl(p2, perm)
-            m1, s1 = report.newest_codex_limits([(200.0, p1)])
-            m2, s2 = report.newest_codex_limits([(200.0, p2)])
-            assert m1 == m2 and s1 == s2, "order-dependent Codex merge: %r vs %r" % (m1, m2)
-            # Monotonicity: max pct in the winning (highest) window must win
-            valid = [r["payload"]["rate_limits"]["primary"] for r in recs if r["payload"]["rate_limits"].get("limit_id") == "codex"]
-            max_reset = max(x["resets_at"] for x in valid)
-            latest_window_pcts = [x["used_percent"] for x in valid if max_reset - x["resets_at"] <= 1000]
-            assert m1["primary"]["used_percent"] == max(latest_window_pcts)
-
-    # Explicit CE6 regression: chained jitter [90%@10000, 80%@10080, 50%@10130]
-    with tempfile.TemporaryDirectory() as td:
-        r1 = _codex_rec("2026-12-26T09:00:00Z", p_pct=90, p_reset=10000)
-        r2 = _codex_rec("2026-12-26T09:01:00Z", p_pct=80, p_reset=10080)
-        r3 = _codex_rec("2026-12-26T09:02:00Z", p_pct=50, p_reset=10130)
-        pa, pb = os.path.join(td, "a.jsonl"), os.path.join(td, "b.jsonl")
-        _write_jsonl(pa, [r1, r2, r3])
-        _write_jsonl(pb, [r3, r2, r1])
-        ma, _ = report.newest_codex_limits([(100.0, pa)])
-        mb, _ = report.newest_codex_limits([(100.0, pb)])
-        assert ma["primary"]["used_percent"] == 90 and mb["primary"]["used_percent"] == 90
-
-    # --- P2 (27c9fca + incremental cache): archived sessions + byte-offset incremental parity ---
-    _check_codex_archived_and_incremental()
-
     # --- P3 (CE7): RFC 3339 / ISO-8601 parsing with 1-9 fractional digits & z/Z ---
     @forall(
         "iso_rfc3339_parsing",
@@ -111,7 +36,7 @@ def run_all():
         text = "2026-12-26T09:00:00%s%s" % (frac, tz)
         ep = report.parse_time(text)
         assert ep > 1_700_000_000, "failed to parse %r -> %r" % (text, ep)
-        assert report._epoch_from_iso(text) is not None
+        assert report._parse_iso_epoch(text) is not None
 
     # --- P4 (c1d8d77 + CE9): normalize_config safety & invariants ---
     @forall(
@@ -130,7 +55,7 @@ def run_all():
             "deepseek": {"lowBalanceThreshold": local_s},
         })
         assert cfg["display"]["cacheSeconds"]["fetch"] >= report.FETCH_CACHE_MIN_SECONDS
-        assert cfg["display"]["cacheSeconds"]["local"] >= 0
+        assert "local" not in cfg["display"]["cacheSeconds"]
         assert math.isfinite(cfg["thresholds"]["warn"]) and math.isfinite(cfg["thresholds"]["danger"])
         assert cfg["thresholds"]["warn"] <= cfg["thresholds"]["danger"]
         assert cfg["display"]["barWidth"] >= 0
@@ -174,6 +99,8 @@ def run_all():
 
     # --- P10: Menu payload, Agy parsing, Worker NDJSON protocol ---
     _check_menu_agy_and_worker()
+    import test_codex
+    test_codex.run()
 
     sys.stdout.write("report self-test ok (guardrails-fsm=%d states)\n" % fsm_states)
     return 0
@@ -271,39 +198,6 @@ def _exhaustive_resolve_guarded_fsm():
         ],
         check_state,
     )
-
-
-def _check_codex_archived_and_incremental():
-    with tempfile.TemporaryDirectory() as td:
-        active_dir = os.path.join(td, "sessions")
-        arch_dir = os.path.join(td, "archived_sessions")
-        p1 = os.path.join(active_dir, "a.jsonl")
-        p2 = os.path.join(arch_dir, "b.jsonl")
-        _write_jsonl(p1, [_codex_rec("2026-12-26T09:00:00Z", p_pct=20, p_reset=1900000000)])
-        _write_jsonl(p2, [_codex_rec("2026-12-26T09:05:00Z", p_pct=45, p_reset=1900000000, s_pct=12, s_reset=1900500000)])
-        index = {}
-        files = [(100.0, p1), (105.0, p2)]
-        m_full, s_full = report.newest_codex_limits(files)
-        m_inc, s_inc = report.newest_codex_limits(files, index=index)
-        assert m_full == m_inc and s_full == s_inc
-        assert m_inc["primary"]["used_percent"] == 45 and m_inc["secondary"]["used_percent"] == 12
-        # Append a new higher record to p1 -> incremental seek must pick it up identically to full scan
-        with open(p1, "a", encoding="utf-8") as f:
-            f.write(json.dumps(_codex_rec("2026-12-26T09:10:00Z", p_pct=60, p_reset=1900000000)) + "\n")
-        files2 = [(110.0, p1), (105.0, p2)]
-        m_full2, s_full2 = report.newest_codex_limits(files2)
-        m_inc2, s_inc2 = report.newest_codex_limits(files2, index=index)
-        assert m_full2 == m_inc2 and s_full2 == s_inc2
-        assert m_inc2["primary"]["used_percent"] == 60
-
-        # Verify fetch_codex scans BOTH sessions and archived_sessions
-        old_s, old_a = report.CODEX_SESSIONS_DIR, report.CODEX_ARCHIVED_SESSIONS_DIR
-        report.CODEX_SESSIONS_DIR, report.CODEX_ARCHIVED_SESSIONS_DIR = active_dir, arch_dir
-        try:
-            got = report.fetch_codex(index=index)
-            assert got["primaryPct"] == 60.0 and got["secondaryPct"] == 12.0
-        finally:
-            report.CODEX_SESSIONS_DIR, report.CODEX_ARCHIVED_SESSIONS_DIR = old_s, old_a
 
 
 def _check_credentials_and_disabled_sources():

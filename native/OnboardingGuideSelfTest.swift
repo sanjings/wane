@@ -28,6 +28,9 @@ extension OnboardingGuide {
     }
 
     private static func runSelfTest() throws {
+        precondition(codexDescription("正常") == "就绪")
+        precondition(codexDescription("未登录 Codex") == "已安装，待登录")
+        precondition(codexDescription("未安装 Codex") == "未安装 Codex")
         try expectCopyAndOrder()
         try expectAutoShowConditions()
         try expectSkipAllFinishes()
@@ -194,12 +197,15 @@ extension OnboardingGuide {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        try expect(!Environment.codexConfigured(home: root.path),
-                   "没有 ~/.codex/sessions 时应视为未配置")
-        let sessions = root.appendingPathComponent(".codex/sessions", isDirectory: true)
-        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
-        try expect(Environment.codexConfigured(home: root.path),
-                   "存在 ~/.codex/sessions 目录时应视为已配置")
+        try expect(!Environment.codexConfigured(home: root.path, searchPaths: []),
+                   "没有 codex 可执行文件时应视为未配置")
+        let binDir = root.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let codex = binDir.appendingPathComponent("codex")
+        try "x".write(to: codex, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codex.path)
+        try expect(Environment.codexConfigured(home: root.path, searchPaths: [binDir.path]),
+                   "存在 codex 可执行文件时应视为已配置")
 
         let bin = root.appendingPathComponent("bin", isDirectory: true)
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
@@ -214,7 +220,7 @@ extension OnboardingGuide {
                    "可执行的 agy 应被找到")
         try expect(Environment.configured(.agy, home: root.path, agyPaths: [bin.path]),
                    "环境检查应覆盖 Antigravity")
-        try expect(Environment.configured(.codex, home: root.path),
+        try expect(Environment.configured(.codex, home: root.path, codexPaths: [binDir.path]),
                    "环境检查应覆盖 ChatGPT")
         try expect(!Environment.configured(.cursor, home: root.path)
                        && !Environment.configured(.deepseek, home: root.path)

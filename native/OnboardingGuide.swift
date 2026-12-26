@@ -48,7 +48,7 @@ enum OnboardingGuide {
         var how: String {
             switch self {
             case .codex:
-                return "不需要密钥。本机安装并登录 Codex CLI（ChatGPT 订阅账号），完成一次对话后额度会写入本地会话记录。"
+                return "不需要密钥。检测本机是否已安装官方 Codex CLI（codex），安装后使用 ChatGPT 订阅账号登录。"
             case .claude:
                 return "登录 claude.ai 后，从浏览器 Cookie 复制 sessionKey；它是 claude.ai 的会话 Cookie，不是 Claude Code 的 OAuth，也不是 API Key。"
             case .agy:
@@ -66,7 +66,7 @@ enum OnboardingGuide {
         var verify: String {
             switch self {
             case .codex:
-                return "点「立即验证」检查本地会话目录是否存在；新额度要等下一次 Codex 任务结束才会更新。"
+                return "登录后点「重新检测」查看额度。"
             case .claude:
                 return "填入后点「配置并立即验证」：先向 claude.ai 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有密钥。"
             case .agy:
@@ -200,15 +200,24 @@ enum OnboardingGuide {
 
     /// 本机环境检查。只查本地文件/可执行文件，不发网络请求。
     enum Environment {
-        static func codexSessionsPath(home: String = NSHomeDirectory()) -> String {
-            (home as NSString).appendingPathComponent(".codex/sessions")
+        static func codexSearchPaths(home: String = NSHomeDirectory()) -> [String] {
+            let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            return paths.filter { $0.hasPrefix("/") } + ["/opt/homebrew/bin", "/usr/local/bin", home + "/.local/bin"]
         }
 
-        static func codexConfigured(home: String = NSHomeDirectory()) -> Bool {
-            var isDirectory: ObjCBool = false
-            let path = codexSessionsPath(home: home)
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
-                && isDirectory.boolValue
+        static func codexExecutable(searchPaths: [String]) -> String? {
+            for directory in searchPaths {
+                let candidate = (directory as NSString).appendingPathComponent("codex")
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+            return nil
+        }
+
+        static func codexConfigured(home: String = NSHomeDirectory(), searchPaths: [String]? = nil, codexPaths: [String]? = nil) -> Bool {
+            let paths = codexPaths ?? searchPaths ?? codexSearchPaths(home: home)
+            return codexExecutable(searchPaths: paths) != nil
         }
 
         static func agySearchPaths(home: String = NSHomeDirectory()) -> [String] {
@@ -232,16 +241,28 @@ enum OnboardingGuide {
         static func configured(
             _ source: Source,
             home: String = NSHomeDirectory(),
-            agyPaths: [String]? = nil
+            agyPaths: [String]? = nil,
+            codexPaths: [String]? = nil,
+            searchPaths: [String]? = nil
         ) -> Bool {
             switch source {
             case .codex:
-                return codexConfigured(home: home)
+                return codexConfigured(home: home, searchPaths: searchPaths, codexPaths: codexPaths)
             case .agy:
                 return agyExecutable(searchPaths: agyPaths ?? agySearchPaths(home: home)) != nil
             case .claude, .cursor, .deepseek, .commandcode:
                 return false
             }
+        }
+    }
+}
+
+extension OnboardingGuide {
+    static func codexDescription(_ status: String) -> String {
+        switch status {
+        case "正常": return "就绪"
+        case "未登录 Codex", "登录已过期", "请重新登录 Codex": return "已安装，待登录"
+        default: return status
         }
     }
 }

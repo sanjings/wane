@@ -175,7 +175,6 @@ extension ConfigStore {
         form.lowBalanceThreshold = try mustParse(formatNumber(form.lowBalanceThreshold))
         form.barWidth = try mustParse(formatNumber(form.barWidth))
         form.cacheFetch = try mustParse(formatNumber(form.cacheFetch))
-        form.cacheLocal = try mustParse(formatNumber(form.cacheLocal))
         form.warn = try mustParse(formatNumber(form.warn))
         form.danger = try mustParse(formatNumber(form.danger))
         form.autoUpdate = true
