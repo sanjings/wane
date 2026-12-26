@@ -47,7 +47,10 @@ send({"id":99,"error":{}})
 send({"id":1,"result":{}})
 read()
 read()
-if mode == "ok":
+if mode == "null-map":
+    send({"id":2,"result":{"rateLimitsByLimitId":None,"rateLimits":{"limitId":"codex",
+        "primary":{"windowDurationMins":300,"usedPercent":17,"resetsAt":2000000}}}})
+elif mode == "ok":
     send({"id":2,"result":{"accountId":"secret","rateLimitsByLimitId":{
         "other":{}, "codex":{"secondary":{"windowDurationMins":300,"usedPercent":95,"resetsAt":2000000},
         "primary":{"windowDurationMins":10080,"usedPercent":42,"resetsAt":3000000}}}}})
@@ -107,8 +110,29 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(snap["primaryPct"], 0)
         self.assertNotIn("secondaryPct", snap)
         self.assertIsNone(report.codex_visible(snap, 8))
-        for data in (dict(result, rateLimitsByLimitId={}), {"rateLimits": dict(bucket, limitId="other")}):
+        self.assertEqual(report.codex_snapshot(dict(result, rateLimitsByLimitId=None), 7), snap)
+        mapped = {"primary": dict(bucket["primary"], usedPercent=33)}
+        result["rateLimitsByLimitId"] = {"other": bucket, "codex": mapped}
+        self.assertEqual(report.codex_snapshot(result, 7)["primaryPct"], 33)
+        for mapping in ({}, {"other": bucket}, {"codex": None}, []):
+            data = dict(result, rateLimitsByLimitId=mapping)
             self.assertIsNone(report.codex_visible(report.codex_snapshot(data, 7), 7))
+        for fields in ({}, {"rateLimitsByLimitId": None}):
+            for identity in ({}, {"limitId": "other"}):
+                data = dict(fields, rateLimits=dict(mapped, **identity))
+                self.assertIsNone(report.codex_visible(report.codex_snapshot(data, 7), 7))
+
+    def test_null_map_login_recovery(self):
+        out = self.tick(mode='{"code":-32600,"message":"ChatGPT authentication required"}')
+        self.assertEqual(out["codexStatus"], "未登录 Codex")
+        self.tick(300)
+        self.assertEqual(len(self.frames()), 3)
+        out = self.tick(10, "null-map", recover=True)
+        self.assertEqual(out["codexStatus"], "正常")
+        self.assertIn("17%", out["columns"][0]["value"])
+        self.assertNotIn("paused", report.load_state()["guardrails"]["codex"])
+        self.tick(300)
+        self.assertEqual(len(self.frames()), 9)
 
     def test_lookup_and_missing(self):
         link = self.root / "link"

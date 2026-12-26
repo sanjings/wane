@@ -1124,8 +1124,8 @@ def _run_codex_app_server(path, allowed):
 
 
 def codex_snapshot(result, now):
-    if "rateLimitsByLimitId" in result:
-        buckets = result["rateLimitsByLimitId"]
+    buckets = result.get("rateLimitsByLimitId")
+    if buckets is not None:
         bucket = buckets.get("codex") if isinstance(buckets, dict) else None
     else:
         bucket = result.get("rateLimits")
