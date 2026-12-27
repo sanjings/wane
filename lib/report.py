@@ -2575,6 +2575,105 @@ def build_credential_states(cfg, cursor=None, cursor_err=None, deepseek=None, de
     return out
 
 
+def _timestamp_seconds(value):
+    num = _finite_number(value)
+    if num is None or num <= 0:
+        return None
+    return num / 1000.0 if num > 1e12 else num
+
+
+def _window_live(window, now):
+    if not isinstance(window, dict):
+        return False
+    reset = _timestamp_seconds(window.get("resetsAt"))
+    return not (reset is not None and reset <= now)
+
+
+def claude_visible(claude, now=None):
+    if not isinstance(claude, dict) or claude.get("error"):
+        return None
+    now_val = time.time() if now is None else float(now)
+    out = dict(claude)
+    live = 0
+    for key in ("session", "week", "extra"):
+        window = out.get(key)
+        if isinstance(window, dict):
+            if _window_live(window, now_val):
+                live += 1
+            else:
+                out.pop(key, None)
+    models = []
+    for item in out.get("models") or []:
+        if isinstance(item, dict) and _window_live(item, now_val):
+            models.append(item)
+            live += 1
+    out["models"] = models
+    return out if live else None
+
+
+def cursor_visible(cursor, now=None):
+    if not isinstance(cursor, dict) or cursor.get("error"):
+        return None
+    now_val = time.time() if now is None else float(now)
+    out = dict(cursor)
+    cycle_end = _timestamp_seconds(out.get("cycleEnd"))
+    main_live = ("modelsPct" in out and "otherPct" in out) and not (cycle_end is not None and cycle_end <= now_val)
+    if not main_live:
+        for key in ("modelsPct", "otherPct", "totalPct", "cycleStart", "cycleEnd",
+                    "includedSpend", "planLimit", "bonusSpend", "message"):
+            out.pop(key, None)
+    grok = out.get("grok")
+    grok_live = isinstance(grok, dict) and grok.get("pct") is not None and _window_live(grok, now_val)
+    if not grok_live:
+        out.pop("grok", None)
+    if not main_live and not grok_live:
+        return None
+    return out
+
+
+def commandcode_visible(data, now=None):
+    if not isinstance(data, dict) or data.get("error"):
+        return None
+    now_val = time.time() if now is None else float(now)
+    out = dict(data)
+    active = 0
+    for key, _ in COMMANDCODE_WINDOWS:
+        if commandcode_active_window(out.get(key), now_val) is None:
+            out.pop(key, None)
+        else:
+            active += 1
+    monthly = out.get("monthly")
+    if isinstance(monthly, dict) and monthly.get("kind") == "percent":
+        reset = _timestamp_seconds(monthly.get("resetsAt"))
+        if reset is not None and reset <= now_val:
+            out.pop("monthly", None)
+            monthly = None
+    has_monthly = isinstance(monthly, dict) and (
+        (monthly.get("kind") == "percent" and _finite_number(monthly.get("pct")) is not None) or
+        (monthly.get("kind") == "balance" and _finite_number(monthly.get("remaining")) is not None))
+    return out if (active or has_monthly) else None
+
+
+def visible_source_data(key, data, now=None):
+    now_val = time.time() if now is None else float(now)
+    if key == "codex":
+        return codex_visible(data, now_val)
+    if key == "agy":
+        if not isinstance(data, dict):
+            return None
+        out = apply_agy_reset(data, now_val)
+        return out if out.get("buckets") else None
+    if key == "claude":
+        return claude_visible(data, now_val)
+    if key == "cursor":
+        return cursor_visible(data, now_val)
+    if key == "commandcode":
+        return commandcode_visible(data, now_val)
+    if isinstance(data, dict) and data.get("error"):
+        return None
+    return data
+
+
 def _col_source_id(col):
     lbl = col.get("label") or ""
     if lbl.startswith("Cursor /"):
@@ -2586,11 +2685,17 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                   codex, codex_err, codex_stale, claude=None, claude_err=None, claude_stale=False,
                   agy=None, agy_err=None, agy_stale=False, credentials=None, trends=None,
                   commandcode=None, commandcode_err=None, commandcode_stale=False):
+    now = time.time()
     warn, danger = float(cfg["thresholds"]["warn"]), float(cfg["thresholds"]["danger"])
     low_bal = float(cfg["deepseek"]["lowBalanceThreshold"])
     width, show_bars = int(cfg["display"]["barWidth"]), bool(cfg["display"]["showBars"])
     places = {k: source_places(cfg, k, default=(k not in ("agy", "commandcode"))) for k in SOURCE_ORDER_DEFAULT}
-    cc_windows = commandcode_active_windows(commandcode)
+    codex = codex_visible(codex, now)
+    cursor = visible_source_data("cursor", cursor, now)
+    claude = visible_source_data("claude", claude, now)
+    agy = visible_source_data("agy", agy, now)
+    commandcode = visible_source_data("commandcode", commandcode, now)
+    cc_windows = commandcode_active_windows(commandcode, now)
     cc_err = commandcode_err or (commandcode.get("error") if isinstance(commandcode, dict) else None)
     ds_low, ds_unavail = deepseek_balance_state(deepseek, low_bal)
 
@@ -2622,14 +2727,20 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             add_col("Antigravity", "--", "danger")
     if places["cursor"][0]:
         if cursor:
-            mp, op = cursor.get("modelsPct", 0.0), cursor.get("otherPct", 0.0)
-            gp = (cursor.get("grok") or {}).get("pct")
-            val = "%d%%\u200a/\u200a%d%%" % (int(round(mp)), int(round(op)))
-            lv = max(mp, op)
+            has_main = _finite_number(cursor.get("modelsPct")) is not None and _finite_number(cursor.get("otherPct")) is not None
+            mp, op = (cursor.get("modelsPct", 0.0), cursor.get("otherPct", 0.0)) if has_main else (None, None)
+            gp = (cursor.get("grok") or {}).get("pct") if isinstance(cursor.get("grok"), dict) else None
+            if has_main:
+                val = "%d%%\u200a/\u200a%d%%" % (int(round(mp)), int(round(op)))
+                lv = max(mp, op)
+            else:
+                val = "--\u200a/\u200a--"
+                lv = None
             if gp is not None:
                 val += "\u200a/\u200a%d%%" % int(round(float(gp)))
-                lv = max(lv, float(gp))
-            add_col("Cursor / Grok Bot" if gp is not None else "Cursor", val, level(lv, warn, danger))
+                lv = max(lv, float(gp)) if lv is not None else float(gp)
+            if lv is not None:
+                add_col("Cursor / Grok Bot" if gp is not None else "Cursor", val, level(lv, warn, danger))
         elif cursor_err:
             add_col("Cursor", "--", "danger")
     if places["deepseek"][0]:
@@ -2672,7 +2783,15 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         return item(title, tone=tone, style="note", size=12, tabs=[LABEL_TAB])
     def reset_row(resets_at, label="重置时间"):
         return note("\t%s  %s · %s" % (label, fmt_clock(resets_at), countdown(resets_at * 1000, with_minutes=False)))
+    stale_flags = {
+        "codex": bool(codex_stale and codex), "claude": bool(claude_stale and claude),
+        "agy": bool(agy_stale and agy), "cursor": bool(cursor_stale and cursor),
+        "deepseek": bool(deepseek_stale and deepseek),
+        "commandcode": bool(commandcode_stale and commandcode),
+    }
     def trend_row(source, key):
+        if stale_flags.get(source):
+            return None
         summary = (trends.get(source) or {}).get(key) if isinstance(trends, dict) else None
         text = format_trend_text(summary)
         if not text:
@@ -2746,27 +2865,31 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         blk = blocks["cursor"]
         if cursor:
             blk.append(sep)
-            total_pct = cursor.get("totalPct")
-            if total_pct is None:
-                blk.append(section_title(read_cursor_plan_label()))
-            else:
-                e = {"kind": "item", "style": "title", "tabsRight": [PERCENT_RIGHT], "segments": [
-                    {"text": read_cursor_plan_label(), "tone": "title", "emphasis": "semibold"},
-                    {"text": "\t%.1f%%" % total_pct, "tone": level(total_pct, warn, danger), "emphasis": "semibold", "tabular": True},
-                ]}
-                e.update(meter_fields(total_pct))
-                blk.append(e)
-                tr = trend_row("cursor", "total")
-                if tr:
-                    blk.append(tr)
-            append_window(blk, "cursor", "models", "Cursor Models", cursor.get("modelsPct", 0.0))
-            append_window(blk, "cursor", "other", "Others Models", cursor.get("otherPct", 0.0))
-            if cursor.get("cycleEnd"):
-                blk.append(note("\t计费周期  %s → %s" % (fmt_clock(cursor.get("cycleStart", 0) / 1000.0), fmt_clock(cursor["cycleEnd"] / 1000.0))))
-                blk.append(note("\t重置倒计时  %s" % countdown(cursor["cycleEnd"])))
+            has_main = _finite_number(cursor.get("modelsPct")) is not None and _finite_number(cursor.get("otherPct")) is not None
+            if has_main:
+                total_pct = cursor.get("totalPct")
+                if total_pct is None:
+                    blk.append(section_title(read_cursor_plan_label()))
+                else:
+                    e = {"kind": "item", "style": "title", "tabsRight": [PERCENT_RIGHT], "segments": [
+                        {"text": read_cursor_plan_label(), "tone": "title", "emphasis": "semibold"},
+                        {"text": "\t%.1f%%" % total_pct, "tone": level(total_pct, warn, danger), "emphasis": "semibold", "tabular": True},
+                    ]}
+                    e.update(meter_fields(total_pct))
+                    blk.append(e)
+                    tr = trend_row("cursor", "total")
+                    if tr:
+                        blk.append(tr)
+                append_window(blk, "cursor", "models", "Cursor Models", cursor.get("modelsPct", 0.0))
+                append_window(blk, "cursor", "other", "Others Models", cursor.get("otherPct", 0.0))
+                if cursor.get("cycleEnd"):
+                    end_s = _timestamp_seconds(cursor.get("cycleEnd")) or 0
+                    start_s = _timestamp_seconds(cursor.get("cycleStart")) or 0
+                    blk.append(note("\t计费周期  %s → %s" % (fmt_clock(start_s), fmt_clock(end_s))))
+                    blk.append(note("\t重置倒计时  %s" % countdown(end_s * 1000)))
             grok = cursor.get("grok")
-            if isinstance(grok, dict) and grok.get("pct") is not None:
-                append_window(blk, "cursor", "grok", "Grok Bot", float(grok["pct"]), float(grok.get("resetsAt") or 0))
+            if isinstance(grok, dict) and grok.get("pct") is not None and _window_live(grok, now):
+                append_window(blk, "cursor", "grok", "Grok Bot", float(grok["pct"]), _timestamp_seconds(grok.get("resetsAt")) or 0)
             exp = cursor.get("tokenExp")
             segs = []
             if exp:
@@ -2836,13 +2959,15 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                 if m_row is not None:
                     blk.append(m_row)
                     m_reset = _finite_number(monthly.get("resetsAt")) if (isinstance(monthly, dict) and monthly.get("kind") == "percent") else None
-                    if m_reset and m_reset > time.time():
+                    if m_reset and m_reset > now:
                         blk.append(reset_row(m_reset, label="月结时间"))
 
     menu = [row for k in order for row in blocks[k]] + [sep]
     sources_map = {
-        "cursor": (cursor, cursor_stale), "deepseek": (deepseek, deepseek_stale), "codex": (codex, codex_stale),
-        "claude": (claude, claude_stale), "agy": (agy, agy_stale), "commandcode": (commandcode, commandcode_stale),
+        "cursor": (cursor, cursor_stale and cursor is not None), "deepseek": (deepseek, deepseek_stale and deepseek is not None),
+        "codex": (codex, codex_stale and codex is not None),
+        "claude": (claude, claude_stale and claude is not None), "agy": (agy, agy_stale and agy is not None),
+        "commandcode": (commandcode, commandcode_stale and commandcode is not None),
     }
     stale = any((places[k][0] or places[k][1]) and st for k, (_, st) in sources_map.items())
     if any(st and any(places[k]) for k, (_, st) in sources_map.items() if k != "codex"):
@@ -2856,7 +2981,13 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     try:
         import notify
         notify_on = notify.notifications_enabled(cfg)
-        alert_list = notify.collect_alerts(cfg, shown["cursor"], shown["deepseek"], None if codex_stale or codex_err else shown["codex"], level, shown["claude"], shown["agy"], shown["commandcode"])
+        alert_cursor = None if cursor_stale or cursor_err else shown["cursor"]
+        alert_deepseek = None if deepseek_stale or deepseek_err else shown["deepseek"]
+        alert_claude = None if claude_stale or claude_err else shown["claude"]
+        alert_agy = None if agy_stale or agy_err else shown["agy"]
+        alert_commandcode = None if commandcode_stale or commandcode_err else shown["commandcode"]
+        alert_codex = None if codex_stale or codex_err else shown["codex"]
+        alert_list = notify.collect_alerts(cfg, alert_cursor, alert_deepseek, alert_codex, level, alert_claude, alert_agy, alert_commandcode)
     except Exception:
         alert_list = []
 
@@ -2972,15 +3103,51 @@ def _read_provider_secret(key, cfg, ctx=None, force=False):
     return res
 
 
+def _run_allowed(permit, ctx):
+    if permit is None:
+        return lambda: False
+    return lambda: bool(permit and os.path.isfile(permit))
+
+
+def _read_credentials(cfg, enabled, ctx=None, force=False):
+    net_keys = ("claude", "cursor", "deepseek", "commandcode")
+    secrets, cred_snapshot = {}, {k: None for k in net_keys}
+    active_net = [k for k in net_keys if enabled.get(k)]
+    if not active_net:
+        return secrets, cred_snapshot
+    kc_fp, kc_snap = ctx.prepare_keychain_snapshot(force=force) if ctx is not None else (None, {})
+    to_read = []
+    for k in active_net:
+        svc = _provider_service(k, cfg)
+        ck = (k, svc)
+        if not force and kc_fp is not None and ck in kc_snap:
+            secrets[k], cred_snapshot[k] = kc_snap[ck]
+        else:
+            to_read.append((k, svc, ck))
+    if to_read:
+        from concurrent.futures import ThreadPoolExecutor
+        fetched_kc = {}
+        with ThreadPoolExecutor(max_workers=len(to_read)) as pool:
+            futs = {(k, ck): pool.submit(_read_provider_secret_uncached, k, svc) for k, svc, ck in to_read}
+            for (k, ck), fut in futs.items():
+                res = fut.result()
+                secrets[k], cred_snapshot[k] = res
+                fetched_kc[ck] = res
+        if ctx is not None and kc_fp is not None:
+            ctx.store_keychain_results(kc_fp, fetched_kc)
+    return secrets, cred_snapshot
+
+
 def run_refresh(manual=False, ctx=None, recover_codex=False, permit=None):
     # Serialize the state transaction across worker and single-shot fallback.
     os.makedirs(CACHE_DIR, exist_ok=True)
     with open(os.path.join(CACHE_DIR, "refresh.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _refresh(manual, ctx, recover_codex, lambda: bool(permit and os.path.isfile(permit)))
+        return _refresh(manual, ctx, recover_codex, _run_allowed(permit, ctx))
 
 
 def _refresh(manual, ctx, recover_codex, allowed):
+    global _runtime_allowed
     cfg = ctx.get_config() if ctx is not None else load_config()
     state = load_state()
     now = time.time()
@@ -2992,7 +3159,6 @@ def _refresh(manual, ctx, recover_codex, allowed):
         state.pop("codex", None)
         if not (state.get("guardrails") or {}).get("codex"):
             last_errors.pop("codex", None)
-    ttl = cfg["display"]["cacheSeconds"]
 
     def cached(key):
         v = state.get(key)
@@ -3000,33 +3166,12 @@ def _refresh(manual, ctx, recover_codex, allowed):
 
     enabled = {k: any(source_places(cfg, k, default=(k not in ("agy", "commandcode")))) for k in SOURCE_ORDER_DEFAULT}
     net_keys = ("claude", "cursor", "deepseek", "commandcode")
+    guarded_keys = net_keys + ("agy",)
     if recover_codex:
         enabled["codex"] = True
 
     # 1. 进入线程池前统一检查 Keychain 指纹，仅将未命中缓存的启用源提交线程池并发读取
-    secrets, cred_snapshot = {}, {k: None for k in net_keys}
-    active_net = [k for k in net_keys if enabled[k]]
-    if active_net:
-        kc_fp, kc_snap = ctx.prepare_keychain_snapshot(force=manual_net) if ctx is not None else (None, {})
-        to_read = []
-        for k in active_net:
-            svc = _provider_service(k, cfg)
-            ck = (k, svc)
-            if not manual_net and kc_fp is not None and ck in kc_snap:
-                secrets[k], cred_snapshot[k] = kc_snap[ck]
-            else:
-                to_read.append((k, svc, ck))
-        if to_read:
-            from concurrent.futures import ThreadPoolExecutor
-            fetched_kc = {}
-            with ThreadPoolExecutor(max_workers=len(to_read)) as pool:
-                futs = {(k, ck): pool.submit(_read_provider_secret_uncached, k, svc) for k, svc, ck in to_read}
-                for (k, ck), fut in futs.items():
-                    res = fut.result()
-                    secrets[k], cred_snapshot[k] = res
-                    fetched_kc[ck] = res
-            if ctx is not None and kc_fp is not None:
-                ctx.store_keychain_results(kc_fp, fetched_kc)
+    secrets, cred_snapshot = _read_credentials(cfg, enabled, ctx, force=manual_net)
 
     def is_fresh(key):
         c = cached(key)
@@ -3039,7 +3184,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
             if key == "cursor" and "grok" not in c:
                 return False
         ts = _finite_number(c.get("ts") or 0)
-        limit = ttl["fetch"]
+        limit = source_fetch_seconds(cfg, key)
         return ts is not None and 0 <= (now - ts) < limit
 
     fresh_map = {k: (is_fresh(k) if enabled[k] else False) for k in SOURCE_ORDER_DEFAULT}
@@ -3054,48 +3199,53 @@ def _refresh(manual, ctx, recover_codex, allowed):
     }
     results = {}
     cache_hits = {k: False for k in SOURCE_ORDER_DEFAULT}
-    sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in net_keys}
+    fetched_ok = {k: False for k in SOURCE_ORDER_DEFAULT}
+    sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in guarded_keys}
 
     def run_one(k):
-        if k in net_keys:
+        if k in net_keys or k == "agy":
+            ttl_k = source_fetch_seconds(cfg, k)
             cache_hits[k] = bool(enabled[k] and not skip_net and not manual_net and fresh_map[k] and cached(k) is not None)
+
+            def wrapped_fetch():
+                data = fetchers[k]()
+                fetched_ok[k] = True
+                return data
+
+            if k == "agy" and not enabled[k]:
+                return None, None, False, False
             return resolve_guarded(
-                k, enabled[k], fetchers[k], cached(k), fresh_map[k], sub_states[k],
-                current_cid=cred_snapshot[k] if enabled[k] else None,
-                manual=manual_net, skip_fetch=skip_net, last_error=last_errors.get(k), now=now,
+                k, enabled[k], wrapped_fetch, cached(k), fresh_map[k], sub_states[k],
+                current_cid=cred_snapshot[k] if k in net_keys and enabled[k] else None,
+                manual=manual_net, skip_fetch=skip_net, last_error=last_errors.get(k), now=now, ttl=ttl_k,
             )
         if k == "codex":
             data, err, stale, sampled = resolve_codex(
-                cfg, state, time.time(), manual, recover_codex, lambda: not skip_net and allowed(), ctx)
+                cfg, state, time.time(), manual_net, recover_codex,
+                lambda: (not skip_net) and allowed(), ctx)
             cache_hits[k] = not sampled
+            fetched_ok[k] = bool(sampled and err is None and not stale)
             return data, err, stale, False
-        # agy
-        if not enabled["agy"]:
-            return None, None, False, False
-        agy_failed = cached("agyFailed") or {}
-        if skip_net:
-            return skipped_result(cached("agy"), agy_failed.get("error"), last_errors.get("agy"))
-        fail_ts = _finite_number(agy_failed.get("ts") or 0)
-        if not manual_net and fail_ts is not None and 0 <= (now - fail_ts) < ttl["fetch"]:
-            c = cached("agy")
-            return c, agy_failed.get("error") or "读取失败", c is not None, False
-        cache_hits["agy"] = bool(fresh_map["agy"] and not manual_net and cached("agy") is not None)
-        res = resolve(True, fetchers["agy"], cached("agy"), fresh_map["agy"] and not manual_net)
-        return res
+        return None, None, False, False
 
     active_all = [k for k in SOURCE_ORDER_DEFAULT if enabled[k]]
-    if active_all:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=len(active_all)) as pool:
-            futs = {k: pool.submit(run_one, k) for k in active_all}
-            for k, fut in futs.items():
-                results[k] = fut.result()
+    previous_allowed = _runtime_allowed
+    _runtime_allowed = allowed
+    try:
+        if active_all:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(active_all)) as pool:
+                futs = {k: pool.submit(run_one, k) for k in active_all}
+                for k, fut in futs.items():
+                    results[k] = fut.result()
+    finally:
+        _runtime_allowed = previous_allowed
     for k in SOURCE_ORDER_DEFAULT:
         results.setdefault(k, (None, None, False, False))
 
     # 合并 guardrails 子状态回主 state
     merged_guardrails = dict(state.get("guardrails") or {})
-    for k in net_keys:
+    for k in guarded_keys:
         g_entry = (sub_states[k].get("guardrails") or {}).get(k)
         if g_entry:
             merged_guardrails[k] = g_entry
@@ -3112,7 +3262,19 @@ def _refresh(manual, ctx, recover_codex, allowed):
             state["agyFailed"] = {"ts": now, "error": agy_err}
         else:
             state.pop("agyFailed", None)
-    if manual_net:
+
+    # 只有真正发起过手动/重验请求才消耗全局 10 秒冷却；被 401/403、429 等更严保护拦截的不消耗。
+    attempted_any = False
+    for k in guarded_keys:
+        g = (sub_states[k].get("guardrails") or {}).get(k) or {}
+        if _finite_number(g.get("manualTs")) == now:
+            attempted_any = True
+            break
+    if not attempted_any:
+        cg = (state.get("guardrails") or {}).get("codex") or {}
+        if _finite_number(cg.get("manualTs")) == now:
+            attempted_any = True
+    if manual_net and attempted_any:
         state["manualTs"] = now
 
     data_map = {k: results[k][0] for k in SOURCE_ORDER_DEFAULT}
@@ -3142,8 +3304,9 @@ def _refresh(manual, ctx, recover_codex, allowed):
     fetched = {
         k: data_map[k]
         for k in SOURCE_ORDER_DEFAULT
-        if enabled[k] and not cache_hits[k] and not results[k][2] and not results[k][1]
-        and not skip_net and isinstance(data_map[k], dict) and not data_map[k].get("error")
+        if enabled[k] and fetched_ok[k] and not skip_net
+        and isinstance(data_map[k], dict) and not data_map[k].get("error")
+        and not results[k][1] and not results[k][2]
     }
     try:
         record_histories(cfg, fetched, now)
@@ -3174,6 +3337,134 @@ def _refresh(manual, ctx, recover_codex, allowed):
     )
 
 
+def cached_payload(ctx=None, now=None):
+    """仅读本地状态与当前身份，返回按当前时间裁剪后的有效缓存快照；不发任何网络请求。"""
+    cfg = ctx.get_config() if ctx is not None else load_config()
+    state = load_state()
+    now_val = time.time() if now is None else float(now)
+    enabled = {k: any(source_places(cfg, k, default=(k not in ("agy", "commandcode")))) for k in SOURCE_ORDER_DEFAULT}
+    net_keys = ("claude", "cursor", "deepseek", "commandcode")
+    secrets, cred_snapshot = _read_credentials(cfg, enabled, ctx, force=False)
+    last_errors = state.get("lastErrors") if isinstance(state.get("lastErrors"), dict) else {}
+
+    err_map = {k: None for k in SOURCE_ORDER_DEFAULT}
+    stale_map = {k: False for k in SOURCE_ORDER_DEFAULT}
+    data_map = {k: None for k in SOURCE_ORDER_DEFAULT}
+
+    def guard_for(key):
+        g = state.get("guardrails") if isinstance(state.get("guardrails"), dict) else {}
+        return g.get(key) if isinstance(g.get(key), dict) else {}
+
+    # Codex 仍要求本进程内观察过的快照，磁盘旧值不能跨重启认账号。
+    if enabled["codex"]:
+        raw_codex = state.get("codex") if isinstance(state.get("codex"), dict) else None
+        codex_snapshot = codex_visible(raw_codex, now_val) if isinstance(raw_codex, dict) else None
+        ctx_ts = getattr(ctx, "codex_ts", None) if ctx is not None else None
+        if not ctx or not codex_snapshot or ctx_ts != codex_snapshot.get("ts"):
+            codex_snapshot = None
+        cg = guard_for("codex")
+        if cg.get("paused"):
+            codex_snapshot = None
+            err_map["codex"] = str(cg.get("paused"))
+        else:
+            codex_err = last_errors.get("codex")
+            if codex_err:
+                err_map["codex"] = str(codex_err)
+                stale_map["codex"] = bool(codex_snapshot)
+            backoff = _read_backoff(state, "codex")
+            if _backoff_active(backoff, now_val):
+                err_map["codex"] = backoff["error"]
+                stale_map["codex"] = bool(codex_snapshot)
+            failure = _read_failure(state, "codex")
+            if _failure_active(failure, now_val):
+                err_map["codex"] = failure["error"]
+                stale_map["codex"] = bool(codex_snapshot)
+        data_map["codex"] = codex_snapshot
+
+    for k in net_keys:
+        if not enabled[k]:
+            continue
+        raw = state.get(k) if isinstance(state.get(k), dict) else None
+        g = guard_for(k)
+        guard_state = {"guardrails": {k: g}}
+        circuit = _read_circuit(guard_state, k)
+        cid = cred_snapshot.get(k)
+        if circuit is not None:
+            if cid is None or circuit["credId"] == cid:
+                err_map[k] = circuit["error"]
+            continue
+        if cid is None or not raw or raw.get("credId") != cid:
+            # 身份不可确认时不展示磁盘旧值；若处于明确的失败等待仍显示原因。
+            if cid is None and not raw:
+                failure = _read_failure(guard_state, k)
+                if _failure_active(failure, now_val):
+                    err_map[k] = failure["error"]
+            continue
+        visible = visible_source_data(k, raw, now_val)
+        if visible is not None:
+            data_map[k] = visible
+        backoff = _read_backoff(guard_state, k)
+        failure = _read_failure(guard_state, k)
+        le = read_last_error(last_errors.get(k), cid)
+        err = None
+        if _backoff_active(backoff, now_val):
+            err = backoff["error"]
+        elif _failure_active(failure, now_val):
+            err = failure["error"]
+        elif le:
+            err = le
+        if err:
+            err_map[k] = err
+            stale_map[k] = bool(visible is not None)
+
+    if enabled["agy"]:
+        raw = state.get("agy") if isinstance(state.get("agy"), dict) else None
+        visible = visible_source_data("agy", raw, now_val) if raw else None
+        if visible is not None:
+            data_map["agy"] = visible
+        g = guard_for("agy")
+        guard_state = {"guardrails": {"agy": g}}
+        backoff = _read_backoff(guard_state, "agy")
+        failure = _read_failure(guard_state, "agy")
+        le = last_errors.get("agy")
+        legacy_failed = state.get("agyFailed") if isinstance(state.get("agyFailed"), dict) else None
+        if not le and legacy_failed and legacy_failed.get("error"):
+            le = legacy_failed["error"]
+        err = None
+        if _backoff_active(backoff, now_val):
+            err = backoff["error"]
+        elif _failure_active(failure, now_val):
+            err = failure["error"]
+        elif le:
+            err = str(le)
+        if err:
+            err_map["agy"] = err
+            stale_map["agy"] = bool(visible is not None)
+
+    credentials = build_credential_states(
+        cfg,
+        cursor=data_map["cursor"], cursor_err=err_map["cursor"],
+        deepseek=data_map["deepseek"], deepseek_err=err_map["deepseek"],
+        claude=data_map["claude"], claude_err=err_map["claude"],
+        commandcode=data_map["commandcode"], commandcode_err=err_map["commandcode"],
+        cred_ids=cred_snapshot, state=state,
+    )
+    try:
+        trends = build_trends(cfg, {k: (data_map[k] if enabled[k] else None) for k in SOURCE_ORDER_DEFAULT}, now_val)
+    except Exception:
+        trends = {}
+    return build_payload(
+        cfg,
+        data_map["cursor"], err_map["cursor"], stale_map["cursor"],
+        data_map["deepseek"], err_map["deepseek"], stale_map["deepseek"],
+        data_map["codex"], err_map["codex"], stale_map["codex"],
+        data_map["claude"], err_map["claude"], stale_map["claude"],
+        data_map["agy"], err_map["agy"], stale_map["agy"],
+        commandcode=data_map["commandcode"], commandcode_err=err_map["commandcode"], commandcode_stale=stale_map["commandcode"],
+        credentials=credentials, trends=trends,
+    )
+
+
 def run_worker():
     """常驻 NDJSON worker：消灭每 60s 的 bash + python3 进程启停与模块重解析开销。"""
     import notify
@@ -3184,7 +3475,6 @@ def run_worker():
     signal.signal(signal.SIGTERM, _handle_term)
     signal.signal(signal.SIGINT, _handle_term)
     ctx = WorkerContext()
-    verifiers = {"cursor": verify_cursor_token, "deepseek": verify_deepseek_key, "claude": verify_claude_key, "commandcode": verify_commandcode_key}
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -3197,10 +3487,12 @@ def run_worker():
             elif cmd == "refresh":
                 out = run_refresh(manual=bool(req.get("manual")), ctx=ctx,
                                   recover_codex=req.get("recoverCodex") is True, permit=req.get("codexPermit"))
+            elif cmd == "cached":
+                out = cached_payload(ctx)
             elif cmd == "plan-notifications":
                 out = notify.cli_plan(req)
-            elif cmd == "verify" and req.get("kind") in verifiers:
-                out = verifiers[req["kind"]](req.get("secret") or "")
+            elif cmd == "verify" and req.get("kind") in ("cursor", "deepseek", "claude", "commandcode", "agy"):
+                out = run_verify(req.get("kind"), req.get("secret") or "", ctx=ctx, permit=req.get("permit"))
             elif cmd == "store-keychain":
                 store_keychain(req.get("service") or "", req.get("secret") or "")
                 ctx.invalidate_keychain()
@@ -3228,14 +3520,20 @@ def main():
     if argv == ["--worker"]:
         run_worker()
         return
-    for flag, verifier in (
-        ("--verify-cursor-token", verify_cursor_token),
-        ("--verify-deepseek-key", verify_deepseek_key),
-        ("--verify-claude-key", verify_claude_key),
-        ("--verify-commandcode-key", verify_commandcode_key),
+    permit = None
+    if "--permit" in argv:
+        idx = argv.index("--permit")
+        if idx + 1 < len(argv):
+            permit = argv[idx + 1]
+    for flag, kind in (
+        ("--verify-cursor-token", "cursor"),
+        ("--verify-deepseek-key", "deepseek"),
+        ("--verify-claude-key", "claude"),
+        ("--verify-commandcode-key", "commandcode"),
+        ("--verify-agy", "agy"),
     ):
         if flag in argv:
-            sys.stdout.write(json.dumps(verifier(sys.stdin.read()), ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(run_verify(kind, sys.stdin.read(), permit=permit), ensure_ascii=False) + "\n")
             return
     if "--store-keychain" in argv:
         idx = argv.index("--store-keychain")
@@ -3248,7 +3546,7 @@ def main():
             sys.stderr.write("%s\n" % exc)
             sys.exit(1)
         return
-    payload = run_refresh(manual=("--manual" in argv))
+    payload = cached_payload() if ("--cache-only" in argv or "--cached" in argv) else run_refresh(manual=("--manual" in argv), permit=permit)
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
