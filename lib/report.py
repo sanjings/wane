@@ -3,6 +3,7 @@
 """Wane 额度采集、缓存风控、趋势计算与结构化输出（支持单次 --json 与常驻 --worker）。"""
 
 import base64
+import errno
 import fcntl
 import hashlib
 import json
@@ -699,8 +700,8 @@ def fetch_cursor(token=None):
             # 只有 Grok 成功且主池失败：作为部分失败保留结果并进入失败等待。
             raise PartialFailure(_safe_endpoint_error(main_err), data=main_result)
         if main_result is not None:
-            # 主池成功、Grok 临时失败：保留主池结果，并在 grokError 标明失败。
-            return main_result
+            # 主池成功、Grok 临时失败：保留主池结果，同时按部分失败进入退避；旧值不参与采样/告警。
+            raise PartialFailure(_safe_endpoint_error(grok_err or combined), data=main_result)
         if isinstance(main_err, Exception):
             raise main_err
         raise combined
@@ -1245,8 +1246,20 @@ def run_verify(kind, raw, ctx=None, permit=None):
             return {"ok": False, "error": format_err}
     os.makedirs(CACHE_DIR, exist_ok=True)
     with open(os.path.join(CACHE_DIR, "refresh.lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return _verify_guarded(kind, secret, ctx=ctx, permit=permit)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                # 整轮刷新仍持有状态锁时立即返回，不让设置页子进程等待到超时。
+                return {"ok": False, "error": "正在刷新，请稍后重试", "busy": True}
+            raise
+        try:
+            return _verify_guarded(kind, secret, ctx=ctx, permit=permit)
+        finally:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def _verify_guarded(kind, secret, ctx=None, permit=None):
@@ -1263,10 +1276,20 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
         prior_guard = json.loads(json.dumps(prior_guard))
     except (TypeError, ValueError):
         prior_guard = {}
-    if manual_throttled(prior_guard, now):
+    if manual_throttled(prior_guard, now) or manual_throttled(state, now):
         return {"ok": False, "error": "操作过于频繁，请 10 秒后再试", "throttled": True}
     sub = {"guardrails": {kind: json.loads(json.dumps(prior_guard))}}
     cid = cred_id(secret) if secret is not None else None
+    current_cid = None
+    if kind in ("cursor", "deepseek", "claude", "commandcode"):
+        try:
+            _, current_cid = _read_provider_secret(kind, cfg, ctx, force=False)
+        except Exception:
+            current_cid = None
+        if current_cid is None:
+            raw_cached = state.get(kind)
+            if isinstance(raw_cached, dict) and isinstance(raw_cached.get("credId"), str) and raw_cached.get("credId"):
+                current_cid = raw_cached.get("credId")
     if kind == "agy":
         fetcher = fetch_agy
     elif kind == "cursor":
@@ -1278,7 +1301,7 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
     else:
         fetcher = lambda: fetch_commandcode(commandcode_service_name(cfg), key=secret)
     previous_allowed = _runtime_allowed
-    _runtime_allowed = (lambda: bool(permit and os.path.isfile(permit))) if permit else None
+    _runtime_allowed = _run_allowed(permit, ctx)
     try:
         data, err, stale, drop = resolve_guarded(
             kind, True, fetcher, None, False, sub, current_cid=cid,
@@ -1292,6 +1315,9 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
         # 撤权/退出/被 10 秒内已有请求拦截：本次没有发起网络请求，恢复原 guard 状态。
         _store_verified_guard(state, kind, prior_guard)
         return {"ok": False, "error": "已暂停"}
+    attempted = _finite_number(new_guard.get("manualTs")) == now
+    same_identity = True if kind == "agy" else (
+        cid is not None and current_cid is not None and cid == current_cid)
     if data is not None and err is None and not drop and not (isinstance(data, dict) and data.get("error")):
         _store_verified_guard(state, kind, new_guard)
         state[kind] = data
@@ -1302,16 +1328,34 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
                 state.pop("lastErrors", None)
         if kind == "agy":
             state.pop("agyFailed", None)
+            if ctx is not None:
+                ctx.agy_ts = data.get("ts")
+        if attempted:
+            state["manualTs"] = now
         save_state(state)
         return {"ok": True, "summary": _verify_summary(kind, secret, data)}
-    # 明确验证失败：429/网络失败等待等新保护必须落盘；原先 401/403 暂停必须保持，
-    # 候选新凭据验证失败不能解除旧凭据的暂停，也不改动 keychain 里的旧缓存值。
-    committed = json.loads(json.dumps(new_guard)) if isinstance(new_guard, dict) else {}
-    if prior_guard.get("circuit"):
-        committed["circuit"] = prior_guard["circuit"]
+    # 明确验证失败：429/网络失败等待等新保护必须落盘；同身份 401/403 必须清缓存并持久暂停。
+    # 试填与旧身份不同的新凭据失败时只保留全局冷却时间戳，不改动旧身份的缓存、暂停与退避。
+    if same_identity:
+        committed = json.loads(json.dumps(new_guard)) if isinstance(new_guard, dict) else {}
     else:
-        committed.pop("circuit", None)
+        committed = json.loads(json.dumps(prior_guard)) if isinstance(prior_guard, dict) else {}
+        if attempted:
+            committed["manualTs"] = now
+    new_circuit = _read_circuit({"guardrails": {kind: new_guard}}, kind)
+    if same_identity and kind in ("cursor", "deepseek", "claude", "commandcode"):
+        if new_circuit is not None and (cid is None or new_circuit["credId"] == cid):
+            state.pop(kind, None)
+    elif same_identity and kind == "agy":
+        paused = new_guard.get("paused")
+        if isinstance(paused, str) and paused:
+            state.pop("agy", None)
+            state["agyFailed"] = {"ts": now, "error": paused}
     _store_verified_guard(state, kind, committed)
+    if attempted:
+        state["manualTs"] = now
+    if not state.get("lastErrors"):
+        state.pop("lastErrors", None)
     save_state(state)
     message = err or (data.get("error") if isinstance(data, dict) else None) or "验证失败"
     return {"ok": False, "error": str(message)}
@@ -1784,33 +1828,55 @@ def _agy_env():
     return env
 
 
+def _process_group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 def _kill_process_group(proc):
     if proc is None:
         return
-    if proc.poll() is None:
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            try:
+            if proc.poll() is None:
                 proc.terminate()
-            except OSError:
-                pass
+        except OSError:
+            pass
+    deadline = time.monotonic() + 0.2
+    while proc.poll() is None and time.monotonic() < deadline:
         try:
-            proc.wait(timeout=0.2)
+            proc.wait(timeout=max(0.01, min(0.05, deadline - time.monotonic())))
         except subprocess.TimeoutExpired:
+            pass
+    while _process_group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    # 即使父进程先退出或子进程忽略 SIGTERM，也要对整个进程组补 SIGKILL。
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
             pass
     if proc.poll() is None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        pass
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        try:
+            proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 _AGY_AUTH_RE = re.compile(r"authentication required|not logged in|login required|please (?:log ?in|sign ?in)|unauthorized|invalid (?:token|session|credential)", re.I)
@@ -1823,6 +1889,7 @@ _AGY_UNSUPPORTED_RE = re.compile(
 
 def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
     """带单调时钟超时、撤权/退出取消与整组清理的子进程读取。"""
+    _check_refresh_allowed()
     proc = subprocess.Popen(
         list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env=env, cwd=cwd, start_new_session=True,
@@ -1864,7 +1931,7 @@ def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
         _kill_process_group(proc)
         raise
     finally:
-        if proc.poll() is None:
+        if proc.poll() is None or _process_group_alive(proc.pid):
             _kill_process_group(proc)
         if proc.stdout:
             proc.stdout.close()
@@ -1925,12 +1992,10 @@ def _probe_agy_usage(bin_path):
     text = (stdout + "\n" + stderr).strip()
     low = text.lower()
     if rc == 0:
-        has_usage = "usage" in low
-        has_json = "--json" in low
-        if has_usage and has_json:
+        # 帮助只列通用 Usage/用法 时不足以判定旧版或支持；只有同一行明确写出
+        # usage ... --json 才判支持，其余保持未知并在下一轮优先尝试 usage --json。
+        if any(re.search(r"\busage\b", line) and "--json" in line for line in low.splitlines()):
             return AGY_CAP_SUPPORTED
-        if any(token in low for token in ("--print", "/usage", "commands:", "usage:")):
-            return AGY_CAP_LEGACY
         return AGY_CAP_UNKNOWN
     if _AGY_UNSUPPORTED_RE.search(low):
         return AGY_CAP_LEGACY
@@ -2470,6 +2535,23 @@ def _failure_active(failure, now, ttl=None):
     return 0 < delta <= horizon
 
 
+def _read_paused(state, key):
+    e = _guardrails_entry(state, key)
+    paused = e.get("paused") if e else None
+    return paused if isinstance(paused, str) and paused else None
+
+
+def _set_paused(state, key, error):
+    _guardrails_entry(state, key, create=True)["paused"] = str(error)
+
+
+def _clear_paused(state, key):
+    e = _guardrails_entry(state, key)
+    if e is not None:
+        e.pop("paused", None)
+        _cleanup_guardrails(state, key)
+
+
 def resolve(enabled, fetcher, cached, fresh):
     if not enabled:
         return None, None, False, False
@@ -2545,6 +2627,9 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         _clear_failure(state, key)
         failure = None
     active_failure = failure if _failure_active(failure, now_val, ttl_val) else None
+    paused = _read_paused(state, key) if key == "agy" else None
+    if paused is not None and not recover:
+        return None, paused, False, True
 
     if skip_fetch:
         cached_err = cached.get("error") if (isinstance(cached, dict) and cached.get("error") and (not cached.get("credId") or cached.get("credId") == current_cid)) else None
@@ -2634,15 +2719,19 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             return fallback, None, False, False
         status = getattr(exc, "status", None)
         if status in (401, 403):
-            if current_cid:
+            if key == "agy":
+                _clear_backoff(state, key)
+                _clear_failure(state, key)
+                _set_paused(state, key, str(exc))
+            elif current_cid:
                 _set_circuit(state, key, status, current_cid, str(exc), now_val)
             _clear_backoff(state, key)
             _clear_failure(state, key)
             return None, str(exc), False, True
         if key == "agy":
-            count = (failure["count"] if failure is not None else 0) + 1
-            delay = compute_failure_retry_seconds(ttl_val, count)
-            _set_failure(state, key, count, now_val + delay, str(exc), now_val)
+            _clear_backoff(state, key)
+            _clear_failure(state, key)
+            _set_paused(state, key, str(exc))
         else:
             _clear_failure(state, key)
         return None, str(exc), False, True
@@ -2673,6 +2762,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
     _clear_circuit(state, key)
     _clear_backoff(state, key)
     _clear_failure(state, key)
+    _clear_paused(state, key)
     if isinstance(data, dict) and data.get("error"):
         return None, str(data.get("error")), False, True
     return data, None, False, False
@@ -3207,6 +3297,7 @@ class WorkerContext:
 
     def __init__(self):
         self.codex_ts = None
+        self.agy_ts = None
         self.cfg_sig = None
         self.cfg = None
         self.kc_lock = threading.Lock()
@@ -3343,7 +3434,13 @@ def _refresh(manual, ctx, recover_codex, allowed):
 
     def cached(key):
         v = state.get(key)
-        return v if isinstance(v, dict) else None
+        if not isinstance(v, dict):
+            return None
+        if key == "agy":
+            # agy 身份无法核对，只复用本进程亲自观察过的快照，禁止跨进程复用磁盘旧值。
+            if ctx is None or getattr(ctx, "agy_ts", None) != v.get("ts"):
+                return None
+        return v
 
     enabled = {k: any(source_places(cfg, k, default=(k not in ("agy", "commandcode")))) for k in SOURCE_ORDER_DEFAULT}
     net_keys = ("claude", "cursor", "deepseek", "commandcode")
@@ -3391,6 +3488,8 @@ def _refresh(manual, ctx, recover_codex, allowed):
             def wrapped_fetch():
                 data = fetchers[k]()
                 fetched_ok[k] = True
+                if k == "agy" and ctx is not None and isinstance(data, dict):
+                    ctx.agy_ts = data.get("ts")
                 return data
 
             if k == "agy" and not enabled[k]:
@@ -3402,7 +3501,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
             )
         if k == "codex":
             data, err, stale, sampled = resolve_codex(
-                cfg, state, time.time(), manual_net, recover_codex,
+                cfg, state, now, manual_net, recover_codex,
                 lambda: (not skip_net) and allowed(), ctx)
             cache_hits[k] = not sampled
             fetched_ok[k] = bool(sampled and err is None and not stale)
@@ -3455,7 +3554,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
         cg = (state.get("guardrails") or {}).get("codex") or {}
         if _finite_number(cg.get("manualTs")) == now:
             attempted_any = True
-    if manual_net and attempted_any:
+    if (manual_net or recover_codex) and attempted_any:
         state["manualTs"] = now
 
     data_map = {k: results[k][0] for k in SOURCE_ORDER_DEFAULT}
@@ -3570,9 +3669,8 @@ def cached_payload(ctx=None, now=None):
         guard_state = {"guardrails": {k: g}}
         circuit = _read_circuit(guard_state, k)
         cid = cred_snapshot.get(k)
-        if circuit is not None:
-            if cid is None or circuit["credId"] == cid:
-                err_map[k] = circuit["error"]
+        if circuit is not None and (cid is None or circuit["credId"] == cid):
+            err_map[k] = circuit["error"]
             continue
         if cid is None or not raw or raw.get("credId") != cid:
             # 身份不可确认时不展示磁盘旧值；若处于明确的失败等待仍显示原因。
@@ -3600,11 +3698,16 @@ def cached_payload(ctx=None, now=None):
 
     if enabled["agy"]:
         raw = state.get("agy") if isinstance(state.get("agy"), dict) else None
-        visible = visible_source_data("agy", raw, now_val) if raw else None
-        if visible is not None:
-            data_map["agy"] = visible
         g = guard_for("agy")
         guard_state = {"guardrails": {"agy": g}}
+        paused = g.get("paused") if isinstance(g.get("paused"), str) and g.get("paused") else None
+        ctx_ts = getattr(ctx, "agy_ts", None) if ctx is not None else None
+        if paused:
+            visible = None
+        else:
+            visible = visible_source_data("agy", raw, now_val) if (raw and ctx is not None and ctx_ts == raw.get("ts")) else None
+        if visible is not None:
+            data_map["agy"] = visible
         backoff = _read_backoff(guard_state, "agy")
         failure = _read_failure(guard_state, "agy")
         le = last_errors.get("agy")
@@ -3612,7 +3715,9 @@ def cached_payload(ctx=None, now=None):
         if not le and legacy_failed and legacy_failed.get("error"):
             le = legacy_failed["error"]
         err = None
-        if _backoff_active(backoff, now_val):
+        if paused:
+            err = paused
+        elif _backoff_active(backoff, now_val):
             err = backoff["error"]
         elif _failure_active(failure, now_val):
             err = failure["error"]
