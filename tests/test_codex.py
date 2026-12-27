@@ -259,11 +259,18 @@ class CodexTest(unittest.TestCase):
             report.raise_codex_error({"code": -32603, "data": {"status": 429}, "message": "GET secret failed: 401"})
 
     def test_bad_frames_and_offline(self):
-        for mode in ("bad", "long", "offline"):
-            self.assertEqual(self.tick(300, mode)["codexStatus"], "暂时离线")
+        # 首次失败按周期退避，连续失败从首周期起翻倍；退避内不重发。
+        for mode, gap in (("bad", 301), ("long", 301), ("offline", 301)):
+            self.assertEqual(self.tick(gap, mode)["codexStatus"], "暂时离线")
             n = len(self.frames())
+            self.assertEqual(n, {"bad": 1, "long": 2, "offline": 3}[mode])
             self.tick(299)
             self.assertEqual(len(self.frames()), n)
+        n = len(self.frames())
+        self.tick(900)  # 第三次失败退避 1200 秒，累计 1199 秒仍不重发。
+        self.assertEqual(len(self.frames()), n)
+        self.assertEqual(self.tick(1)["codexStatus"], "正常")
+        self.assertEqual(len(self.frames()), n + 3)
 
     def test_locked_and_fallback(self):
         report.save_state({"codex": {"primaryPct": 91, "ts": self.now}})

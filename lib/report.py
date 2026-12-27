@@ -395,12 +395,23 @@ class CredentialError(RuntimeError):
         self.status = status
 
 
+class PartialFailure(RuntimeError):
+    """部分端点成功、部分受限：保留有效部分，同时让 429 等保护生效。"""
+    def __init__(self, message, status=None, retry_after=None, data=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.data = data
+
+
 def http_json(url, method="GET", headers=None, payload=None, timeout=12):
+    _check_refresh_allowed()
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     hdrs = dict(headers or {})
     if payload is not None:
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    _check_refresh_allowed()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
@@ -545,11 +556,45 @@ def token_expiry(token):
         return None
 
 
-def fetch_grok_bot(token):
-    try:
-        data = http_json(CURSOR_GROK_URL, method="POST", headers={"Authorization": "Bearer " + token, "Connect-Protocol-Version": "1"}, payload={})
-    except Exception:
+def _error_status(exc):
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status
+    return None
+
+
+def _pick_retry_after(errors, now=None):
+    best_val, best_raw = None, None
+    for exc in errors:
+        ra = getattr(exc, "retry_after", None)
+        if ra is None:
+            continue
+        val = parse_retry_after(ra, now=now)
+        if val is not None and (best_val is None or val > best_val):
+            best_val, best_raw = val, ra
+    return best_raw
+
+
+def _aggregate_endpoint_errors(errors, now=None):
+    """按 401/403 > 429 > 普通错误 选择最严格保护。"""
+    if not errors:
         return None
+    for exc in errors:
+        status = _error_status(exc)
+        if status in (401, 403):
+            return CredentialError(str(errors[0]) if _error_status(errors[0]) in (401, 403) else str(exc), status=status)
+    limited = [e for e in errors if _error_status(e) == 429]
+    if limited:
+        return HttpStatusError(429, str(limited[0]), retry_after=_pick_retry_after(errors, now=now))
+    return errors[0]
+
+
+def fetch_grok_bot(token):
+    """返回独立 Grok 额度；明确无权益返回 None，网络/鉴权/限流错误向上传递。"""
+    data = http_json(CURSOR_GROK_URL, method="POST",
+                     headers={"Authorization": "Bearer " + token, "Connect-Protocol-Version": "1"}, payload={})
+    if not isinstance(data, dict):
+        raise RuntimeError("Grok Bot 接口返回格式异常")
     if data.get("includedLimitZero") is True or data.get("included_limit_zero") is True:
         return None
     if data.get("hasNonZeroIncludedLimit") is False or data.get("has_non_zero_included_limit") is False:
@@ -557,9 +602,38 @@ def fetch_grok_bot(token):
     raw = data.get("usagePercent") if data.get("usagePercent") is not None else data.get("usage_percent")
     pct = _finite_number(raw)
     if pct is None:
-        return None
+        raise RuntimeError("Grok Bot 接口缺少已用百分比")
     reset = data.get("nextResetTimestampUtc") or data.get("next_reset_timestamp_utc")
     return {"pct": pct, "resetsAt": parse_time(reset)}
+
+
+def _fetch_cursor_main(tok, headers):
+    try:
+        data = http_json(CURSOR_USAGE_URL, method="POST", headers=headers, payload={})
+    except HttpStatusError as exc:
+        if exc.status in (401, 403):
+            raise CredentialError("Cursor token 已失效（到期或在 Cursor 里重新登录过）", status=exc.status)
+        raise
+    if not isinstance(data, dict):
+        raise RuntimeError("Cursor 接口返回格式异常")
+    return data
+
+
+def _safe_endpoint_error(exc):
+    text = str(exc) or "查询失败"
+    # 只保留稳定的短原因，避免把响应体/密钥写进缓存或菜单。
+    for bad in ("401", "403"):
+        if bad in text and any(t in text for t in ("失效", "无效", "过期", "登录")):
+            return "登录已过期"
+    if "429" in text or "受限" in text or "rate" in text.lower():
+        return "请求受限，稍后自动重试"
+    if "超时" in text:
+        return "查询超时"
+    if any(t in text for t in ("网络", "离线", "连接", "DNS", "timed out", "timeout", "urlopen")):
+        return "暂时离线"
+    if "Grok Bot" in text or "格式" in text or "缺少" in text:
+        return text[:80]
+    return "查询失败"
 
 
 def fetch_cursor(token=None):
@@ -567,32 +641,66 @@ def fetch_cursor(token=None):
     tok = _validate_cursor_token(token) if token is not None else read_cursor_token()
     headers = {"Authorization": "Bearer " + tok, "Connect-Protocol-Version": "1"}
     with ThreadPoolExecutor(max_workers=2) as pool:
+        main_fut = pool.submit(_fetch_cursor_main, tok, headers)
         grok_fut = pool.submit(fetch_grok_bot, tok)
+        main_data, main_err, grok, grok_err = None, None, None, None
         try:
-            data = http_json(CURSOR_USAGE_URL, method="POST", headers=headers, payload={})
-        except RuntimeError as exc:
-            status = getattr(exc, "status", None)
-            if status == 401 or (status is None and "401" in str(exc)):
-                raise CredentialError("Cursor token 已失效（到期或在 Cursor 里重新登录过）", status=401)
-            raise
-        grok = grok_fut.result()
-    plan = data.get("planUsage") or {}
-    return {
-        "ts": time.time(),
-        "tokenExp": token_expiry(tok),
-        "modelsPct": float(plan.get("autoPercentUsed") or 0.0),
-        "otherPct": float(plan.get("apiPercentUsed") or 0.0),
-        "totalPct": float(plan["totalPercentUsed"]) if plan.get("totalPercentUsed") is not None else None,
-        "cycleStart": int(data.get("billingCycleStart") or 0),
-        "cycleEnd": int(data.get("billingCycleEnd") or 0),
-        "message": data.get("displayMessage") or "",
-        "includedSpend": int(plan.get("includedSpend") or 0),
-        "planLimit": int(plan.get("limit") or 0),
-        "bonusSpend": int(plan.get("bonusSpend") or 0),
-        "credId": cred_id(tok),
-        "grok": grok,
-    }
+            main_data = main_fut.result()
+        except Exception as exc:
+            main_err = exc
+        try:
+            grok = grok_fut.result()
+        except Exception as exc:
+            grok_err = exc
+    errors = [e for e in (main_err, grok_err) if e is not None]
+    combined = _aggregate_endpoint_errors(errors, now=time.time())
+    if isinstance(combined, CredentialError):
+        raise combined
 
+    main_ok = main_data is not None
+    main_result = None
+    if main_ok:
+        plan = main_data.get("planUsage") or {}
+        main_result = {
+            "ts": time.time(),
+            "tokenExp": token_expiry(tok),
+            "modelsPct": float(plan.get("autoPercentUsed") or 0.0),
+            "otherPct": float(plan.get("apiPercentUsed") or 0.0),
+            "totalPct": float(plan["totalPercentUsed"]) if plan.get("totalPercentUsed") is not None else None,
+            "cycleStart": int(main_data.get("billingCycleStart") or 0),
+            "cycleEnd": int(main_data.get("billingCycleEnd") or 0),
+            "message": main_data.get("displayMessage") or "",
+            "includedSpend": int(plan.get("includedSpend") or 0),
+            "planLimit": int(plan.get("limit") or 0),
+            "bonusSpend": int(plan.get("bonusSpend") or 0),
+            "credId": cred_id(tok),
+            "grok": grok if grok_err is None else None,
+        }
+        if grok_err is not None:
+            # 无权益时 grok 为 None 且没有 grokError；失败则明确记下原因。
+            main_result["grokError"] = _safe_endpoint_error(grok_err)
+    elif grok_err is None and grok is not None:
+        # 主池失败但 Grok 成功：保留 Grok 有效结果，同时按部分失败处理。
+        main_result = {
+            "ts": time.time(), "tokenExp": token_expiry(tok), "credId": cred_id(tok),
+            "grok": grok, "mainError": _safe_endpoint_error(main_err) if main_err is not None else "查询失败",
+        }
+
+    if isinstance(combined, HttpStatusError) and combined.status == 429:
+        raise PartialFailure(str(combined), status=429, retry_after=getattr(combined, "retry_after", None), data=main_result)
+    if combined is not None:
+        if main_err is not None and main_result is not None:
+            # 只有 Grok 成功且主池失败：作为部分失败保留结果并进入失败等待。
+            raise PartialFailure(_safe_endpoint_error(main_err), data=main_result)
+        if main_result is not None:
+            # 主池成功、Grok 临时失败：保留主池结果，并在 grokError 标明失败。
+            return main_result
+        if isinstance(main_err, Exception):
+            raise main_err
+        raise combined
+    if main_result is None:
+        raise RuntimeError("Cursor 接口返回异常")
+    return main_result
 
 def verify_cursor_token(raw):
     token = normalize_token(raw)
@@ -803,9 +911,11 @@ def claude_interpret(status, data):
 
 
 def claude_request(url, session_key):
+    _check_refresh_allowed()
     req = urllib.request.Request(url, headers={"Accept": "application/json", "Cookie": "sessionKey=" + session_key, "User-Agent": "Wane"}, method="GET")
     retry_after = None
     try:
+        _check_refresh_allowed()
         with urllib.request.urlopen(req, timeout=12) as resp:
             raw, status = resp.read().decode("utf-8", errors="replace"), getattr(resp, "status", 200)
     except urllib.error.HTTPError as exc:
@@ -951,16 +1061,58 @@ def _commandcode_get(url, key):
 
 
 def fetch_commandcode_usage(key, request=None, now=None):
+    _check_refresh_allowed()
     if request is None:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_cred = pool.submit(_commandcode_get, COMMANDCODE_CREDITS_URL, key)
             f_sub = pool.submit(_commandcode_get, COMMANDCODE_SUBSCRIPTIONS_URL, key)
-            credits, subs = f_cred.result(), f_sub.result()
+            credits, subs, cred_err, sub_err = None, None, None, None
+            try:
+                credits = f_cred.result()
+            except Exception as exc:
+                cred_err = exc
+            try:
+                subs = f_sub.result()
+            except Exception as exc:
+                sub_err = exc
     else:
-        credits, subs = request(COMMANDCODE_CREDITS_URL, key), request(COMMANDCODE_SUBSCRIPTIONS_URL, key)
-    parsed = parse_commandcode(credits, subs, now=now)
-    parsed.update({"ts": time.time(), "error": None, "credId": cred_id(key)})
+        credits = subs = cred_err = sub_err = None
+        try:
+            credits = request(COMMANDCODE_CREDITS_URL, key)
+        except Exception as exc:
+            cred_err = exc
+        try:
+            subs = request(COMMANDCODE_SUBSCRIPTIONS_URL, key)
+        except Exception as exc:
+            sub_err = exc
+    now_val = time.time() if now is None else now
+    errors = [e for e in (cred_err, sub_err) if e is not None]
+    combined = _aggregate_endpoint_errors(errors, now=now_val)
+    if isinstance(combined, CredentialError):
+        raise combined
+
+    parsed = None
+    if credits is not None:
+        try:
+            parsed = parse_commandcode(credits, subs if subs is not None else {}, now=now_val)
+        except Exception:
+            if combined is None and sub_err is not None:
+                raise
+            # 一个端点失败、另一个端点结果不足以解析：由 combined 决定更严格保护。
+            if combined is None:
+                raise
+        if parsed is not None:
+            parsed.update({"ts": time.time(), "error": None, "credId": cred_id(key)})
+    if isinstance(combined, HttpStatusError) and combined.status == 429:
+        raise PartialFailure(str(combined), status=429, retry_after=getattr(combined, "retry_after", None), data=parsed)
+    if combined is not None:
+        if parsed is not None:
+            # 一个端点成功、另一个普通失败：保留有效部分并记录部分失败。
+            raise PartialFailure(str(combined), data=parsed)
+        raise combined
+    if parsed is None:
+        raise RuntimeError("Command Code 接口返回异常")
     return parsed
 
 
@@ -1002,6 +1154,161 @@ def verify_commandcode_key(raw, request=None):
         return {"ok": False, "error": str(exc)}
     except Exception:
         return {"ok": False, "error": "验证失败，请检查网络后重试"}
+
+
+def _verify_secret(kind, raw):
+    if kind == "cursor":
+        token = normalize_token(raw)
+        if not token:
+            return None, "没有读到内容，请粘贴 token"
+        if token.count(".") != 2:
+            return None, "格式不对：token 应是三段式 JWT（含两个点）"
+        return token, None
+    if kind == "deepseek":
+        key = normalize_token(raw)
+        if not key:
+            return None, "没有读到内容，请粘贴 API Key"
+        if not key.startswith("sk-"):
+            return None, "格式不对：DeepSeek 的 Key 以 sk- 开头"
+        return key, None
+    if kind == "claude":
+        secret = normalize_claude_session(raw)
+        err = claude_session_format_error(secret)
+        return (None, err) if err else (secret, None)
+    if kind == "commandcode":
+        key = normalize_token(raw)
+        if not key:
+            return None, "没有读到内容，请粘贴 API Key"
+        return key, None
+    return None, "未知的验证类型"
+
+
+def _verify_summary(kind, secret, data):
+    if kind == "cursor":
+        models = _finite_number(data.get("modelsPct"))
+        other = _finite_number(data.get("otherPct"))
+        if models is not None and other is not None:
+            summary = "Cursor Models %.1f%% · Others %.1f%%" % (models, other)
+        else:
+            grok = (data.get("grok") or {}).get("pct") if isinstance(data.get("grok"), dict) else None
+            summary = "Cursor 已连通" + (" · Grok Bot %.1f%%" % float(grok) if grok is not None else "")
+        exp = _finite_number(data.get("tokenExp")) or token_expiry(secret)
+        if exp:
+            summary += "\n有效期至 %s" % time.strftime("%Y-%m-%d", time.localtime(int(exp)))
+        return summary
+    if kind == "deepseek":
+        sym = currency_symbol(data.get("currency"))
+        summary = "余额 %s%s" % (sym, data.get("total") or "0")
+        if data.get("available") is False:
+            summary += "（余额不足，已无法发起请求）"
+        return summary
+    if kind == "claude":
+        return claude_summary(data)
+    if kind == "commandcode":
+        return commandcode_summary(data)
+    if kind == "agy":
+        parts = ["%s %.1f%%" % (b.get("label") or b.get("id"), float(b.get("usedPct") or 0.0))
+                 for b in (data.get("buckets") or []) if isinstance(b, dict)]
+        return " · ".join(parts) if parts else "Antigravity 已连通"
+    return "验证成功"
+
+
+def _store_verified_guard(state, kind, entry):
+    g = state.get("guardrails")
+    if not isinstance(g, dict):
+        if not entry:
+            return
+        g = state["guardrails"] = {}
+    if entry:
+        g[kind] = entry
+    else:
+        g.pop(kind, None)
+        if not g:
+            state.pop("guardrails", None)
+
+
+def run_verify(kind, raw, ctx=None, permit=None):
+    """设置页显式验证：复用 guardrails（429/失败等待/throttle 不可绕过），
+    成功时把本次结果写为同身份有效缓存，避免随后刷新重复请求同一凭据。"""
+    if kind not in ("cursor", "deepseek", "claude", "commandcode", "agy"):
+        return {"ok": False, "error": "未知的验证类型"}
+    secret = None
+    if kind != "agy":
+        secret, format_err = _verify_secret(kind, raw)
+        if format_err:
+            return {"ok": False, "error": format_err}
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(os.path.join(CACHE_DIR, "refresh.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _verify_guarded(kind, secret, ctx=ctx, permit=permit)
+
+
+def _verify_guarded(kind, secret, ctx=None, permit=None):
+    global _runtime_allowed
+    cfg = ctx.get_config() if ctx is not None else load_config()
+    state = load_state()
+    if not isinstance(state.get("lastErrors"), dict):
+        state["lastErrors"] = {}
+    now = time.time()
+    ttl = source_fetch_seconds(cfg, kind)
+    guard_map = state.get("guardrails") if isinstance(state.get("guardrails"), dict) else {}
+    prior_guard = guard_map.get(kind) if isinstance(guard_map.get(kind), dict) else {}
+    try:
+        prior_guard = json.loads(json.dumps(prior_guard))
+    except (TypeError, ValueError):
+        prior_guard = {}
+    if manual_throttled(prior_guard, now):
+        return {"ok": False, "error": "操作过于频繁，请 10 秒后再试", "throttled": True}
+    sub = {"guardrails": {kind: json.loads(json.dumps(prior_guard))}}
+    cid = cred_id(secret) if secret is not None else None
+    if kind == "agy":
+        fetcher = fetch_agy
+    elif kind == "cursor":
+        fetcher = lambda: fetch_cursor(token=secret)
+    elif kind == "deepseek":
+        fetcher = lambda: fetch_deepseek(cfg["deepseek"]["keychainService"], key=secret)
+    elif kind == "claude":
+        fetcher = lambda: fetch_claude(claude_service_name(cfg), key=secret)
+    else:
+        fetcher = lambda: fetch_commandcode(commandcode_service_name(cfg), key=secret)
+    previous_allowed = _runtime_allowed
+    _runtime_allowed = (lambda: bool(permit and os.path.isfile(permit))) if permit else None
+    try:
+        data, err, stale, drop = resolve_guarded(
+            kind, True, fetcher, None, False, sub, current_cid=cid,
+            manual=False, now=now, recover=True, ttl=ttl)
+    finally:
+        _runtime_allowed = previous_allowed
+
+    new_guard = (sub.get("guardrails") or {}).get(kind) or {}
+    cancelled = data is None and err is None
+    if cancelled:
+        # 撤权/退出/被 10 秒内已有请求拦截：本次没有发起网络请求，恢复原 guard 状态。
+        _store_verified_guard(state, kind, prior_guard)
+        return {"ok": False, "error": "已暂停"}
+    if data is not None and err is None and not drop and not (isinstance(data, dict) and data.get("error")):
+        _store_verified_guard(state, kind, new_guard)
+        state[kind] = data
+        last_errors = state.get("lastErrors")
+        if isinstance(last_errors, dict):
+            last_errors.pop(kind, None)
+            if not last_errors:
+                state.pop("lastErrors", None)
+        if kind == "agy":
+            state.pop("agyFailed", None)
+        save_state(state)
+        return {"ok": True, "summary": _verify_summary(kind, secret, data)}
+    # 明确验证失败：429/网络失败等待等新保护必须落盘；原先 401/403 暂停必须保持，
+    # 候选新凭据验证失败不能解除旧凭据的暂停，也不改动 keychain 里的旧缓存值。
+    committed = json.loads(json.dumps(new_guard)) if isinstance(new_guard, dict) else {}
+    if prior_guard.get("circuit"):
+        committed["circuit"] = prior_guard["circuit"]
+    else:
+        committed.pop("circuit", None)
+    _store_verified_guard(state, kind, committed)
+    save_state(state)
+    message = err or (data.get("error") if isinstance(data, dict) else None) or "验证失败"
+    return {"ok": False, "error": str(message)}
 
 
 def commandcode_active_window(window, now=None):
@@ -1098,6 +1405,22 @@ def find_agy():
 _CODEX_FRAME_MAX_BYTES = 1024 * 1024
 _CODEX_TIMEOUT_DEFAULT = 10
 _stopping = False
+_runtime_allowed = None
+
+
+class RefreshCancelled(RuntimeError):
+    pass
+
+
+def _check_refresh_allowed():
+    cb = _runtime_allowed
+    if _stopping or (cb is not None and not cb()):
+        raise RefreshCancelled("已暂停")
+
+
+def _refresh_allowed():
+    cb = _runtime_allowed
+    return not _stopping and (cb is None or bool(cb()))
 
 
 def find_codex(cfg):
@@ -1281,55 +1604,106 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
     paused = guard.get("paused")
     backoff = _read_backoff(state, "codex")
     limited = _backoff_active(backoff, now)
+    failure = _read_failure(state, "codex")
+    ttl = min(CODEX_CACHE_MAX_SECONDS, max(CODEX_CACHE_MIN_SECONDS, source_fetch_seconds(cfg, "codex")))
+    failure_horizon = max(float(FAILURE_BACKOFF_MAX_SECONDS), float(ttl))
+    if failure is not None and (failure["until"] - now) > failure_horizon:
+        _clear_failure(state, "codex")
+        failure = None
+    waiting_failure = failure if _failure_active(failure, now, ttl) else None
     last = _finite_number(guard.get("attempt"))
-    ttl = min(600, max(300, cfg["display"]["cacheSeconds"]["fetch"]))
     due = last is None or now - last >= ttl
     # Only reuse a snapshot observed by this worker. A restart loses login continuity.
     cached = codex_visible(state.get("codex"), now)
     if not ctx or not cached or ctx.codex_ts != cached.get("ts") or paused:
         cached = None
     error = errors.get("codex")
-    if paused and not limited and error == "请求受限，稍后自动重试":
+    if paused and not limited:
         error = paused
-    if limited or (paused and not recover) or not allowed() or _stopping or (
+    if waiting_failure and not error:
+        error = waiting_failure["error"]
+    if limited or waiting_failure or (paused and not recover) or not allowed() or _stopping or (
             manual_throttled(guard, now) if manual or recover else not due):
         return cached, error, bool(error and cached), False
 
+    prev_attempt = guard.get("attempt")
+    prev_manual = guard.get("manualTs")
     guard["attempt"] = now
     if manual or recover:
         guard["manualTs"] = now
     if not save_state(state):
         return cached, paused or "暂时离线", bool(cached), False
+    limited_429 = False
+    def rollback_cancelled():
+        # 中途撤权/退出：不消耗本轮尝试，不覆盖已有错误与快照。
+        if prev_attempt is None:
+            guard.pop("attempt", None)
+        else:
+            guard["attempt"] = prev_attempt
+        # 撤回本次手动时间记录，恢复此前值，避免撤权消耗冷却或丢失旧节流时间。
+        if (manual or recover) and guard.get("manualTs") == now:
+            if prev_manual is None:
+                guard.pop("manualTs", None)
+            else:
+                guard["manualTs"] = prev_manual
+        save_state(state)
+        return cached, error, bool(error and cached), False
     try:
         result = _run_codex_app_server(find_codex(cfg), allowed)
+        # 子进程结束与落盘之间再次复核许可，拒绝撤权/退出后的迟到结果。
+        _check_refresh_allowed()
+        if not allowed():
+            raise InterruptedError()
         snapshot = codex_snapshot(result, time.time())
         if paused and not codex_visible(snapshot, time.time()):
             raise CodexRejected(paused)
+    except (InterruptedError, RefreshCancelled):
+        return rollback_cancelled()
     except (CredentialError, CodexRejected) as exc:
+        if _stopping or not allowed():
+            return rollback_cancelled()
         error = str(exc)
         guard["paused"] = error
         guard.pop("backoff", None)
+        _clear_failure(state, "codex")
         cached = None
     except HttpStatusError as exc:
+        if _stopping or not allowed():
+            return rollback_cancelled()
         count = (backoff["count"] if backoff else 0) + 1
         error = str(exc)
+        limited_429 = True
         _set_backoff(state, "codex", count, now + compute_backoff_seconds(count), error, now)
+        _clear_failure(state, "codex")
     except FileNotFoundError:
+        if _stopping or not allowed():
+            return rollback_cancelled()
         error, cached = "未安装 Codex", None
+        count = (failure["count"] if failure is not None else 0) + 1
+        _set_failure(state, "codex", count, now + compute_failure_retry_seconds(ttl, count), error, now)
     except TimeoutError:
+        if _stopping or not allowed():
+            return rollback_cancelled()
         error = "刷新超时"
+        count = (failure["count"] if failure is not None else 0) + 1
+        _set_failure(state, "codex", count, now + compute_failure_retry_seconds(ttl, count), error, now)
     except Exception:
+        if _stopping or not allowed():
+            return rollback_cancelled()
         error = "暂时离线"
+        count = (failure["count"] if failure is not None else 0) + 1
+        _set_failure(state, "codex", count, now + compute_failure_retry_seconds(ttl, count), error, now)
     else:
         guard.pop("paused", None)
         guard.pop("backoff", None)
+        _clear_failure(state, "codex")
         errors.pop("codex", None)
         state["codex"] = snapshot
         if ctx:
             ctx.codex_ts = snapshot["ts"]
         save_state(state)
         return codex_visible(snapshot, time.time()), None, False, True
-    if paused and error in ("暂时离线", "刷新超时"):
+    if paused and not limited_429:
         error = paused
     errors["codex"] = error
     if not cached:
@@ -1341,14 +1715,41 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
 def parse_agy_usage(stdout, now=None):
     try:
         data = json.loads(stdout)
-    except ValueError:
+    except (TypeError, ValueError):
         raise RuntimeError("没有返回额度")
-    if not isinstance(data, dict) or data.get("status") != "SUCCESS":
+    if not isinstance(data, dict):
         raise RuntimeError("没有返回额度")
-    groups = ((data.get("command") or {}).get("data") or {}).get("groups")
+    if data.get("status") is not None and data.get("status") != "SUCCESS":
+        raise RuntimeError("没有返回额度")
+    # 旧命令的已观察结构是 status=SUCCESS → command.data.groups[].buckets[]。
+    # 新 usage --json 的真实结构尚未在目标环境验证；只接受同一套已知桶字段的
+    # 常见包裹位置，不猜测任何新的字段名。结构不符就失败，绝不改跑第二条命令。
+    candidates = []
+    command = data.get("command")
+    if isinstance(command, dict):
+        command_data = command.get("data")
+        if isinstance(command_data, dict):
+            if isinstance(command_data.get("groups"), list):
+                candidates.append(command_data["groups"])
+            if isinstance(command_data.get("buckets"), list):
+                candidates.append([{"buckets": command_data["buckets"]}])
+    if isinstance(data.get("groups"), list):
+        candidates.append(data["groups"])
+    if isinstance(data.get("buckets"), list):
+        candidates.append([{"buckets": data["buckets"]}])
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        if isinstance(inner.get("groups"), list):
+            candidates.append(inner["groups"])
+        if isinstance(inner.get("buckets"), list):
+            candidates.append([{"buckets": inner["buckets"]}])
+    groups = next((c for c in candidates if c), [])
     found = {}
-    for g in (groups if isinstance(groups, list) else []):
-        for b in (g.get("buckets") or [] if isinstance(g, dict) else []):
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        buckets = g.get("buckets")
+        for b in (buckets if isinstance(buckets, list) else []):
             if not isinstance(b, dict):
                 continue
             bid = b.get("id")
@@ -1842,6 +2243,52 @@ def _backoff_active(backoff, now):
     return backoff is not None and 0 < (backoff["until"] - now) <= BACKOFF_MAX_SECONDS
 
 
+def compute_failure_retry_seconds(ttl, count):
+    base = max(float(FETCH_CACHE_MIN_SECONDS), float(ttl))
+    cap = max(base, float(FAILURE_BACKOFF_MAX_SECONDS))
+    step = max(1, int(count))
+    if step <= 1:
+        return base
+    try:
+        delay = base * (2 ** min(step - 1, 10))
+    except OverflowError:
+        delay = cap
+    return float(min(delay, cap))
+
+
+def _read_failure(state, key):
+    e = _guardrails_entry(state, key)
+    f = e.get("failure") if e else None
+    if not isinstance(f, dict):
+        return None
+    cnt, until = f.get("count"), _finite_number(f.get("until"))
+    if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 1 or until is None:
+        return None
+    err = f.get("error") if (isinstance(f.get("error"), str) and f.get("error")) else "网络不可达"
+    return {"count": cnt, "until": until, "error": err}
+
+
+def _set_failure(state, key, count, until, error, now):
+    _guardrails_entry(state, key, create=True)["failure"] = {
+        "count": int(count), "until": float(until), "error": error, "ts": now,
+    }
+
+
+def _clear_failure(state, key):
+    e = _guardrails_entry(state, key)
+    if e is not None:
+        e.pop("failure", None)
+        _cleanup_guardrails(state, key)
+
+
+def _failure_active(failure, now, ttl=None):
+    if failure is None:
+        return False
+    horizon = max(float(FAILURE_BACKOFF_MAX_SECONDS), float(ttl or FETCH_CACHE_DEFAULT_SECONDS))
+    delta = failure["until"] - now
+    return 0 < delta <= horizon
+
+
 def resolve(enabled, fetcher, cached, fresh):
     if not enabled:
         return None, None, False, False
@@ -1886,74 +2333,174 @@ def update_last_errors(last_errors, entries, skip_network=False):
 
 
 def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=None,
-                    manual=False, now=None, skip_fetch=False, last_error=None):
+                    manual=False, now=None, skip_fetch=False, last_error=None,
+                    recover=False, ttl=None):
     if not enabled:
         return None, None, False, False
     now_val = time.time() if now is None else float(now)
-    if manual:
+    ttl_val = _finite_number(ttl)
+    if ttl_val is None or ttl_val <= 0:
+        ttl_val = float(SOURCE_DEFAULT_FETCH_SECONDS.get(key, FETCH_CACHE_DEFAULT_SECONDS))
+    if manual or recover:
         fresh = False
     cached = cached if isinstance(cached, dict) else None
-    fallback = cached if (cached and not cached.get("error") and not (current_cid is not None and cached.get("credId") and cached.get("credId") != current_cid)) else None
+    net_identity = key in ("claude", "cursor", "deepseek", "commandcode")
+    if cached and not cached.get("error"):
+        if net_identity:
+            fallback = cached if (current_cid and cached.get("credId") == current_cid) else None
+        else:
+            fallback = cached if (current_cid is None or not cached.get("credId") or cached.get("credId") == current_cid) else None
+    else:
+        fallback = None
     circuit = _read_circuit(state, key)
     backoff = _read_backoff(state, key)
     if backoff is not None and (backoff["until"] - now_val) > BACKOFF_MAX_SECONDS:
         _clear_backoff(state, key)
         backoff = None
     active_backoff = backoff if _backoff_active(backoff, now_val) else None
+    failure = _read_failure(state, key)
+    failure_horizon = max(float(FAILURE_BACKOFF_MAX_SECONDS), float(ttl_val))
+    if failure is not None and (failure["until"] - now_val) > failure_horizon:
+        _clear_failure(state, key)
+        failure = None
+    active_failure = failure if _failure_active(failure, now_val, ttl_val) else None
 
     if skip_fetch:
         cached_err = cached.get("error") if (isinstance(cached, dict) and cached.get("error") and (not cached.get("credId") or cached.get("credId") == current_cid)) else None
-        circ_err = circuit["error"] if (circuit and current_cid is not None and circuit["credId"] == current_cid) else None
-        return skipped_result(fallback, cached_err, read_last_error(last_error, current_cid), circ_err, active_backoff["error"] if active_backoff else None)
+        circ_err = circuit["error"] if (circuit and (current_cid is None or circuit["credId"] == current_cid)) else None
+        fail_err = active_failure["error"] if active_failure else None
+        return skipped_result(fallback, cached_err, read_last_error(last_error, current_cid), circ_err,
+                              active_backoff["error"] if active_backoff else None, fail_err)
 
     if circuit is not None:
-        if current_cid is None or current_cid != circuit["credId"] or manual:
+        if current_cid is None:
+            # 凭据当前不可读不能解除 401/403 暂停，也不能展示旧缓存。
+            return None, circuit["error"], False, True
+        if current_cid != circuit["credId"]:
+            # 凭据已重新认证（指纹变化），允许重新验证。
             _clear_circuit(state, key)
             circuit = None
-            if manual:
-                fresh = False
-        else:
-            # 凭据熔断态绝不降级展示旧缓存数值
+        elif not recover:
+            # 同一凭据的普通手动刷新不能解除熔断；只有明确重验成功才恢复。
             return None, circuit["error"], False, True
 
     if active_backoff is not None:
-        if manual:
-            fresh = False
-        else:
-            return (fallback, active_backoff["error"], True, False) if fallback else (None, active_backoff["error"], False, False)
+        # 429 退避（含 Retry-After）不可被手动、重验或重启绕过。
+        return (fallback, active_backoff["error"], True, False) if fallback else (None, active_backoff["error"], False, False)
 
-    if fresh and fallback:
+    if active_failure is not None:
+        return (fallback, active_failure["error"], True, False) if fallback else (None, active_failure["error"], False, False)
+
+    guard = _guardrails_entry(state, key, create=True)
+    if (manual or recover) and manual_throttled(guard, now_val):
         return fallback, None, False, False
 
+    if fresh and fallback and not manual and not recover:
+        return fallback, None, False, False
+
+    previous_manual = guard.get("manualTs")
+    marked_manual = False
+    def undo_manual():
+        if marked_manual:
+            if previous_manual is None:
+                guard.pop("manualTs", None)
+            else:
+                guard["manualTs"] = previous_manual
+            _cleanup_guardrails(state, key)
     try:
+        _check_refresh_allowed()
+        if manual or recover:
+            guard["manualTs"] = now_val
+            marked_manual = True
         data = fetcher()
-    except CredentialError as exc:
-        if getattr(exc, "status", None) in (401, 403) and current_cid:
-            _set_circuit(state, key, exc.status, current_cid, str(exc), now_val)
-            _clear_backoff(state, key)
-        return None, str(exc), False, True
-    except Exception as exc:
+        # 采集完成后再复核一次：中途撤权/断网/退出取得的迟到结果不得落盘。
+        _check_refresh_allowed()
+    except RefreshCancelled:
+        undo_manual()
+        return fallback, None, False, False
+    except InterruptedError:
+        return (fallback, last_error, bool(last_error and fallback), False) if fallback else (None, last_error, False, False)
+    except PartialFailure as exc:
+        if not _refresh_allowed():
+            undo_manual()
+            return fallback, None, False, False
         status = getattr(exc, "status", None)
         if status in (401, 403):
             if current_cid:
                 _set_circuit(state, key, status, current_cid, str(exc), now_val)
-                _clear_backoff(state, key)
+            _clear_backoff(state, key)
+            _clear_failure(state, key)
+            return None, str(exc), False, True
+        partial = exc.data if (isinstance(exc.data, dict) and not exc.data.get("error")) else None
+        if status == 429:
+            cnt = (backoff["count"] if backoff is not None else 0) + 1
+            delay = compute_backoff_seconds(cnt, getattr(exc, "retry_after", None), now=now_val)
+            _set_backoff(state, key, cnt, now_val + delay, str(exc), now_val)
+            _clear_failure(state, key)
+            if partial is not None:
+                # 保留另一个有效端点的结果，但整源按失败标快照；不进历史/趋势/新告警。
+                return partial, str(exc), True, False
+            return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+        count = (failure["count"] if failure is not None else 0) + 1
+        delay = compute_failure_retry_seconds(ttl_val, count)
+        _set_failure(state, key, count, now_val + delay, str(exc), now_val)
+        if partial is not None:
+            return partial, str(exc), True, False
+        return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+    except CredentialError as exc:
+        if not _refresh_allowed():
+            undo_manual()
+            return fallback, None, False, False
+        status = getattr(exc, "status", None)
+        if status in (401, 403):
+            if current_cid:
+                _set_circuit(state, key, status, current_cid, str(exc), now_val)
+            _clear_backoff(state, key)
+            _clear_failure(state, key)
+            return None, str(exc), False, True
+        if key == "agy":
+            count = (failure["count"] if failure is not None else 0) + 1
+            delay = compute_failure_retry_seconds(ttl_val, count)
+            _set_failure(state, key, count, now_val + delay, str(exc), now_val)
+        else:
+            _clear_failure(state, key)
+        return None, str(exc), False, True
+    except Exception as exc:
+        if not _refresh_allowed():
+            undo_manual()
+            return fallback, None, False, False
+        status = getattr(exc, "status", None)
+        if status in (401, 403):
+            if current_cid:
+                _set_circuit(state, key, status, current_cid, str(exc), now_val)
+            _clear_backoff(state, key)
+            _clear_failure(state, key)
             return None, str(exc), False, True
         if status == 429:
             cnt = (backoff["count"] if backoff is not None else 0) + 1
             delay = compute_backoff_seconds(cnt, getattr(exc, "retry_after", None), now=now_val)
             _set_backoff(state, key, cnt, now_val + delay, str(exc), now_val)
+            _clear_failure(state, key)
+            return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+        if key == "agy" and str(exc) == "未安装":
+            return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+        count = (failure["count"] if failure is not None else 0) + 1
+        delay = compute_failure_retry_seconds(ttl_val, count)
+        _set_failure(state, key, count, now_val + delay, str(exc), now_val)
         return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
 
     _clear_circuit(state, key)
     _clear_backoff(state, key)
+    _clear_failure(state, key)
+    if isinstance(data, dict) and data.get("error"):
+        return None, str(data.get("error")), False, True
     return data, None, False, False
 
 
 def manual_throttled(state, now):
-    if not isinstance(state, dict):
+    if not isinstance(state, dict) or "manualTs" not in state:
         return False
-    last, now_val = _finite_number(state.get("manualTs") or 0), _finite_number(now)
+    last, now_val = _finite_number(state.get("manualTs")), _finite_number(now)
     if last is None or now_val is None:
         return False
     return 0 <= (now_val - last) < MANUAL_THROTTLE_SECONDS
