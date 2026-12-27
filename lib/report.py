@@ -1985,9 +1985,12 @@ _AGY_AUTH_PATTERN = (
     r"status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b|\b403\s+forbidden\b"
 )
 _AGY_AUTH_RE = re.compile(_AGY_AUTH_PATTERN, re.I)
-# 仅过滤警告行（如 optional plugin: login required），不把无关警告当登录失败。
+_AGY_AUTH_PROMPT_RE = re.compile(
+    r"please\s+(?:log\s?in|sign\s?in)|authentication required|not logged in|unauthori[sz]ed",
+    re.I,
+)
+# 仅过滤无关插件警告（如 optional plugin: login required），警告前缀行本身仍需参与判定。
 _AGY_WARNING_LINE_RE = re.compile(
-    r"\bwarn(?:ing)?s?\b|"
     r"\boptional[-_\s]+plugin\b|"
     r"\bplugin\b[^\n]{0,80}\b(?:optional|notice|skipp?ed|disabled|ignored|deprecated)\b|"
     r"\boptional\b[^\n]{0,80}\bplugin\b",
@@ -1997,6 +2000,7 @@ _AGY_UNSUPPORTED_RE = re.compile(
     r"unknown (?:command|subcommand)|unrecognized (?:command|subcommand|argument|option|flag)|"
     r"unexpected argument|invalid (?:choice|subcommand|command)|no such (?:command|subcommand)|"
     r"not a (?:valid )?(?:command|subcommand)|unknown option", re.I)
+_AGY_TAIL_AUTH_GRACE = 0.4
 
 
 def _agy_auth_pattern(*texts):
@@ -2009,6 +2013,24 @@ def _agy_auth_pattern(*texts):
     return False
 
 
+def _agy_prompt_pattern(*texts):
+    for text in texts:
+        if not text:
+            continue
+        lines = [line for line in text.splitlines() if not _AGY_WARNING_LINE_RE.search(line)]
+        if lines and _AGY_AUTH_PROMPT_RE.search("\n".join(lines)):
+            return True
+    return False
+
+
+def _agy_split_tail(data):
+    """按换行拆出已完成行与未完成尾行；流式阶段只对完整行立即分类。"""
+    idx = data.rfind(b"\n")
+    if idx < 0:
+        return b"", data
+    return data[:idx + 1], data[idx + 1:]
+
+
 def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
     """带单调时钟超时、撤权/退出取消与整组清理的子进程读取。"""
     _check_refresh_allowed()
@@ -2018,6 +2040,7 @@ def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
     )
     stdout, stderr, streams = b"", b"", [proc.stdout, proc.stderr]
     deadline = time.monotonic() + max(0.01, float(timeout))
+    tail_auth_since = None
     try:
         while streams:
             _check_refresh_allowed()
@@ -2033,9 +2056,23 @@ def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
                     stdout += chunk
                 else:
                     stderr += chunk
-            if auth_abort and _agy_auth_pattern(
-                    stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")):
-                raise CredentialError("未登录")
+            if auth_abort:
+                out_done, out_tail = _agy_split_tail(stdout)
+                err_done, err_tail = _agy_split_tail(stderr)
+                if _agy_auth_pattern(out_done.decode("utf-8", "replace"),
+                                     err_done.decode("utf-8", "replace")):
+                    raise CredentialError("未登录")
+                if _agy_prompt_pattern(out_tail.decode("utf-8", "replace"),
+                                       err_tail.decode("utf-8", "replace")):
+                    if tail_auth_since is None:
+                        tail_auth_since = time.monotonic()
+                    if time.monotonic() - tail_auth_since >= _AGY_TAIL_AUTH_GRACE:
+                        raise CredentialError("未登录")
+                else:
+                    tail_auth_since = None
+        if auth_abort and _agy_auth_pattern(
+                stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")):
+            raise CredentialError("未登录")
         while True:
             _check_refresh_allowed()
             remaining = deadline - time.monotonic()

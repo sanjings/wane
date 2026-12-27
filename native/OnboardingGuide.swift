@@ -299,7 +299,7 @@ extension OnboardingGuide {
     }
 
     private static let agyWarningPattern =
-        #"(?i)\bwarn(?:ing)?s?\b|\boptional[-_\s]+plugin\b|\bplugin\b[^\n]{0,80}\b(?:optional|notice|skipp?ed|disabled|ignored|deprecated)\b|\boptional\b[^\n]{0,80}\bplugin\b"#
+        #"(?i)\boptional[-_\s]+plugin\b|\bplugin\b[^\n]{0,80}\b(?:optional|notice|skipp?ed|disabled|ignored|deprecated)\b|\boptional\b[^\n]{0,80}\bplugin\b"#
 
     static func isAgyAuthFailure(_ message: String) -> Bool {
         for line in message.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -310,6 +310,8 @@ extension OnboardingGuide {
                 || low.contains("重新登录") || low.contains("请登录")
                 || low.contains("authentication") || low.contains("unauthorized")
                 || low.contains("not logged in") || low.contains("login required")
+                || low.contains("please log in") || low.contains("please login")
+                || low.contains("please sign in")
                 || low.contains("invalid token") || low.contains("invalid session")
                 || low.contains("invalid credential")
                 || low.contains("http 401") || low.contains("http 403") || low.contains("403 forbidden")

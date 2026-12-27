@@ -280,10 +280,37 @@ extension OnboardingGuide {
         try expect(permissionDenied.notice == "permission denied",
                    "单纯权限拒绝应复用原错误反馈")
 
+        let warningPermissionDenied = OnboardingGuide.agyCheckResult(
+            ok: false, error: "WARNING: 403 permission denied")
+        try expect(warningPermissionDenied == .failed("WARNING: 403 permission denied"),
+                   "带警告前缀的权限拒绝不应映射为鉴权失败")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: warningPermissionDenied) == .missing,
+                   "带警告前缀的权限拒绝不应显示登录已过期")
+
+        let warningHttp401 = OnboardingGuide.agyCheckResult(
+            ok: false, error: "WARNING: HTTP 401 Unauthorized")
+        try expect(warningHttp401 == .notLoggedIn, "警告前缀 HTTP 401 应映射为未登录")
+        try expect(warningHttp401.notice == "未登录", "警告前缀 HTTP 401 应复用未登录反馈")
+        let warningHttp403 = OnboardingGuide.agyCheckResult(
+            ok: false, error: "WARNING: HTTP 403 Forbidden")
+        try expect(warningHttp403 == .notLoggedIn, "警告前缀 HTTP 403 应映射为未登录")
+        let warnUsage403 = OnboardingGuide.agyCheckResult(
+            ok: false, error: "[WARN] usage request failed: HTTP 403 Forbidden")
+        try expect(warnUsage403 == .notLoggedIn, "[WARN] 行内的 HTTP 403 应映射为未登录")
+        let warnPleaseLogin = OnboardingGuide.agyCheckResult(
+            ok: false, error: "[WARN] Please log in to continue")
+        try expect(warnPleaseLogin == .notLoggedIn, "[WARN] 明确登录提示应映射为未登录")
+        let warningLoginRequired = OnboardingGuide.agyCheckResult(
+            ok: false, error: "warning: login required")
+        try expect(warningLoginRequired == .notLoggedIn, "警告前缀的 login required 不应整行忽略")
+
         let warningOnly = OnboardingGuide.agyCheckResult(ok: false, error: "optional plugin: login required")
         try expect(warningOnly != .notLoggedIn, "无关警告不应映射为未登录")
         try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: warningOnly) != .invalid,
                    "无关警告不应显示登录已过期")
+        let splitPluginLine = OnboardingGuide.agyCheckResult(
+            ok: false, error: "login required (optional plugin)")
+        try expect(splitPluginLine != .notLoggedIn, "分段的插件警告行不应映射为未登录")
         let mixedPrompt = OnboardingGuide.agyCheckResult(
             ok: false, error: "optional plugin: login required\nPlease login: authentication required")
         try expect(mixedPrompt == .notLoggedIn, "警告行之外的明确登录提示仍应映射为未登录")
