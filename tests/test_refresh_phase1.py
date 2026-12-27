@@ -7,6 +7,7 @@ All endpoints, Keychain reads, agy/codex processes are mocked in-process.
 """
 
 import base64
+import fcntl
 import json
 import os
 import subprocess
@@ -62,6 +63,7 @@ class Phase1Base(unittest.TestCase):
         self.agy_calls = {"help": 0, "usage": 0, "legacy": 0, "raw": []}
         self.codex_calls = 0
         self.http_fail = {}
+        self.grok_entitlement = None
         self.revoke_on = None
         self.agy_mode = "supported"
         self.agy_fail_usage = None
@@ -133,6 +135,8 @@ class Phase1Base(unittest.TestCase):
         if url == report.CURSOR_USAGE_URL:
             self.http_counts["cursor_main"] += 1
             self._maybe_revoke("cursor")
+            if "cursor_main" in self.http_fail:
+                raise self.http_fail["cursor_main"]
             if "cursor" in self.http_fail:
                 raise self.http_fail["cursor"]
             return {
@@ -144,8 +148,12 @@ class Phase1Base(unittest.TestCase):
             }
         if url == report.CURSOR_GROK_URL:
             self.http_counts["cursor_grok"] += 1
+            if "cursor_grok" in self.http_fail:
+                raise self.http_fail["cursor_grok"]
             if "cursor" in self.http_fail:
                 raise self.http_fail["cursor"]
+            if self.grok_entitlement == "none":
+                return {"includedLimitZero": True}
             return {"usagePercent": 56.0, "nextResetTimestampUtc": self.now + 86400}
         if url == report.DEEPSEEK_BALANCE_URL:
             self.http_counts["deepseek"] += 1
@@ -209,12 +217,20 @@ class Phase1Base(unittest.TestCase):
                 return 1, "", "error: unknown command 'usage'\n"
             if self.agy_mode == "probe_timeout":
                 raise TimeoutError("查询超时")
+            if self.agy_mode == "usage_only":
+                return 0, "Usage: agy [command]\n", ""
+            if self.agy_mode == "usage_generic_json":
+                return 0, "Usage: agy [command]\nOptions:\n  --json   output JSON\n", ""
             return 0, "", ""
         if args == report.AGY_USAGE_COMMAND:
             self.agy_calls["usage"] += 1
             self._maybe_revoke("agy")
             if self.agy_fail_usage == "offline":
                 return 1, "", "network error\n"
+            if self.agy_fail_usage == "auth":
+                return 1, "", "Please login: authentication required\n"
+            if self.agy_fail_usage == "empty":
+                return 0, "", ""
             if self.agy_fail_usage == "unsupported":
                 return 1, "", "unknown command 'usage'\n"
             if self.agy_fail_usage == "malformed":
@@ -239,6 +255,22 @@ class Phase1Base(unittest.TestCase):
     def refresh(self, manual=False, recover=False, permit=True):
         path = str(self.permit) if permit else None
         return report.run_refresh(manual, self.ctx, recover, path)
+
+    def verify(self, kind, raw, permit=True, ctx=None):
+        path = str(self.permit) if permit else None
+        return report.run_verify(kind, raw, ctx=self.ctx if ctx is None else ctx, permit=path)
+
+    def restart_ctx(self):
+        cfg = self.ctx.get_config
+        self.ctx = report.WorkerContext()
+        self.ctx.get_config = cfg
+
+    def reset_state(self, cfg=None):
+        if cfg is not None:
+            self.raw_cfg = cfg
+        report.save_state({})
+        self.ctx = report.WorkerContext()
+        self.ctx.get_config = lambda: report.normalize_config(self.raw_cfg)
 
     def snapshot_counts(self):
         out = dict(self.http_counts)
@@ -527,7 +559,7 @@ class ManualAndProtectionTest(Phase1Base):
         self.set_now(320)
         self.refresh(manual=True)  # consume cooldown so explicit verify is not throttled
         self.set_now(330)
-        res = report.run_verify("deepseek", "sk-ds-bad")
+        res = self.verify("deepseek", "sk-ds-bad")
         self.assertFalse(res["ok"])
         self.assertTrue(report.load_state()["guardrails"]["deepseek"]["circuit"])
         # The explicit verify attempt itself made one request; it did not clear the pause.
@@ -535,7 +567,7 @@ class ManualAndProtectionTest(Phase1Base):
         # Explicit successful verification clears the pause.
         self.http_fail.pop("deepseek")
         self.set_now(350)
-        res = report.run_verify("deepseek", "sk-ds-test")
+        res = self.verify("deepseek", "sk-ds-test")
         self.assertTrue(res["ok"], res)
         state = report.load_state()
         self.assertFalse((state.get("guardrails", {}).get("deepseek") or {}).get("circuit"))
@@ -581,7 +613,7 @@ class ManualAndProtectionTest(Phase1Base):
         self.set_now(300 + 100)
         self.refresh()
         self.refresh(manual=True)
-        verify = report.run_verify("deepseek", "sk-ds-test")
+        verify = self.verify("deepseek", "sk-ds-test")
         self.assertFalse(verify["ok"])
         self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
 
@@ -759,6 +791,625 @@ class AntigravityTest(Phase1Base):
                 time.sleep(0.02)
             else:
                 self.fail("agy child process still alive")
+
+    def test_agy_unknown_identity_not_reused_across_processes(self):
+        self.set_now(0)
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], 1)
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        cached1 = report.cached_payload(self.ctx, now=self.now + 10)
+        self.assertIn("25%", json.dumps(cached1, ensure_ascii=False))
+
+        before = self.snapshot_counts()
+        self.restart_ctx()
+        cached2 = report.cached_payload(self.ctx, now=self.now + 10)
+        self.assertEqual(self.snapshot_counts(), before)
+        text = json.dumps(cached2, ensure_ascii=False)
+        self.assertNotIn("25%", text)
+        self.assertNotIn("Antigravity", text)
+
+        self.set_now(10)
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"] + 1)
+        self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now), ensure_ascii=False))
+
+    def test_agy_auth_failure_persists_pause_until_real_verify_success(self):
+        self.set_now(0)
+        out = self.refresh()
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        self.agy_fail_usage = "auth"
+        self.set_now(300)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录")
+        self.assertNotIn("agy", state)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertNotIn("25%", text)
+        self.assertIn("未登录", text)
+
+        self.restart_ctx()
+        self.set_now(400)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"])
+        payload = report.cached_payload(self.ctx, now=self.now + 1)
+        ptext = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("25%", ptext)
+        self.assertIn("未登录", ptext)
+
+        # Real re-verification that still fails auth keeps the pause.
+        self.set_now(410)
+        res = self.verify("agy", "")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录")
+        self.assertNotIn("agy", state)
+
+        self.agy_fail_usage = None
+        self.set_now(425)
+        before = self.snapshot_counts()
+        res = self.verify("agy", "")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertNotIn("paused", state.get("guardrails", {}).get("agy", {}))
+        self.assertIn("agy", state)
+        self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
+
+        before = self.snapshot_counts()
+        self.set_now(426)
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"])
+
+    def test_agy_installed_binary_alone_is_not_verified(self):
+        self.assertIsNotNone(report.find_agy())
+        for idx, mode in enumerate(("empty", "malformed", "auth")):
+            self.reset_state()
+            self.agy_fail_usage = mode
+            self.set_now(idx * 2000)
+            before = self.snapshot_counts()
+            res = self.verify("agy", "")
+            self.assertFalse(res["ok"], mode)
+            self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"] + 1)
+            state = report.load_state()
+            self.assertNotIn("agy", state)
+            if mode == "auth":
+                self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录")
+            cached = report.cached_payload(self.ctx, now=self.now)
+            self.assertNotIn("25%", json.dumps(cached, ensure_ascii=False))
+
+
+class VerifyChainTest(Phase1Base):
+    def test_verify_revoke_and_busy_lock_never_reach_endpoints(self):
+        self.set_now(0)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-test", permit=False)
+        self.assertFalse(res["ok"])
+        self.assertIn("暂停", res["error"])
+        self.assertEqual(self.snapshot_counts(), before)
+
+        self.permit.unlink()
+        res = self.verify("deepseek", "sk-ds-test", permit=True)
+        self.assertFalse(res["ok"])
+        self.assertIn("暂停", res["error"])
+        self.assertEqual(self.snapshot_counts(), before)
+        self.permit.touch()
+
+        lock_path = os.path.join(report.CACHE_DIR, "refresh.lock")
+        outer = open(lock_path, "a")
+        fcntl.flock(outer, fcntl.LOCK_EX)
+        try:
+            start = time.perf_counter()
+            res = self.verify("deepseek", "sk-ds-test")
+            elapsed = time.perf_counter() - start
+        finally:
+            fcntl.flock(outer, fcntl.LOCK_UN)
+            outer.close()
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("busy"))
+        self.assertLess(elapsed, 0.5, "verify waited on whole-round refresh lock: %.3fs" % elapsed)
+        self.assertEqual(self.snapshot_counts(), before)
+
+    def test_verify_global_and_per_source_cooldown(self):
+        self.set_now(0)
+        self.refresh()
+        self.set_now(1)
+        self.refresh(manual=True)
+        before = self.snapshot_counts()
+        self.set_now(3)
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("throttled"))
+        self.assertEqual(self.snapshot_counts(), before)
+
+        self.set_now(11)  # 10s after the manual refresh at t=1
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        self.assertEqual(report.load_state().get("manualTs"), self.now)
+
+        # Verify attempt consumes global 10s cooldown: 2s later manual refresh sends nothing.
+        self.set_now(13)
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts(), before)
+
+        # Per-source cooldown alone still blocks verify even without a global timestamp.
+        state = report.load_state()
+        state.pop("manualTs", None)
+        state["guardrails"]["deepseek"]["manualTs"] = self.now - 2
+        report.save_state(state)
+        self.set_now(15)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("throttled"))
+        self.assertEqual(self.snapshot_counts(), before)
+
+    def test_verify_respects_429_and_failure_backoff_without_consuming_cooldown(self):
+        self.set_now(0)
+        self.http_fail["deepseek"] = report.HttpStatusError(429, "请求受限，稍后自动重试")
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["deepseek"], 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["deepseek"]["backoff"]["count"], 1)
+        self.assertEqual(state["guardrails"]["deepseek"]["backoff"]["until"], self.now + 900)
+        before = self.snapshot_counts()
+        self.set_now(20)
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertNotIn("manualTs", report.load_state())
+        self.set_now(21)
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertFalse(res["ok"])
+        self.assertNotIn("manualTs", report.load_state())
+        self.assertEqual(self.snapshot_counts(), before)
+
+        # Network failure wait behaves the same for Cursor, and blocked verify leaves cooldown free.
+        self.set_now(600)
+        self.http_fail["cursor_main"] = RuntimeError("网络不可达（offline）")
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["cursor"]["failure"]["count"], 1)
+        before = self.snapshot_counts()
+        self.set_now(650)
+        res = self.verify("cursor", self.secrets[report.CURSOR_TOKEN_SERVICE])
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertNotIn("manualTs", report.load_state())
+
+        # Once 429 backoff expires, verify is allowed again (proving blocked attempts consumed nothing).
+        self.http_fail.pop("deepseek")
+        self.set_now(900)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+    def test_verify_same_identity_first_401_403_clears_cache_and_persists_pause(self):
+        for idx, status in enumerate((401, 403)):
+            self.reset_state({"deepseek": {"enabled": True}})
+            self.http_fail.pop("deepseek", None)
+            self.secrets["deepseek-api-key"] = "sk-ds-test"
+            self.kc_fp[0] = ("test.keychain-db", 1, 110 + idx, 600 + idx)
+            self.ctx.invalidate_keychain()
+            self.set_now(idx * 1000)
+            out = self.refresh()
+            self.assertIn("88.60", json.dumps(out, ensure_ascii=False))
+            self.http_fail["deepseek"] = report.HttpStatusError(status, "HTTP %d" % status)
+            self.set_now(idx * 1000 + 300)
+            before = self.snapshot_counts()
+            res = self.verify("deepseek", "sk-ds-test")
+            self.assertFalse(res["ok"])
+            self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+            state = report.load_state()
+            self.assertNotIn("deepseek", state)
+            circuit = state["guardrails"]["deepseek"]["circuit"]
+            self.assertEqual(circuit["status"], status)
+            self.assertEqual(circuit["credId"], report.cred_id("sk-ds-test"))
+
+            # Pause survives worker restart and keeps both auto and manual refresh off the endpoint.
+            self.restart_ctx()
+            payload = report.cached_payload(self.ctx, now=self.now + 10)
+            self.assertNotIn("88.60", json.dumps(payload, ensure_ascii=False))
+            self.assertEqual(payload["credentials"]["deepseek"]["status"], "invalid")
+            before = self.snapshot_counts()
+            self.refresh()
+            self.set_now(idx * 1000 + 302)
+            self.refresh(manual=True)
+            self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"])
+
+    def test_verify_new_credential_failure_does_not_pollute_old_identity(self):
+        self.set_now(0)
+        self.refresh()
+        old_cid = report.cred_id("sk-ds-test")
+        self.assertEqual(report.load_state()["deepseek"]["credId"], old_cid)
+        self.http_fail["deepseek"] = report.HttpStatusError(401, "HTTP 401")
+        self.set_now(300)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-new-b")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["deepseek"]["credId"], old_cid)
+        self.assertIn("88.60", json.dumps(state["deepseek"], ensure_ascii=False))
+        self.assertNotIn("circuit", state.get("guardrails", {}).get("deepseek", {}))
+        self.assertEqual(self.secrets["deepseek-api-key"], "sk-ds-test")
+        payload = report.cached_payload(self.ctx, now=self.now + 1)
+        self.assertIn("88.60", json.dumps(payload, ensure_ascii=False))
+
+        # The failed candidate attempt still consumes the global cooldown.
+        self.set_now(302)
+        before2 = self.snapshot_counts()
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts(), before2)
+
+        # When old identity is already paused, a failing new candidate keeps the old pause intact.
+        self.reset_state({"deepseek": {"enabled": True}})
+        self.http_fail["deepseek"] = report.HttpStatusError(401, "HTTP 401")
+        self.set_now(500)
+        self.refresh()
+        circuit = report.load_state()["guardrails"]["deepseek"]["circuit"]
+        self.assertEqual(circuit["credId"], old_cid)
+        self.set_now(520)
+        res = self.verify("deepseek", "sk-ds-new-b")
+        self.assertFalse(res["ok"])
+        state = report.load_state()
+        circuit = state["guardrails"]["deepseek"]["circuit"]
+        self.assertEqual(circuit["credId"], old_cid)
+        self.assertEqual(circuit["status"], 401)
+        self.assertNotIn("deepseek", state)
+
+    def test_verify_success_reuses_result_and_refresh_only_fills_due(self):
+        self.set_now(0)
+        self.refresh()
+        self.set_now(300)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-new")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["summary"].startswith("余额"))
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+        # User saves the verified credential; the next automatic round reuses verified data.
+        self.secrets["deepseek-api-key"] = "sk-ds-new"
+        self.kc_fp[0] = ("test.keychain-db", 1, 200, 600)
+        self.ctx.invalidate_keychain()
+        after_verify = self.snapshot_counts()
+        self.refresh()
+        delta = self.count_delta(after_verify, self.snapshot_counts())
+        self.assertEqual(delta["deepseek"], 0)
+        self.assertEqual(delta["cursor_main"], 0)
+        self.assertEqual(delta["claude_orgs"], 1)
+        self.assertEqual(delta["cc_credits"], 1)
+        self.assertEqual(delta["codex"], 1)
+        self.assertEqual(delta["agy_usage"], 1)
+        self.assertEqual(report.load_state()["deepseek"]["credId"], report.cred_id("sk-ds-new"))
+
+    def test_recover_codex_then_manual_deepseek_within_cooldown_zero_calls(self):
+        self.set_now(0)
+        self.refresh()
+        before = self.snapshot_counts()
+        base = float(BASE_NOW + 2)
+        calls = {"n": 0}
+
+        def drifting():
+            calls["n"] += 1
+            return base if calls["n"] == 1 else base + 0.001
+
+        self.now = base
+        with patch.object(report.time, "time", drifting):
+            self.refresh(recover=True)
+        state = report.load_state()
+        self.assertEqual(state.get("manualTs"), base)
+        delta = self.count_delta(before, self.snapshot_counts())
+        self.assertEqual(delta["codex"], 1)
+        self.assertEqual(delta["deepseek"], 0)
+
+        self.now = base + 2  # Codex recover was 2s ago; manual refresh must be rate limited.
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertEqual(self.count_delta(before, self.snapshot_counts())["deepseek"], 0)
+
+
+class CursorEndpointTest(Phase1Base):
+    def test_cursor_main_network_failure_keeps_grok_and_backs_off(self):
+        self.set_now(0)
+        self.refresh()
+        self.http_fail["cursor_main"] = RuntimeError("网络不可达（offline）")
+        self.set_now(600)
+        before = self.snapshot_counts()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("cursor", fetched)
+        delta = self.count_delta(before, self.snapshot_counts())
+        self.assertEqual(delta["cursor_main"], 1)
+        self.assertEqual(delta["cursor_grok"], 1)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("56%", text)
+        self.assertNotIn("12%", text)
+        self.assertNotIn("34%", text)
+        self.assertFalse(out["alerts"], "stale/partial values must not trigger alerts")
+        state = report.load_state()
+        failure = state["guardrails"]["cursor"]["failure"]
+        self.assertEqual(failure["count"], 1)
+        self.assertEqual(failure["until"], self.now + 600)
+        self.assertEqual(state["cursor"]["credId"], report.cred_id(self.secrets[report.CURSOR_TOKEN_SERVICE]))
+        self.assertNotIn("modelsPct", state["cursor"])
+
+        cached = report.cached_payload(self.ctx, now=self.now + 10)
+        ctext = json.dumps(cached, ensure_ascii=False)
+        self.assertIn("56%", ctext)
+        self.assertNotIn("12%", ctext)
+        self.assertFalse(cached["alerts"])
+
+        self.set_now(700)
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        after = self.snapshot_counts()
+        self.assertEqual(after["cursor_main"], before["cursor_main"])
+        self.assertEqual(after["cursor_grok"], before["cursor_grok"])
+
+    def test_cursor_grok_network_failure_keeps_main_and_drops_old_grok_from_alerts_and_history(self):
+        self.set_now(0)
+        self.refresh()
+        self.http_fail["cursor_grok"] = RuntimeError("网络不可达（offline）")
+        self.set_now(600)
+        before = self.snapshot_counts()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("cursor", fetched)
+        delta = self.count_delta(before, self.snapshot_counts())
+        self.assertEqual(delta["cursor_main"], 1)
+        self.assertEqual(delta["cursor_grok"], 1)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("12%", text)
+        self.assertIn("34%", text)
+        self.assertNotIn("56%", text)
+        self.assertFalse(out["alerts"])
+        state = report.load_state()
+        self.assertIsNone(state["cursor"].get("grok"))
+        failure = state["guardrails"]["cursor"]["failure"]
+        self.assertEqual(failure["count"], 1)
+        self.assertEqual(failure["until"], self.now + 600)
+
+        cached = report.cached_payload(self.ctx, now=self.now + 10)
+        ctext = json.dumps(cached, ensure_ascii=False)
+        self.assertIn("12%", ctext)
+        self.assertNotIn("56%", ctext)
+        self.assertFalse(cached["alerts"])
+
+    def test_cursor_single_endpoint_429_and_no_entitlement(self):
+        self.raw_cfg = {"cursor": {"enabled": True}}
+        self.reset_state()
+        self.set_now(0)
+        self.refresh()
+        # Grok 429 while main pool succeeds: keep main, 429 backoff with Retry-After floor.
+        self.http_fail["cursor_grok"] = report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1200")
+        self.set_now(600)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        state = report.load_state()
+        backoff = state["guardrails"]["cursor"]["backoff"]
+        self.assertEqual(backoff["count"], 1)
+        self.assertEqual(backoff["until"], self.now + 1200)
+        self.assertNotIn("failure", state["guardrails"]["cursor"])
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("12%", text)
+        self.assertNotIn("56%", text)
+        self.assertFalse(out["alerts"])
+
+        before = self.snapshot_counts()
+        self.set_now(700)
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"])
+        self.restart_ctx()
+        self.set_now(1700)  # 1100s after failure, still inside 1200s backoff
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"])
+        self.assertEqual(self.snapshot_counts()["cursor_grok"], before["cursor_grok"])
+
+        # Main pool 429 while Grok succeeds: keep Grok valid portion and back off.
+        self.reset_state({"cursor": {"enabled": True}})
+        self.http_fail = {"cursor_main": report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1800")}
+        self.set_now(4000)
+        out = self.refresh()
+        state = report.load_state()
+        backoff = state["guardrails"]["cursor"]["backoff"]
+        self.assertEqual(backoff["count"], 1)
+        self.assertEqual(backoff["until"], self.now + 1800)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("56%", text)
+        self.assertNotIn("12%", text)
+        self.assertNotIn("34%", text)
+        self.assertFalse(out["alerts"])
+
+        # Grok no entitlement is not a failure and hides old Grok values.
+        self.reset_state({"cursor": {"enabled": True}})
+        self.http_fail = {}
+        self.set_now(8000)
+        self.refresh()
+        self.grok_entitlement = "none"
+        self.set_now(8600)
+        out = self.refresh()
+        state = report.load_state()
+        self.assertIsNone(state["cursor"].get("grok"))
+        self.assertNotIn("backoff", state.get("guardrails", {}).get("cursor", {}))
+        self.assertNotIn("failure", state.get("guardrails", {}).get("cursor", {}))
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("12%", text)
+        self.assertNotIn("56%", text)
+        self.assertNotIn("Cursor / Grok Bot", [c["label"] for c in out["columns"]])
+        cached = report.cached_payload(self.ctx, now=self.now + 1)
+        self.assertNotIn("56%", json.dumps(cached, ensure_ascii=False))
+
+
+class WindowIdentityVisibilityTest(Phase1Base):
+    def test_cached_payload_hides_expired_or_unknown_windows_independently_offline(self):
+        self.set_now(0)
+        self.refresh()
+        state = report.load_state()
+        now = self.now
+        state["cursor"]["modelsPct"] = 61.5
+        state["cursor"]["otherPct"] = 62.5
+        state["cursor"]["totalPct"] = 63.5
+        state["cursor"]["cycleEnd"] = int((now + 100) * 1000)
+        state["cursor"]["grok"] = {"pct": 66.5, "resetsAt": now + 500}
+        state["claude"] = {"ts": now, "error": None, "credId": report.cred_id("sk-ant-sid-test"),
+                           "session": {"pct": 71.5, "resetsAt": now + 100},
+                           "week": {"pct": 72.5, "resetsAt": now + 500},
+                           "models": [], "extra": None}
+        state["commandcode"]["fiveHour"] = {"pct": 73.5, "used": 73, "resetsAt": now + 100}
+        state["commandcode"]["weekly"] = {"pct": 74.5, "used": 74, "resetsAt": now + 500}
+        state["commandcode"]["monthly"] = None
+        state["codex"] = {"source": "app-server-v1", "ts": now, "primaryPct": 75.5,
+                          "primaryResetsAt": now + 100, "secondaryPct": 76.5, "secondaryResetsAt": now + 500}
+        state["agy"]["buckets"] = [
+            {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 77.5, "resetsAt": now + 100},
+            {"id": "gemini-weekly", "label": "Gemini 7d", "usedPct": 78.5, "resetsAt": now + 500},
+        ]
+        report.save_state(state)
+        # Simulate this worker process having observed current agy/codex snapshots.
+        self.ctx.codex_ts = now
+        self.ctx.agy_ts = now
+        before = self.snapshot_counts()
+
+        mid = report.cached_payload(self.ctx, now=now + 150)
+        text = json.dumps(mid, ensure_ascii=False)
+        for expired in ("61.5%", "62.5%", "63.5%", "71.5%", "73.5%", "75.5%", "77.5%"):
+            self.assertNotIn(expired, text, expired)
+        for live in ("66.5%", "72.5%", "74.5%", "76.5%", "78.5%", "88.60"):
+            self.assertIn(live, text, live)
+        self.assertEqual(self.snapshot_counts(), before)
+
+        late = report.cached_payload(self.ctx, now=now + 501)
+        ltext = json.dumps(late, ensure_ascii=False)
+        for expired in ("66.5%", "72.5%", "74.5%", "76.5%", "78.5%"):
+            self.assertNotIn(expired, ltext, expired)
+        self.assertIn("88.60", ltext)
+        self.assertEqual(self.snapshot_counts(), before)
+
+        # Unknown identity (new worker process without same-process observation) hides agy/codex.
+        self.restart_ctx()
+        unknown = report.cached_payload(self.ctx, now=now + 150)
+        utext = json.dumps(unknown, ensure_ascii=False)
+        self.assertNotIn("76.5%", utext)
+        self.assertNotIn("78.5%", utext)
+        for live in ("66.5%", "72.5%", "74.5%", "88.60"):
+            self.assertIn(live, utext)
+        self.assertEqual(self.snapshot_counts(), before)
+
+    def test_codex_restart_hides_old_snapshot_then_recovers_when_due(self):
+        self.raw_cfg = {"codex": {"enabled": True}}
+        self.reset_state()
+        self.set_now(0)
+        self.refresh()
+        self.assertEqual(self.codex_calls, 1)
+        state = report.load_state()
+        state["lastErrors"] = {"codex": "暂时离线"}
+        state["guardrails"] = {"codex": {"failure": {"count": 1, "until": self.now + 300,
+                                                      "error": "暂时离线", "ts": self.now}}}
+        report.save_state(state)
+
+        self.restart_ctx()
+        before = self.snapshot_counts()
+        self.now = BASE_NOW + 100
+        payload = report.cached_payload(self.ctx, now=self.now)
+        self.assertNotIn("10%", json.dumps(payload, ensure_ascii=False))
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts()["codex"], before["codex"])
+        self.assertNotIn("10%", json.dumps(out, ensure_ascii=False))
+
+        self.set_now(300)
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts()["codex"], before["codex"] + 1)
+        self.assertEqual(out["codexStatus"], "正常")
+        self.assertIn("10%", json.dumps(out, ensure_ascii=False))
+        cached = report.cached_payload(self.ctx, now=self.now + 1)
+        self.assertIn("10%", json.dumps(cached, ensure_ascii=False))
+
+
+class AgyHelpAndCleanupTest(Phase1Base):
+    def test_help_usage_only_does_not_misjudge_legacy_or_support(self):
+        for mode in ("usage_only", "usage_generic_json"):
+            self.agy_mode = mode
+            report._AGY_CAPABILITY_MEMO.clear()
+            (self.root / "agy-capability.json").unlink(missing_ok=True)
+            self.assertEqual(report._probe_agy_usage(str(self.fake_agy)), report.AGY_CAP_UNKNOWN, mode)
+            report._AGY_CAPABILITY_MEMO.clear()
+            (self.root / "agy-capability.json").unlink(missing_ok=True)
+            self.reset_state()
+            self.agy_calls.update({"help": 0, "usage": 0, "legacy": 0, "raw": []})
+            self.set_now(0)
+            out = self.refresh()
+            self.assertEqual(self.agy_calls["legacy"], 0, mode)
+            self.assertEqual(self.agy_calls["usage"], 1, mode)
+            self.assertIn("Antigravity", [c["label"] for c in out["columns"]])
+
+    def test_codex_launch_rechecks_permit_before_spawn(self):
+        marker = self.root / "codex-launched"
+        script = self.root / "fake-codex-launch"
+        script.write_text("#!/bin/sh\ntouch '%s'\nexit 0\n" % marker)
+        script.chmod(0o700)
+        with self.assertRaises(InterruptedError):
+            ORIG_CODEX_RUN(str(script), lambda: False)
+        self.assertFalse(marker.exists(), "codex spawned after permit revocation")
+
+    def test_permit_revoked_before_spawn_blocks_process_launch(self):
+        marker = self.root / "launched"
+        script = self.root / "touch-script"
+        script.write_text("#!/bin/sh\ntouch '%s'\necho '{}'\n" % marker)
+        script.chmod(0o700)
+        prev = report._runtime_allowed
+        report._runtime_allowed = lambda: False
+        try:
+            with self.assertRaises(report.RefreshCancelled):
+                ORIG_RUN_CAPTURE([str(script)], 2, cwd=str(self.root), env={"HOME": str(self.root)})
+            with patch.object(report, "_run_process_capture", ORIG_RUN_CAPTURE):
+                with self.assertRaises(report.RefreshCancelled):
+                    report._probe_agy_usage(str(script))
+        finally:
+            report._runtime_allowed = prev
+        self.assertFalse(marker.exists(), "child was spawned after permit revocation")
+
+    def test_process_group_cleaned_when_parent_exits_or_child_ignores_sigterm(self):
+        for label, tail in (
+            ("parent-exits-first", "exit 0\n"),
+            ("parent-waits", "wait\n"),
+        ):
+            pidfile = self.root / ("%s.pid" % label)
+            script = self.root / ("%s.sh" % label)
+            script_body = (
+                "#!/bin/sh\n"
+                "/bin/sh -c 'echo $$ > \"$1\"; trap \"\" TERM; while :; do /bin/sleep 1; done' _ \"$1\" &\n"
+                "while [ ! -s \"$1\" ]; do /bin/sleep 0.01; done\n"
+            ) + tail
+            script.write_text(script_body.replace("$1", str(pidfile)))
+            script.chmod(0o700)
+            with self.assertRaises(TimeoutError, msg=label):
+                ORIG_RUN_CAPTURE([str(script), str(pidfile)], 1.2,
+                                 cwd=os.path.realpath(str(self.root)), env={"HOME": str(self.root)})
+            self.assertTrue(pidfile.exists(), label)
+            pid = int(pidfile.read_text().strip())
+            alive = True
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(alive, "%s child pid %d survived cleanup" % (label, pid))
 
 
 class CodexEofTest(Phase1Base):
