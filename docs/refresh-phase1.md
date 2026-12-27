@@ -106,6 +106,14 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 
 本轮未新增或修改用户可见文案，上面的待 PMO 审核文案保持原候选与待审状态。
 
+## 第四轮定向复验返工
+
+在同一工作树与既有提交之上继续修复，未重写历史、未联网、未使用真实凭据，未新增或调整用户可见文案与布局（第三轮待 PMO 审核说明保持待审）：
+
+1. **宿主退出清理**：`ProcessRunner.Handle` 保持普通 `cancel()` 异步回收，新增 `cancelAndWait(timeout:)` 供退出路径先由 `revoke()` 撤销许可，再有界等待进程组清理完成；`RefreshRunner.terminate(waitTimeout:)` 与 `VerificationSession.waitForCleanup` 接入宿主退出路径，测试宿主真实调用 `applicationWillTerminate` 退出后由外部观察者检查刷新父子 PID 均已回收（连续两次），普通撤权 `cancel()` 仍为异步并在 0.1 秒内返回。
+2. **agy 验证结果与到期复用**：明确验证成功的结果记录与最近成功时间一致的 `verifiedAt`；随后同一进程或新 worker 进程的立即自动刷新在 TTL 内复用验证结果（验证一次、刷新 +0），刷新成功后接管本进程缓存显示。身份未被本进程观察前 `cached_payload` 仍隐藏旧值；最近成功时间到 TTL 后自动重查且同刻触发只查一次；其他到期源照常查询；刷新新采集的结果不携带 `verifiedAt`，跨进程身份保护保持不变。设置验证回退仅 worker 未启动且验证帧未写出时允许，已写出遇 EOF/超时不重发。
+3. **测试覆盖**：修正 `tests/test_refresh_phase1.py` 约 964–985 行反向断言并补充到期/其他源断言；新增真实 `report.py --worker` NDJSON 协议与单次 `--verify-agy` 的离线端到端测试（+1/+0、到期只查一次、常驻正常及 403 恢复后的显示）；Swift `WORKER_SELFTEST` 补充宿主退出外部观察者检查与验证帧已发送 EOF 不重发用例。
+
 ## 已执行检查与未验证项
 
 已执行（本地离线）：
