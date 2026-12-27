@@ -43,15 +43,28 @@
 - 命令失败进入失败等待，不重复请求；解析只接受已观察的 `groups[].buckets[]` 与已知桶字段，遇到未知字段或结构失败，不猜测字段。
 - 输出登录提示时立刻结束整个进程组，不留下登录链接或等待 30 秒超时。
 
+## 首轮验收定向返工
+
+在同一工作树与既有提交之上做了以下定向修复与反例验证，未重写历史：
+
+1. **设置验证链路**：`run_verify` 改为非阻塞尝试 `refresh.lock`，整轮刷新占用锁时立即返回 busy，避免设置页 20 秒超时；verify 显式传入许可并受撤权约束，同时检查全局 10 秒与分源冷却、失败等待和 429 退避，成功/实际尝试后记录全局冷却。同身份首次 401/403 现在清缓存并持久写入熔断，跨重启保持；试填与当前身份不同的新凭据失败时不改动旧身份缓存、暂停与退避；验证成功写入同身份结果，随后自动刷新只补到期源（`configureCredential` 成功后改为自动刷新）。修复 `_refresh` 中 Codex 取时偏移 1ms 导致漏记 `manualTs` 的问题：统一使用本轮 `now`，并让 Codex 重验真正消耗全局冷却。
+2. **Worker 与单次回退**：`ReportWorker` 记录请求帧是否已写出；写出后遇 EOF、坏包、读超时（含快源已 429 后慢源挂起）只走缓存读取（worker `cached` 或单次 `--json --cached`），不再启动第二次刷新。`runScript` 逻辑抽为 `RefreshRunner`，覆盖 worker 无法启动时的完整单次回退路径；单次脚本启动前复查许可文件，结束时清理 `activeFetchProcess`、关闭管道，应用退出时终止运行中的单次进程。
+3. **异步缓存、隐藏与手动意图**：启动与打开菜单改为后台异步读取缓存，主线程不等待 worker/single-shot；worker 正忙时回退到独立的缓存读取进程。缓存每次按当前时间与身份重新裁剪窗口；菜单打开时刷新显示，保留未过期窗口。忙时多次刷新请求合并为一次，且保留手动刷新意图。Codex 跨重启隐藏旧快照，到期后按 `attempt` 时间恢复采样。
+4. **Antigravity 身份与暂停**：worker 只有在本进程实际观察过 agy 结果（`ctx.agy_ts`）时才复用/展示缓存，跨进程不认磁盘旧值。明确鉴权失败写入持久 `paused` 状态，自动与手动刷新均不绕过，只有真实重新验证解析成功才清除；设置引导的“立即验证”改为真实执行 `--verify-agy`，仅发现可执行文件不再算验证成功。
+5. **Cursor/Grok 独立端点**：主池与 Grok 单端网络失败、429、无权益分开处理：保留另一端的有效结果，同时按部分失败进入失败等待/429 退避；部分或旧值不进入历史采样，也不参与告警提取。
+6. **agy 帮助与进程组清理**：`usage --help` 返回码 0 但仅含通用 Usage/用法（即使列出 `--json` 选项）时判定为能力未知并优先尝试 `usage --json`，不再误判旧版或支持；子进程每次启动前复查许可；进程组清理无条件对整个进程组发送 SIGTERM/SIGKILL，即使父进程先退或子进程忽略 SIGTERM 也清理子进程。
+
+定向反例测试位于 `tests/test_refresh_phase1.py`（`VerifyChainTest`、`CursorEndpointTest`、`WindowIdentityVisibilityTest`、`AgyHelpAndCleanupTest` 以及 `AntigravityTest` 的 agy 身份/暂停用例），Swift `WORKER_SELFTEST` 补充了坏包/EOF/超时只读缓存、单次回退与清理、挂起 worker 进程清理、待处理手动意图合并和异步缓存不阻塞调用线程的自测。
+
 ## 假时钟验收证据（离线模拟端点，0/300/600 秒）
 
 测试文件：`tests/test_refresh_phase1.py`，由 `python3 lib/report.py --self-test` 一并执行。
 全源启用、新建默认配置，假时钟偏移 0 / 300 / 600 秒，单次 `run_refresh` 耗时为本机墙钟实测：
 
 ```
-phase1 fake-clock: t=0   triggers=[agy_help, agy_usage, cc_credits, cc_subs, claude_orgs, claude_usage, codex, cursor_grok, cursor_main, deepseek] elapsed_ms=2.76
-phase1 fake-clock: t=300 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, claude_usage, codex, deepseek] elapsed_ms=2.64
-phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, claude_usage, codex, cursor_grok, cursor_main, deepseek] elapsed_ms=2.89
+phase1 fake-clock: t=0   triggers=[agy_help, agy_usage, cc_credits, cc_subs, claude_orgs, claude_usage, codex, cursor_grok, cursor_main, deepseek] elapsed_ms=2.72
+phase1 fake-clock: t=300 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, claude_usage, codex, deepseek] elapsed_ms=2.60
+phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, claude_usage, codex, cursor_grok, cursor_main, deepseek] elapsed_ms=2.74
 ```
 
 分源触发与端点计数结论：
