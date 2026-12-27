@@ -50,6 +50,12 @@ COMMANDCODE_PLAN_MONTHLY_CREDITS = {
 COMMANDCODE_WINDOWS = (("fiveHour", "5小时额度"), ("weekly", "周额度"))
 SOURCE_ORDER_DEFAULT = ("codex", "claude", "agy", "cursor", "deepseek", "commandcode")
 AGY_TIMEOUT = 30
+AGY_PROBE_TIMEOUT = 5
+AGY_USAGE_COMMAND = ("usage", "--json")
+AGY_LEGACY_COMMAND = ("--print", "/usage", "--output-format", "json")
+AGY_CAP_SUPPORTED = "supported"
+AGY_CAP_LEGACY = "legacy"
+AGY_CAP_UNKNOWN = "unknown"
 AGY_LABELS = (
     ("gemini-5h", "Gemini 5h"), ("gemini-weekly", "Gemini 7d"),
     ("gemini-argon-wtu-weekly", "Argon 7d"), ("3p-5h", "Claude 5h"), ("3p-weekly", "Claude 7d"),
@@ -1389,8 +1395,9 @@ def apply_agy_reset(agy, now=None):
         except (TypeError, ValueError):
             resets_at = 0
         b["resetsAt"] = resets_at
-        if resets_at and now_val > resets_at and b.get("usedPct") is not None:
-            b["usedPct"] = 0.0
+        # 已过重置时间的桶直接移除，不把旧用量改写成 0% 或继续展示。
+        if resets_at and now_val >= resets_at:
+            continue
         buckets.append(b)
     out["buckets"] = buckets
     return out
@@ -1768,49 +1775,223 @@ def parse_agy_usage(stdout, now=None):
     return apply_agy_reset({"ts": time.time(), "buckets": buckets}, now)
 
 
-def _run_agy_usage(bin_path):
+_AGY_CAPABILITY_MEMO = {}
+
+
+def _agy_env():
     env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")}
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
+
+
+def _kill_process_group(proc):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+_AGY_AUTH_RE = re.compile(r"authentication required|not logged in|login required|please (?:log ?in|sign ?in)|unauthorized|invalid (?:token|session|credential)", re.I)
+_AGY_AUTH_RE_BYTES = re.compile(rb"authentication required|not logged in|login required|please (?:log ?in|sign ?in)|unauthorized|invalid (?:token|session|credential)", re.I)
+_AGY_UNSUPPORTED_RE = re.compile(
+    r"unknown (?:command|subcommand)|unrecognized (?:command|subcommand|argument|option|flag)|"
+    r"unexpected argument|invalid (?:choice|subcommand|command)|no such (?:command|subcommand)|"
+    r"not a (?:valid )?(?:command|subcommand)|unknown option", re.I)
+
+
+def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
+    """带单调时钟超时、撤权/退出取消与整组清理的子进程读取。"""
     proc = subprocess.Popen(
-        [bin_path, "--print", "/usage", "--output-format", "json"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=env, cwd=HOME, start_new_session=True,
+        list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, cwd=cwd, start_new_session=True,
     )
     stdout, stderr, streams = b"", b"", [proc.stdout, proc.stderr]
-    deadline = time.time() + AGY_TIMEOUT
+    deadline = time.monotonic() + max(0.01, float(timeout))
     try:
         while streams:
-            if b"authentication required" in (stdout + stderr).lower():
-                raise CredentialError("未登录")
-            rem = deadline - time.time()
-            if rem <= 0:
-                raise RuntimeError("查询超时")
-            ready, _, _ = select.select(streams, [], [], rem)
-            for s in ready:
-                chunk = os.read(s.fileno(), 65536)
+            _check_refresh_allowed()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("查询超时")
+            ready, _, _ = select.select(streams, [], [], min(0.1, remaining))
+            for stream in ready:
+                chunk = os.read(stream.fileno(), 65536)
                 if not chunk:
-                    streams.remove(s)
-                elif s is proc.stdout:
+                    streams.remove(stream)
+                elif stream is proc.stdout:
                     stdout += chunk
                 else:
                     stderr += chunk
-        if b"authentication required" in (stdout + stderr).lower():
+            if auth_abort and _AGY_AUTH_RE_BYTES.search(stdout + stderr):
+                raise CredentialError("未登录")
+        while True:
+            _check_refresh_allowed()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("查询超时")
+            try:
+                proc.wait(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        _check_refresh_allowed()
+        if auth_abort and _AGY_AUTH_RE_BYTES.search(stdout + stderr):
             raise CredentialError("未登录")
-        proc.wait(timeout=max(0.0, deadline - time.time()))
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("查询超时")
+        return proc.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
+    except BaseException:
+        _kill_process_group(proc)
+        raise
     finally:
         if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait()
-        proc.stdout.close()
-        proc.stderr.close()
-    if proc.returncode != 0:
+            _kill_process_group(proc)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+def _agy_auth_pattern(text):
+    return bool(_AGY_AUTH_RE.search(text))
+
+
+def _agy_rate_limit_pattern(text):
+    return bool(re.search(r"\b429\b|rate[- ]?limit|too many requests", text, re.I))
+
+
+def _agy_fingerprint(bin_path):
+    real = os.path.realpath(bin_path)
+    try:
+        st = os.stat(real)
+        return "%s|%d|%d|%d" % (real, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return real
+
+
+def _agy_capability_path():
+    return os.path.join(CACHE_DIR, "agy-capability.json")
+
+
+def _read_agy_capability_cache():
+    doc = _load_json_dict(_agy_capability_path())
+    return doc if isinstance(doc, dict) else {}
+
+
+def _write_agy_capability_cache(doc):
+    try:
+        if len(doc) > 32:
+            # 保留最近探测的少量指纹，避免频繁升级图标时缓存无限增长。
+            items = sorted(doc.items(), key=lambda kv: _finite_number((kv[1] or {}).get("probedAt")) or 0)
+            doc = dict(items[-32:])
+        _atomic_write_json(_agy_capability_path(), doc)
+    except Exception:
+        pass
+
+
+def _probe_agy_usage(bin_path):
+    """只运行本地 help，判断是否支持 `usage --json`。
+
+    返回三态：明确支持、明确旧版不支持、无法判定。无法判定时仍优先尝试
+    `usage --json`，绝不在一次失败请求后再跑第二条命令。
+    """
+    try:
+        rc, stdout, stderr = _run_process_capture(
+            [bin_path, "usage", "--help"], AGY_PROBE_TIMEOUT, cwd=HOME, env=_agy_env())
+    except RefreshCancelled:
+        raise
+    except Exception:
+        return AGY_CAP_UNKNOWN
+    text = (stdout + "\n" + stderr).strip()
+    low = text.lower()
+    if rc == 0:
+        has_usage = "usage" in low
+        has_json = "--json" in low
+        if has_usage and has_json:
+            return AGY_CAP_SUPPORTED
+        if any(token in low for token in ("--print", "/usage", "commands:", "usage:")):
+            return AGY_CAP_LEGACY
+        return AGY_CAP_UNKNOWN
+    if _AGY_UNSUPPORTED_RE.search(low):
+        return AGY_CAP_LEGACY
+    return AGY_CAP_UNKNOWN
+
+
+def _agy_capability_mode(bin_path):
+    fp = _agy_fingerprint(bin_path)
+    memo = _AGY_CAPABILITY_MEMO.get(fp)
+    if memo in (AGY_CAP_SUPPORTED, AGY_CAP_LEGACY, AGY_CAP_UNKNOWN):
+        return memo
+    cache = _read_agy_capability_cache()
+    entry = cache.get(fp)
+    if isinstance(entry, dict):
+        mode = entry.get("mode")
+        if mode in (AGY_CAP_SUPPORTED, AGY_CAP_LEGACY, AGY_CAP_UNKNOWN):
+            _AGY_CAPABILITY_MEMO[fp] = mode
+            return mode
+        if isinstance(entry.get("supportsUsageJson"), bool):
+            mode = AGY_CAP_SUPPORTED if entry["supportsUsageJson"] else AGY_CAP_LEGACY
+            _AGY_CAPABILITY_MEMO[fp] = mode
+            return mode
+    mode = _probe_agy_usage(bin_path)
+    _AGY_CAPABILITY_MEMO[fp] = mode
+    _record_agy_capability(bin_path, mode)
+    return mode
+
+
+def _record_agy_capability(bin_path, mode):
+    if mode not in (AGY_CAP_SUPPORTED, AGY_CAP_LEGACY, AGY_CAP_UNKNOWN):
+        return
+    fp = _agy_fingerprint(bin_path)
+    _AGY_CAPABILITY_MEMO[fp] = mode
+    cache = _read_agy_capability_cache()
+    cache[fp] = {"supportsUsageJson": mode == AGY_CAP_SUPPORTED, "mode": mode, "probedAt": time.time()}
+    _write_agy_capability_cache(cache)
+
+
+def agy_supports_usage_json(bin_path):
+    """按可执行文件指纹缓存帮助能力；只有明确旧版不支持时才使用旧命令。"""
+    return _agy_capability_mode(bin_path) != AGY_CAP_LEGACY
+
+
+def _run_agy_usage(bin_path, command=None):
+    mode = _agy_capability_mode(bin_path) if command is None else None
+    args = tuple(command) if command is not None else (
+        AGY_LEGACY_COMMAND if mode == AGY_CAP_LEGACY else AGY_USAGE_COMMAND)
+    rc, stdout, stderr = _run_process_capture(
+        [bin_path] + list(args), AGY_TIMEOUT, cwd=HOME, env=_agy_env(), auth_abort=True)
+    looked = (stdout + "\n" + stderr).lower()
+    if _agy_auth_pattern(looked):
+        raise CredentialError("未登录")
+    if _agy_rate_limit_pattern(looked) and (rc != 0 or not stdout.strip()):
+        raise HttpStatusError(429, "请求受限，稍后自动重试")
+    if rc != 0:
+        if mode != AGY_CAP_LEGACY and _AGY_UNSUPPORTED_RE.search(looked):
+            # 明确识别出旧版不支持：记住供后续刷新使用旧命令，但本次不重发第二条请求。
+            _record_agy_capability(bin_path, AGY_CAP_LEGACY)
+            raise RuntimeError("当前版本不支持 usage --json")
         raise RuntimeError("没有返回额度")
-    return stdout.decode("utf-8", "replace")
+    return stdout
 
 
 def fetch_agy(run=None):
