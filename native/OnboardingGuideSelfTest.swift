@@ -46,9 +46,24 @@ extension OnboardingGuide {
                    "引导步骤顺序应与默认数据源顺序一致")
         for source in Source.allCases {
             try expect(!source.title.isEmpty, "\(source) 缺少标题")
+            try expect(!source.verifyHeading.isEmpty, "\(source) 缺少验证小标题")
             try expect(!source.why.isEmpty && !source.how.isEmpty && !source.verify.isEmpty,
                        "\(source) 的为什么/怎么获得/立即验证说明不能为空")
         }
+        try expect(Source.codex.title == "ChatGPT（Codex）"
+                       && Source.claude.title == "Claude"
+                       && Source.agy.title == "Antigravity"
+                       && Source.cursor.title == "Cursor / Grok Bot"
+                       && Source.deepseek.title == "DeepSeek"
+                       && Source.commandcode.title == "Command Code",
+                   "各数据源标题应保持不变")
+        try expect(Source.codex.verifyHeading == "检查登录状态"
+                       && Source.agy.verifyHeading == "验证额度"
+                       && Source.claude.verifyHeading == "填入后立即验证"
+                       && Source.cursor.verifyHeading == "填入后立即验证"
+                       && Source.deepseek.verifyHeading == "填入后立即验证"
+                       && Source.commandcode.verifyHeading == "填入后立即验证",
+                   "仅 Antigravity 验证小标题为验证额度，其他数据源小标题保持不变")
         try expect(Source.codex.credentialKind == nil && Source.agy.credentialKind == nil,
                    "ChatGPT 与 Antigravity 靠本机环境")
         try expect(Source.claude.credentialKind == .claude
@@ -231,9 +246,9 @@ extension OnboardingGuide {
     }
 
     private static func expectAgyResultMapping() throws {
-        try expect(Source.agy.verify.contains("实际查询") && Source.agy.verify.contains("额度")
-                       && !Source.agy.verify.contains("能否找到"),
-                   "Antigravity 验证说明应说明真实查询，而不是只检查安装")
+        try expect(Source.agy.verify == "点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。"
+                       && Source.agy.verifyHeading == "验证额度",
+                   "Antigravity 验证说明与小标题应为已批准的逐字文案")
         let success = OnboardingGuide.agyCheckResult(ok: true, error: nil)
         try expect(success == .success && success.notice == nil,
                    "Antigravity 验证成功无需错误提示")

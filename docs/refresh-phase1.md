@@ -91,9 +91,9 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 4. **Antigravity 403 与验证结果映射**：agy 返回 `HTTP 403 Forbidden`（以及 `HTTP 401`）时与 401 鉴权失败一样清空 agy 值并持久暂停，自动/手动刷新与真实重验失败都不能绕过，真实重验成功才恢复；补充常驻 worker 与独立单次验证（`ctx=None`）两种上下文的 1300 验/1301 刷新身份限制测试。安装可执行文件不再等同于配置成功；`OnboardingGuide` 与 `SettingsWindow` 增加真实校验结果映射，区分未安装、暂停、限流、未登录并复用已有错误反馈。
 5. **Cursor/Grok 与 Command Code 单端失败**：修正测试中原反向断言；Grok 56% 场景保留原始重置时间 86400 秒。单个端点网络失败或 429 时保留同身份仍有效的旧端点值及原重置时间，更新另一端新值，进入失败等待/429 退避且不采样、不告警；过期、换身份或明确无权益时清除旧值。Command Code credits/subscriptions 单端失败或部分 429 同样保留同身份有效部分与原月度重置时间，并覆盖主池反向失败、部分 429 与 Command Code 同类路径。
 
-拟新增/修改的用户可见文案（待 PMO 审核，当前仅由离线自测覆盖，未做真机界面验收）：
+用户可见文案记录（Antigravity 引导文案已获批准并应用，其他数据源标题、小标题、布局与行为保持不变）：
 
-- `native/OnboardingGuide.swift` Antigravity 步骤“立即验证”说明拟改为：“点「立即验证」会实际查询 agy 额度；未安装、未登录、暂停或限流时会显示对应原因，其余数据源照常。”
+- `native/OnboardingGuide.swift` 与 `native/SettingsWindow.swift` 将 Antigravity 引导步骤小标题改为“验证额度”，说明逐字为：“点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。”；其余数据源小标题保持原样（ChatGPT（Codex）为“检查登录状态”，其余为“填入后立即验证”）。
 - 校验失败提示复用既有文案：未安装沿用“还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。”；暂停沿用“已暂停：锁屏、睡眠或离线期间不验证”/“正在刷新，请稍后重试”；限流沿用“请求受限，稍后自动重试”/“操作过于频繁，请 10 秒后再试”；未登录沿用“未登录”。
 
 ## 第三轮定向复验返工
@@ -104,11 +104,11 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 2. **外层强杀与进程组回收**：`native/UpdateCheck.swift` 的进程组清理把 SIGTERM 等待从 0.2 秒放宽到 0.5 秒（覆盖内层信号处理 + 线程池清理 0.1+0.2 秒预算），取消改为后台回收并等待完成，超时/取消/正常退出均补 SIGKILL 并回收僵尸；`VerificationSession.cancel()` 先撤销许可再终止进程组，注册失败通过 `adopt` 执行 cancel+wait。Swift 自测补充 Python 信号处理 + 线程池 + 独立进程组忽略 TERM 替身（取消等待后 400ms 子 PID 消失）、注册失败回收与单次刷新清理。
 3. **设置真实验证与结果映射**：Swift 的 Antigravity 真实验证优先经常驻 worker 同上下文执行（worker 不可用再回退单次进程），验证成功后立即自动刷新复用同上下文结果，累计 usage 只查询 1 次；独立单次进程与另一 worker 之间仍保持 `ctx.agy_ts` 跨进程身份保护。`OnboardingGuide` 与 `main.swift` 的结果映射只把明确鉴权失败依据（401/403、未登录、认证失败等）映射为登录已过期；普通超时、解析失败改为未配置状态并保留原始错误反馈，不再经 `agyVerified=false` 误报过期；引导状态与提示同时给出。
 
-本轮未新增或修改用户可见文案，上面的待 PMO 审核文案保持原候选与待审状态。
+本轮未新增或修改用户可见文案；上述 Antigravity 引导文案已获批准并应用，见上文「用户可见文案记录」。
 
 ## 第四轮定向复验返工
 
-在同一工作树与既有提交之上继续修复，未重写历史、未联网、未使用真实凭据，未新增或调整用户可见文案与布局（第三轮待 PMO 审核说明保持待审）：
+在同一工作树与既有提交之上继续修复，未重写历史、未联网、未使用真实凭据，未新增或调整用户可见文案与布局（Antigravity 引导文案已获批准并应用，见上文「用户可见文案记录」）：
 
 1. **宿主退出清理**：`ProcessRunner.Handle` 保持普通 `cancel()` 异步回收，新增 `cancelAndWait(timeout:)` 供退出路径先由 `revoke()` 撤销许可，再有界等待进程组清理完成；`RefreshRunner.terminate(waitTimeout:)` 与 `VerificationSession.waitForCleanup` 接入宿主退出路径，测试宿主真实调用 `applicationWillTerminate` 退出后由外部观察者检查刷新父子 PID 均已回收（连续两次），普通撤权 `cancel()` 仍为异步并在 0.1 秒内返回。
 2. **agy 验证结果与到期复用**：明确验证成功的结果记录与最近成功时间一致的 `verifiedAt`；随后同一进程或新 worker 进程的立即自动刷新在 TTL 内复用验证结果（验证一次、刷新 +0），刷新成功后接管本进程缓存显示。身份未被本进程观察前 `cached_payload` 仍隐藏旧值；最近成功时间到 TTL 后自动重查且同刻触发只查一次；其他到期源照常查询；刷新新采集的结果不携带 `verifiedAt`，跨进程身份保护保持不变。设置验证回退仅 worker 未启动且验证帧未写出时允许，已写出遇 EOF/超时不重发。
@@ -120,6 +120,11 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 
 1. **agy 身份隔离与展示/查询资格**：`lib/report.py` 把查询到期判断与展示资格分开：持久化 `agyLastSuccessAt` 记录最近成功调度时间，普通采样与独立验证后新 worker 在 TTL 内不提前查询；第四轮引入的 `verifiedAt == ts` 跨进程复用已撤销，它不再授权显示、失败兜底或回填 `ctx.agy_ts`，磁盘缓存命中也不能认领。只有同一 worker 亲自成功采样（或同上下文验证成功）可展示与复用，无可信交接时隐藏旧值；TTL 到期后的失败、超时与 429 退避不回退旧值。真实 `report.py --worker` NDJSON 与单次 `--verify-agy` 端到端覆盖 A=25% 换 B=35%/403/未知、连续新进程 cached→refresh×2→cached、1/299.99/300/301 秒增量 0/0/1/0、未确认前隐藏、到期失败退避隐藏与同 worker 复用。
 2. **退出等待边界**：`native/UpdateCheck.swift` 的 `cancel()`/`cancelAndWait` 统一先异步启动进程组清理，等待改用单调时钟截止时间，主线程不再同步清理或阻塞 `waitpid`；`native/main.swift` 退出时先统一异步撤销刷新与全部验证句柄，再按共享截止时间等待，不再逐句柄累加预算；外部观察者检查宿主退出与全部父子 PID 均带超时。Swift `WORKER_SELFTEST` 补充故意超预算（0.1s 截止约 0.1s 返回，清理随后完成）、多句柄共享 0.2s 截止（约 0.2s 而非逐句柄 0.6s）及宿主退出后外部 PID 检查（刷新父子与两个验证句柄）。
+
+## 引导文案批准与隔离候选包
+
+1. **Antigravity 引导文案**：仅将 Antigravity 引导步骤小标题改为“验证额度”，说明改为已批准的逐字文案“点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。”；其他数据源标题与小标题、引导布局、按钮及验证行为保持不变。`native/OnboardingGuideSelfTest.swift` 同步更新逐字文案断言，并补充其他数据源标题与小标题保持不变断言。
+2. **隔离候选包**：使用一次性唯一 bundle id 与 `APP_OUTPUT` 构建到独立候选目录，不覆盖、不启动日常版 Wane.app，不联网、不执行真实查询；构建后仅离线执行 `codesign --verify --deep --strict` 等签名校验，真实查询留给 Checker。
 
 ## 已执行检查与未验证项
 

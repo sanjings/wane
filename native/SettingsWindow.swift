@@ -549,7 +549,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         title.identifier = NSUserInterfaceItemIdentifier("onboarding.source")
         content.addArrangedSubview(title)
 
-        for (h, body) in [("为什么需要", source.why), ("怎么获得", source.how), (source == .codex ? "检查登录状态" : "填入后立即验证", source.verify)] {
+        for (h, body) in [("为什么需要", source.why), ("怎么获得", source.how), (source.verifyHeading, source.verify)] {
             let l = NSTextField(labelWithString: h); l.font = .systemFont(ofSize: 11, weight: .semibold); l.textColor = .secondaryLabelColor
             content.addArrangedSubview(l); content.setCustomSpacing(2, after: l)
             content.addArrangedSubview(wrappingLabel(body, size: 12, color: .labelColor, maxWidth: 368))

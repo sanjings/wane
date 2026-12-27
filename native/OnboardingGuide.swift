@@ -62,6 +62,15 @@ enum OnboardingGuide {
             }
         }
 
+        /// 填入后怎么验证的小标题。
+        var verifyHeading: String {
+            switch self {
+            case .codex: return "检查登录状态"
+            case .agy: return "验证额度"
+            case .claude, .cursor, .deepseek, .commandcode: return "填入后立即验证"
+            }
+        }
+
         /// 填入后怎么立即验证。
         var verify: String {
             switch self {
@@ -70,7 +79,7 @@ enum OnboardingGuide {
             case .claude:
                 return "填入后点「配置并立即验证」：先向 claude.ai 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有密钥。"
             case .agy:
-                return "点「立即验证」会实际查询 agy 额度；未安装、未登录、暂停或限流时会显示对应原因，其余数据源照常。"
+                return "点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。"
             case .cursor:
                 return "填入后点「配置并立即验证」：先向 Cursor 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有 token。"
             case .deepseek:
