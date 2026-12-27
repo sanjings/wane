@@ -2,6 +2,7 @@
 
 import Cocoa
 import Darwin
+import Network
 
 // MARK: - 脚本定位与常量
 
@@ -109,40 +110,28 @@ private final class ReportWorker {
         var frame = jsonLine
         if frame.last != 0x0A { frame.append(0x0A) }
 
-        for attempt in 0..<2 {
-            if attempt > 0, var request = try? JSONSerialization.jsonObject(with: jsonLine) as? [String: Any],
-               request["cmd"] as? String == "refresh" {
-                request.removeValue(forKey: "codexPermit")
-                request.removeValue(forKey: "recoverCodex")
-                guard let retry = try? JSONSerialization.data(withJSONObject: request) else { return nil }
-                frame = retry
-                frame.append(10)
-            }
-            guard !isTerminated else { return nil }
-            guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
-                return nil
-            }
-            guard writeAll(fd: inH.fileDescriptor, data: frame) else {
-                stopIOLocked()
-                continue
-            }
-            switch readLineLocked(fd: outH.fileDescriptor, deadline: deadline) {
-            case .line(let data):
-                return data
-            case .eof:
-                stopIOLocked()
-                if attempt == 0 && !isTerminated && Date() < deadline { continue }
-                return nil
-            case .timeout:
-                lastTimedOut = true
-                stopIOLocked()
-                return nil
-            case .cancelled:
-                stopIOLocked()
-                return nil
-            }
+        guard !isTerminated else { return nil }
+        guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
+            return nil
         }
-        return nil
+        guard writeAll(fd: inH.fileDescriptor, data: frame) else {
+            stopIOLocked()
+            return nil
+        }
+        switch readLineLocked(fd: outH.fileDescriptor, deadline: deadline) {
+        case .line(let data):
+            return data
+        case .eof:
+            stopIOLocked()
+            return nil
+        case .timeout:
+            lastTimedOut = true
+            stopIOLocked()
+            return nil
+        case .cancelled:
+            stopIOLocked()
+            return nil
+        }
     }
 
     private func ensureRunningLocked() -> Bool {
@@ -391,7 +380,8 @@ private struct SessionGate {
     var onConsole = false
     var locked = false
     var asleep = false
-    var allowed: Bool { onConsole && !locked && !asleep }
+    var online = true
+    var allowed: Bool { onConsole && !locked && !asleep && online }
 
     mutating func observe(_ session: [String: Any]?) {
         onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) == true
@@ -412,6 +402,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var activeFetchProcess: Process?
     private var isTerminating = false
     private var gate = SessionGate()
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "dev.sanjings.wane.network")
     private var permit: URL?
     private var pendingRefresh = false
     private var pendingCheck = false
@@ -446,7 +438,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
 
-        checkSession()
+        gate.online = false
+        loadCachedPayload { [weak self] in
+            guard let self else { return }
+            self.startNetworkMonitoring()
+            self.checkSession()
+        }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(appearanceChanged),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
@@ -472,9 +469,56 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         permit = nil
     }
 
+    private func startNetworkMonitoring() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.gate.online != online else { return }
+                self.gate.online = online
+                if online { self.checkSession() } else { self.revoke() }
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
+    }
+
     private func checkSession() {
         gate.observe(CGSessionCopyCurrentDictionary() as? [String: Any])
         if gate.allowed { refresh() } else { revoke() }
+    }
+
+    /// 启动/打开菜单时先展示有效的同身份本地缓存，不等待任何网络刷新。
+    private func runCachedScript() -> Payload? {
+        let cmd = Data(#"{"cmd":"cached"}"#.utf8)
+        if let data = worker.request(cmd, timeout: 8),
+           let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+            return decoded
+        }
+        if worker.isTerminated || worker.didTimeOut { return nil }
+        guard let out = ProcessRunner.run(executable: scriptPath, arguments: ["--json", "--cached"], timeout: 8),
+              out.status == 0 else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: out.data)
+    }
+
+    private func loadCachedPayload(completion: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let cached = self.runCachedScript()
+            DispatchQueue.main.async {
+                if let cached {
+                    self.payload = cached
+                    self.apply(cached)
+                }
+                completion?()
+            }
+        }
+    }
+
+    private func cachedPayloadForMenu() -> Payload? {
+        let cmd = Data(#"{"cmd":"cached"}"#.utf8)
+        guard let data = worker.tryRequest(cmd, timeout: 5),
+              let decoded = try? JSONDecoder().decode(Payload.self, from: data) else { return nil }
+        return decoded
     }
 
     @objc private func screenLocked() { gate.locked = true; revoke() }
@@ -540,7 +584,10 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if worker.isTerminated || worker.didTimeOut { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: scriptPath)
-        process.arguments = manual ? ["--json", "--manual"] : ["--json"]
+        var args = ["--json"]
+        if manual { args.append("--manual") }
+        if !path.isEmpty { args.append(contentsOf: ["--permit", path]) }
+        process.arguments = args
         process.standardInput = FileHandle.nullDevice
         let out = Pipe()
         process.standardOutput = out
@@ -570,6 +617,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         revoke()
+        pathMonitor.cancel()
         fetchProcessLock.lock()
         isTerminating = true
         let proc = activeFetchProcess
@@ -792,11 +840,16 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleClick() {
+        if let cached = cachedPayloadForMenu() {
+            payload = cached
+            apply(cached)
+        }
         guard let payload else { refresh(); return }
         let menu = Self.buildMenu(payload, target: self)
         addReleaseNotice(to: menu)
         addSettingsItem(to: menu)
         statusItem.menu = menu
+        if gate.allowed { refresh() }
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
     }
@@ -1092,23 +1145,29 @@ do {
     precondition(gate.allowed)
     gate.asleep = true
     precondition(!gate.allowed)
+    gate.asleep = false
+    gate.online = false
+    precondition(!gate.allowed)
+    gate.online = true
+    precondition(gate.allowed)
     precondition(MenuDetailLayout.meterOrigin(percentRight: nil) + MenuDetailLayout.defaultMeterPoints
         + MenuRowMetrics.leadingInset + MenuRowMetrics.trailingInset == 340)
 
-    let retryScript = try writeScript("retry.sh", """
+    let eofLog = dir.appendingPathComponent("eof-calls.log").path
+    let eofScript = try writeScript("eof.sh", """
     #!/bin/sh
     read line
-    case "$line" in
-        *codexPermit*) exit 1 ;;
-        *) echo "$line" ;;
-    esac
+    echo "$line" >> "\(eofLog)"
+    exit 1
     """)
-    let retryWorker = ReportWorker(scriptPath: retryScript)
+    let eofWorker = ReportWorker(scriptPath: eofScript)
     let request = Data(#"{"cmd":"refresh","codexPermit":"test","recoverCodex":true}"#.utf8)
-    let response = retryWorker.request(request, timeout: 3)
-    precondition(response != nil && String(decoding: response!, as: UTF8.self).contains("refresh"))
-    precondition(!String(decoding: response!, as: UTF8.self).contains("recoverCodex"))
-    retryWorker.shutdown()
+    let eofResponse = eofWorker.request(request, timeout: 3)
+    precondition(eofResponse == nil, "EOF must not resend")
+    let eofCalls = ((try? String(contentsOfFile: eofLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    precondition(eofCalls == 1, "EOF resent request: \(eofCalls)")
+    eofWorker.shutdown()
 
     // 1. 31s 慢请求期间 shutdown() 必须 <1s 打断阻塞读；同时 tryRequest 非阻塞立即返回 nil。
     let slow = try writeScript("slow.sh", "#!/bin/sh\nread line\n/bin/sleep 31\necho '{\"ok\":true}'\n")
