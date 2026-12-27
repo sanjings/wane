@@ -168,6 +168,8 @@ class Phase1Base(unittest.TestCase):
         if url == report.COMMANDCODE_CREDITS_URL:
             self.http_counts["cc_credits"] += 1
             self._maybe_revoke("commandcode")
+            if "cc_credits" in self.http_fail:
+                raise self.http_fail["cc_credits"]
             if "commandcode" in self.http_fail:
                 raise self.http_fail["commandcode"]
             return {
@@ -179,6 +181,8 @@ class Phase1Base(unittest.TestCase):
             }
         if url == report.COMMANDCODE_SUBSCRIPTIONS_URL:
             self.http_counts["cc_subs"] += 1
+            if "cc_subs" in self.http_fail:
+                raise self.http_fail["cc_subs"]
             if "commandcode" in self.http_fail:
                 raise self.http_fail["commandcode"]
             return {"success": True, "data": {
@@ -229,6 +233,10 @@ class Phase1Base(unittest.TestCase):
                 return 1, "", "network error\n"
             if self.agy_fail_usage == "auth":
                 return 1, "", "Please login: authentication required\n"
+            if self.agy_fail_usage == "forbidden":
+                return 1, "", "HTTP 403 Forbidden\n"
+            if self.agy_fail_usage == "http_401":
+                return 1, "", "HTTP 401\n"
             if self.agy_fail_usage == "empty":
                 return 0, "", ""
             if self.agy_fail_usage == "unsupported":
@@ -865,6 +873,105 @@ class AntigravityTest(Phase1Base):
         self.refresh()
         self.assertEqual(self.snapshot_counts()["agy_usage"], before["agy_usage"])
 
+    def test_agy_http_403_pauses_and_clears_value_like_401(self):
+        for idx, mode in enumerate(("forbidden", "http_401")):
+            self.reset_state({"agy": {"enabled": True}})
+            self.agy_fail_usage = None
+            self.set_now(idx * 5000)
+            before = self.snapshot_counts()
+            out = self.refresh()
+            self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1, mode)
+            self.assertIn("45%", json.dumps(out, ensure_ascii=False))
+            self.agy_fail_usage = mode
+            self.set_now(idx * 5000 + 300)
+            before = self.snapshot_counts()
+            out = self.refresh()
+            self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1, mode)
+            state = report.load_state()
+            self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录", mode)
+            self.assertNotIn("failure", state["guardrails"]["agy"], mode)
+            self.assertNotIn("agy", state, mode)
+            text = json.dumps(out, ensure_ascii=False)
+            self.assertNotIn("25%", text, mode)
+            self.assertNotIn("45%", text, mode)
+            self.assertIn("未登录", text, mode)
+
+            # 10 秒、300 秒和 600 秒之后都不会重查（不像普通失败等待会翻倍重试）。
+            self.restart_ctx()
+            for offset in (301, 310, 500, 600):
+                self.set_now(idx * 5000 + offset)
+                before = self.snapshot_counts()
+                self.refresh()
+                self.refresh(manual=True)
+                self.assertEqual(self.agy_calls["usage"], before["agy_usage"], "%s at %s" % (mode, offset))
+            cached = report.cached_payload(self.ctx, now=self.now + 1)
+            ctext = json.dumps(cached, ensure_ascii=False)
+            self.assertNotIn("25%", ctext, mode)
+            self.assertNotIn("45%", ctext, mode)
+            self.assertIn("未登录", ctext, mode)
+
+            # 真实重新验证失败仍保持暂停；成功后才清值恢复并复用结果。
+            self.set_now(idx * 5000 + 700)
+            before = self.snapshot_counts()
+            res = self.verify("agy", "")
+            self.assertFalse(res["ok"], mode)
+            self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1, mode)
+            self.assertEqual(report.load_state()["guardrails"]["agy"]["paused"], "未登录", mode)
+            self.assertNotIn("agy", report.load_state(), mode)
+            self.agy_fail_usage = None
+            self.set_now(idx * 5000 + 920)
+            before = self.snapshot_counts()
+            res = self.verify("agy", "")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1, mode)
+            state = report.load_state()
+            self.assertNotIn("paused", state.get("guardrails", {}).get("agy", {}), mode)
+            self.assertNotIn("failure", state.get("guardrails", {}).get("agy", {}), mode)
+            self.assertIn("agy", state, mode)
+            self.assertIn("45%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
+            before = self.snapshot_counts()
+            self.set_now(idx * 5000 + 921)
+            self.refresh()
+            self.assertEqual(self.agy_calls["usage"], before["agy_usage"], mode)
+
+    def test_agy_verify_and_worker_context_identity_rules(self):
+        # 常驻 worker 上下文：1300 显式验证后，1301 刷新复用本进程亲见的快照，只查一次。
+        self.reset_state({"agy": {"enabled": True}})
+        self.set_now(1300)
+        before = self.snapshot_counts()
+        res = self.verify("agy", "")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        self.set_now(1301)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"])
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
+
+        # 实际独立验证上下文（单次进程 ctx=None）：结果落盘但不放宽身份限制；
+        # 另一个 worker 进程不能直接展示旧磁盘值，1301 刷新只再查一次并更新本进程身份。
+        self.reset_state({"agy": {"enabled": True}})
+        self.set_now(1300)
+        before = self.snapshot_counts()
+        res = report.run_verify("agy", "", ctx=None, permit=str(self.permit))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["agy"]["ts"], self.now)
+        self.restart_ctx()
+        before = self.snapshot_counts()
+        cached = report.cached_payload(self.ctx, now=self.now + 1)
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"])
+        self.assertNotIn("25%", json.dumps(cached, ensure_ascii=False))
+        self.set_now(1301)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        self.assertEqual(report.load_state()["agy"]["ts"], self.now)
+        self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
+
     def test_agy_installed_binary_alone_is_not_verified(self):
         self.assertIsNotNone(report.find_agy())
         for idx, mode in enumerate(("empty", "malformed", "auth")):
@@ -1276,9 +1383,12 @@ class VerifyChainTest(Phase1Base):
 
 
 class CursorEndpointTest(Phase1Base):
-    def test_cursor_main_network_failure_keeps_grok_and_backs_off(self):
+    def test_cursor_main_network_failure_keeps_old_main_and_grok_and_backs_off(self):
         self.set_now(0)
         self.refresh()
+        old_state = report.load_state()["cursor"]
+        old_cycle_end = old_state["cycleEnd"]
+        self.assertEqual(old_state["grok"], {"pct": 56.0, "resetsAt": BASE_NOW + 86400})
         self.http_fail["cursor_main"] = RuntimeError("网络不可达（offline）")
         self.set_now(600)
         before = self.snapshot_counts()
@@ -1290,21 +1400,23 @@ class CursorEndpointTest(Phase1Base):
         self.assertEqual(delta["cursor_main"], 1)
         self.assertEqual(delta["cursor_grok"], 1)
         text = json.dumps(out, ensure_ascii=False)
-        self.assertIn("56%", text)
-        self.assertNotIn("12%", text)
-        self.assertNotIn("34%", text)
+        for kept in ("12%", "34%", "56%"):
+            self.assertIn(kept, text)
         self.assertFalse(out["alerts"], "stale/partial values must not trigger alerts")
         state = report.load_state()
         failure = state["guardrails"]["cursor"]["failure"]
         self.assertEqual(failure["count"], 1)
         self.assertEqual(failure["until"], self.now + 600)
         self.assertEqual(state["cursor"]["credId"], report.cred_id(self.secrets[report.CURSOR_TOKEN_SERVICE]))
-        self.assertNotIn("modelsPct", state["cursor"])
+        self.assertEqual(state["cursor"]["modelsPct"], 12.0)
+        self.assertEqual(state["cursor"]["otherPct"], 34.0)
+        self.assertEqual(state["cursor"]["cycleEnd"], old_cycle_end)
+        self.assertEqual(state["cursor"]["grok"]["resetsAt"], self.now + 86400)
 
         cached = report.cached_payload(self.ctx, now=self.now + 10)
         ctext = json.dumps(cached, ensure_ascii=False)
-        self.assertIn("56%", ctext)
-        self.assertNotIn("12%", ctext)
+        for kept in ("12%", "34%", "56%"):
+            self.assertIn(kept, ctext)
         self.assertFalse(cached["alerts"])
 
         self.set_now(700)
@@ -1314,9 +1426,11 @@ class CursorEndpointTest(Phase1Base):
         self.assertEqual(after["cursor_main"], before["cursor_main"])
         self.assertEqual(after["cursor_grok"], before["cursor_grok"])
 
-    def test_cursor_grok_network_failure_keeps_main_and_drops_old_grok_from_alerts_and_history(self):
+    def test_cursor_grok_network_failure_keeps_main_and_preserves_old_grok_value_time(self):
         self.set_now(0)
         self.refresh()
+        old_grok = {"pct": 56.0, "resetsAt": BASE_NOW + 86400}
+        self.assertEqual(report.load_state()["cursor"]["grok"], old_grok)
         self.http_fail["cursor_grok"] = RuntimeError("网络不可达（offline）")
         self.set_now(600)
         before = self.snapshot_counts()
@@ -1330,10 +1444,10 @@ class CursorEndpointTest(Phase1Base):
         text = json.dumps(out, ensure_ascii=False)
         self.assertIn("12%", text)
         self.assertIn("34%", text)
-        self.assertNotIn("56%", text)
+        self.assertIn("56%", text)
         self.assertFalse(out["alerts"])
         state = report.load_state()
-        self.assertIsNone(state["cursor"].get("grok"))
+        self.assertEqual(state["cursor"]["grok"], old_grok)
         failure = state["guardrails"]["cursor"]["failure"]
         self.assertEqual(failure["count"], 1)
         self.assertEqual(failure["until"], self.now + 600)
@@ -1341,19 +1455,61 @@ class CursorEndpointTest(Phase1Base):
         cached = report.cached_payload(self.ctx, now=self.now + 10)
         ctext = json.dumps(cached, ensure_ascii=False)
         self.assertIn("12%", ctext)
-        self.assertNotIn("56%", ctext)
+        self.assertIn("56%", ctext)
         self.assertFalse(cached["alerts"])
 
+        self.set_now(700)
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        after = self.snapshot_counts()
+        self.assertEqual(after["cursor_main"], before["cursor_main"])
+        self.assertEqual(after["cursor_grok"], before["cursor_grok"])
+        self.restart_ctx()
+        self.set_now(1100)
+        self.refresh(manual=True)
+        after = self.snapshot_counts()
+        self.assertEqual(after["cursor_main"], before["cursor_main"])
+        self.assertEqual(after["cursor_grok"], before["cursor_grok"])
+
+        expired = report.cached_payload(self.ctx, now=BASE_NOW + 86401)
+        self.assertNotIn("56%", json.dumps(expired, ensure_ascii=False))
+        self.assertIn("12%", json.dumps(expired, ensure_ascii=False))
+        self.set_now(90000)
+        out = self.refresh()
+        state = report.load_state()
+        self.assertIsNone(state["cursor"].get("grok"))
+        self.assertNotIn("56%", json.dumps(out, ensure_ascii=False))
+
+        self.reset_state({"cursor": {"enabled": True}})
+        self.http_fail = {}
+        self.grok_entitlement = None
+        self.set_now(100000)
+        self.refresh()
+        self.secrets[report.CURSOR_TOKEN_SERVICE] = _cursor_token("b")
+        self.kc_fp[0] = ("test.keychain-db", 1, 150, 650)
+        self.ctx.invalidate_keychain()
+        self.http_fail["cursor_grok"] = RuntimeError("网络不可达（offline）")
+        self.set_now(100600)
+        out = self.refresh()
+        state = report.load_state()
+        self.assertEqual(state["cursor"]["credId"], report.cred_id(_cursor_token("b")))
+        self.assertIsNone(state["cursor"].get("grok"))
+        self.assertNotIn("56%", json.dumps(out, ensure_ascii=False))
+        self.assertIn("12%", json.dumps(out, ensure_ascii=False))
+
     def test_cursor_single_endpoint_429_and_no_entitlement(self):
-        self.raw_cfg = {"cursor": {"enabled": True}}
-        self.reset_state()
+        self.reset_state({"cursor": {"enabled": True}})
         self.set_now(0)
         self.refresh()
-        # Grok 429 while main pool succeeds: keep main, 429 backoff with Retry-After floor.
+        old_grok = {"pct": 56.0, "resetsAt": BASE_NOW + 86400}
+        # Grok 429 while main pool succeeds: keep main and old same-identity Grok value/time, back off.
         self.http_fail["cursor_grok"] = report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1200")
         self.set_now(600)
         before = self.snapshot_counts()
-        out = self.refresh()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("cursor", fetched)
         self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
         state = report.load_state()
         backoff = state["guardrails"]["cursor"]["backoff"]
@@ -1361,9 +1517,13 @@ class CursorEndpointTest(Phase1Base):
         self.assertEqual(backoff["until"], self.now + 1200)
         self.assertNotIn("failure", state["guardrails"]["cursor"])
         text = json.dumps(out, ensure_ascii=False)
-        self.assertIn("12%", text)
-        self.assertNotIn("56%", text)
+        for kept in ("12%", "34%", "56%"):
+            self.assertIn(kept, text)
+        self.assertEqual(state["cursor"]["grok"], old_grok)
         self.assertFalse(out["alerts"])
+        cached = report.cached_payload(self.ctx, now=self.now + 10)
+        self.assertIn("56%", json.dumps(cached, ensure_ascii=False))
+        self.assertFalse(cached["alerts"])
 
         before = self.snapshot_counts()
         self.set_now(700)
@@ -1375,24 +1535,39 @@ class CursorEndpointTest(Phase1Base):
         self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"])
         self.assertEqual(self.snapshot_counts()["cursor_grok"], before["cursor_grok"])
 
-        # Main pool 429 while Grok succeeds: keep Grok valid portion and back off.
+        # Main pool 429 while Grok succeeds: keep old main value/time and fresh Grok, back off.
         self.reset_state({"cursor": {"enabled": True}})
-        self.http_fail = {"cursor_main": report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1800")}
+        self.http_fail = {}
+        self.grok_entitlement = None
         self.set_now(4000)
-        out = self.refresh()
+        self.refresh()
+        old_main_cycle = report.load_state()["cursor"]["cycleEnd"]
+        self.http_fail = {"cursor_main": report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1800")}
+        self.set_now(4600)
+        before = self.snapshot_counts()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("cursor", fetched)
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        self.assertEqual(self.snapshot_counts()["cursor_grok"], before["cursor_grok"] + 1)
         state = report.load_state()
         backoff = state["guardrails"]["cursor"]["backoff"]
         self.assertEqual(backoff["count"], 1)
         self.assertEqual(backoff["until"], self.now + 1800)
+        self.assertEqual(state["cursor"]["modelsPct"], 12.0)
+        self.assertEqual(state["cursor"]["otherPct"], 34.0)
+        self.assertEqual(state["cursor"]["cycleEnd"], old_main_cycle)
+        self.assertEqual(state["cursor"]["grok"]["resetsAt"], self.now + 86400)
         text = json.dumps(out, ensure_ascii=False)
-        self.assertIn("56%", text)
-        self.assertNotIn("12%", text)
-        self.assertNotIn("34%", text)
+        for kept in ("12%", "34%", "56%"):
+            self.assertIn(kept, text)
         self.assertFalse(out["alerts"])
 
-        # Grok no entitlement is not a failure and hides old Grok values.
+        # Grok no entitlement is not a failure and clears the old Grok value.
         self.reset_state({"cursor": {"enabled": True}})
         self.http_fail = {}
+        self.grok_entitlement = None
         self.set_now(8000)
         self.refresh()
         self.grok_entitlement = "none"
@@ -1408,6 +1583,99 @@ class CursorEndpointTest(Phase1Base):
         self.assertNotIn("Cursor / Grok Bot", [c["label"] for c in out["columns"]])
         cached = report.cached_payload(self.ctx, now=self.now + 1)
         self.assertNotIn("56%", json.dumps(cached, ensure_ascii=False))
+
+    def test_commandcode_partial_endpoint_failures_retain_valid_values_and_time(self):
+        cc_cfg = {"cursor": {"enabled": False}, "codex": {"enabled": False},
+                  "claude": {"enabled": False}, "deepseek": {"enabled": False},
+                  "agy": {"enabled": False},
+                  "commandcode": {"enabled": True, "menu": True, "detail": True}}
+        self.reset_state(cc_cfg)
+        self.set_now(0)
+        self.refresh()
+        old_state = report.load_state()["commandcode"]
+        old_monthly = old_state["monthly"]
+        self.assertEqual(old_monthly["kind"], "percent")
+        self.assertEqual(old_monthly["resetsAt"], BASE_NOW + 86400)
+
+        # Subscriptions endpoint network failure while credits succeeds: keep old monthly percent+time,
+        # update windows, enter failure wait and never sample/alert.
+        self.http_fail["cc_subs"] = RuntimeError("网络不可达（offline）")
+        self.set_now(600)
+        before = self.snapshot_counts()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("commandcode", fetched)
+        self.assertEqual(self.snapshot_counts()["cc_credits"], before["cc_credits"] + 1)
+        self.assertEqual(self.snapshot_counts()["cc_subs"], before["cc_subs"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["commandcode"]["monthly"], old_monthly)
+        self.assertEqual(state["commandcode"]["fiveHour"]["resetsAt"], self.now + 3600)
+        failure = state["guardrails"]["commandcode"]["failure"]
+        self.assertEqual(failure["count"], 1)
+        self.assertEqual(failure["until"], self.now + 300)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("月度额度", text)
+        self.assertIn("10%", text)
+        self.assertFalse(out["alerts"])
+        cached = report.cached_payload(self.ctx, now=self.now + 10)
+        self.assertIn("月度额度", json.dumps(cached, ensure_ascii=False))
+        self.assertFalse(cached["alerts"])
+        self.set_now(700)
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        after = self.snapshot_counts()
+        self.assertEqual(after["cc_credits"], before["cc_credits"])
+        self.assertEqual(after["cc_subs"], before["cc_subs"])
+
+        # Credits endpoint 429 while subscriptions succeeds: keep old windows/monthly and back off.
+        self.reset_state(cc_cfg)
+        self.http_fail = {}
+        self.set_now(2000)
+        self.refresh()
+        old_state = report.load_state()["commandcode"]
+        self.http_fail = {"cc_credits": report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1500")}
+        self.set_now(2300)
+        before = self.snapshot_counts()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("commandcode", fetched)
+        state = report.load_state()
+        self.assertEqual(state["commandcode"]["fiveHour"], old_state["fiveHour"])
+        self.assertEqual(state["commandcode"]["weekly"], old_state["weekly"])
+        self.assertEqual(state["commandcode"]["monthly"], old_state["monthly"])
+        backoff = state["guardrails"]["commandcode"]["backoff"]
+        self.assertEqual(backoff["count"], 1)
+        self.assertEqual(backoff["until"], self.now + 1500)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("月度额度", text)
+        self.assertFalse(out["alerts"])
+        self.set_now(2400)
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        after = self.snapshot_counts()
+        self.assertEqual(after["cc_credits"], before["cc_credits"])
+        self.assertEqual(after["cc_subs"], before["cc_subs"])
+
+        # Subscriptions endpoint 429 while credits succeeds: same retention and backoff.
+        self.reset_state(cc_cfg)
+        self.http_fail = {}
+        self.set_now(5000)
+        self.refresh()
+        old_state = report.load_state()["commandcode"]
+        self.http_fail = {"cc_subs": report.HttpStatusError(429, "请求受限，稍后自动重试", retry_after="1800")}
+        self.set_now(5600)
+        before = self.snapshot_counts()
+        with patch.object(report, "record_histories", wraps=report.record_histories) as hist:
+            out = self.refresh()
+            fetched = hist.call_args[0][1] if hist.called else {}
+            self.assertNotIn("commandcode", fetched)
+        state = report.load_state()
+        self.assertEqual(state["commandcode"]["monthly"], old_state["monthly"])
+        self.assertEqual(state["guardrails"]["commandcode"]["backoff"]["until"], self.now + 1800)
+        self.assertIn("月度额度", json.dumps(out, ensure_ascii=False))
+        self.assertFalse(out["alerts"])
 
 
 class WindowIdentityVisibilityTest(Phase1Base):

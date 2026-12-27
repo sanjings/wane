@@ -404,11 +404,12 @@ class CredentialError(RuntimeError):
 
 class PartialFailure(RuntimeError):
     """部分端点成功、部分受限：保留有效部分，同时让 429 等保护生效。"""
-    def __init__(self, message, status=None, retry_after=None, data=None):
+    def __init__(self, message, status=None, retry_after=None, data=None, failed=None):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
         self.data = data
+        self.failed = tuple(failed or ())
 
 
 def http_json(url, method="GET", headers=None, payload=None, timeout=12):
@@ -686,11 +687,13 @@ def fetch_cursor(token=None):
         if grok_err is not None:
             # 无权益时 grok 为 None 且没有 grokError；失败则明确记下原因。
             main_result["grokError"] = _safe_endpoint_error(grok_err)
-    elif grok_err is None and grok is not None:
-        # 主池失败但 Grok 成功：保留 Grok 有效结果，同时按部分失败处理。
+    elif grok_err is None:
+        # 主池失败但 Grok 成功（或明确无权益）：保留本次 Grok 结果或清空状态，
+        # 同时按部分失败处理，让主池旧值由同身份缓存按窗口补齐。
         main_result = {
             "ts": time.time(), "tokenExp": token_expiry(tok), "credId": cred_id(tok),
-            "grok": grok, "mainError": _safe_endpoint_error(main_err) if main_err is not None else "查询失败",
+            "grok": grok,
+            "mainError": _safe_endpoint_error(main_err) if main_err is not None else "查询失败",
         }
 
     if isinstance(combined, HttpStatusError) and combined.status == 429:
@@ -1095,6 +1098,7 @@ def fetch_commandcode_usage(key, request=None, now=None):
             sub_err = exc
     now_val = time.time() if now is None else now
     errors = [e for e in (cred_err, sub_err) if e is not None]
+    failed = tuple(name for name, err in (("credits", cred_err), ("subscriptions", sub_err)) if err is not None)
     combined = _aggregate_endpoint_errors(errors, now=now_val)
     if isinstance(combined, CredentialError):
         raise combined
@@ -1112,11 +1116,12 @@ def fetch_commandcode_usage(key, request=None, now=None):
         if parsed is not None:
             parsed.update({"ts": time.time(), "error": None, "credId": cred_id(key)})
     if isinstance(combined, HttpStatusError) and combined.status == 429:
-        raise PartialFailure(str(combined), status=429, retry_after=getattr(combined, "retry_after", None), data=parsed)
+        raise PartialFailure(str(combined), status=429, retry_after=getattr(combined, "retry_after", None),
+                             data=parsed, failed=failed)
     if combined is not None:
         if parsed is not None:
             # 一个端点成功、另一个普通失败：保留有效部分并记录部分失败。
-            raise PartialFailure(str(combined), data=parsed)
+            raise PartialFailure(str(combined), data=parsed, failed=failed)
         raise combined
     if parsed is None:
         raise RuntimeError("Command Code 接口返回异常")
@@ -1952,8 +1957,13 @@ def _kill_process_group(proc):
             pass
 
 
-_AGY_AUTH_RE = re.compile(r"authentication required|not logged in|login required|please (?:log ?in|sign ?in)|unauthorized|invalid (?:token|session|credential)", re.I)
-_AGY_AUTH_RE_BYTES = re.compile(rb"authentication required|not logged in|login required|please (?:log ?in|sign ?in)|unauthorized|invalid (?:token|session|credential)", re.I)
+_AGY_AUTH_PATTERN = (
+    r"authentication required|not logged in|login required|please (?:log ?in|sign ?in)|unauthorized|"
+    r"invalid (?:token|session|credential)|http\s*(?:401|403)\b|"
+    r"status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b|\b403\s+forbidden\b"
+)
+_AGY_AUTH_RE = re.compile(_AGY_AUTH_PATTERN, re.I)
+_AGY_AUTH_RE_BYTES = re.compile(_AGY_AUTH_PATTERN.encode("ascii"), re.I)
 _AGY_UNSUPPORTED_RE = re.compile(
     r"unknown (?:command|subcommand)|unrecognized (?:command|subcommand|argument|option|flag)|"
     r"unexpected argument|invalid (?:choice|subcommand|command)|no such (?:command|subcommand)|"
@@ -2668,6 +2678,74 @@ def update_last_errors(last_errors, entries, skip_network=False):
             last_errors.pop(key, None)
 
 
+_CURSOR_MAIN_FIELDS = (
+    "modelsPct", "otherPct", "totalPct", "cycleStart", "cycleEnd",
+    "includedSpend", "planLimit", "bonusSpend", "message",
+)
+
+
+def _cursor_main_live(data, now):
+    if not isinstance(data, dict):
+        return False
+    if "modelsPct" not in data or "otherPct" not in data:
+        return False
+    end = _timestamp_seconds(data.get("cycleEnd"))
+    return not (end is not None and end <= now)
+
+
+def _commandcode_monthly_live(monthly, now):
+    if not isinstance(monthly, dict):
+        return False
+    if monthly.get("kind") == "percent":
+        reset = _timestamp_seconds(monthly.get("resetsAt"))
+        return not (reset is not None and reset <= now)
+    if monthly.get("kind") == "balance":
+        return _finite_number(monthly.get("remaining")) is not None
+    return False
+
+
+def _merge_partial_data(key, partial, fallback, now, failed=()):
+    """单端失败时保留同身份仍有效的失败端旧值与原始重置时间。"""
+    if not isinstance(partial, dict):
+        return None
+    out = dict(partial)
+    if not isinstance(fallback, dict) or fallback.get("error"):
+        return out
+    if key == "cursor":
+        if not ("modelsPct" in out and "otherPct" in out):
+            if _cursor_main_live(fallback, now):
+                for field in _CURSOR_MAIN_FIELDS:
+                    if field in fallback:
+                        out[field] = fallback[field]
+        if out.get("grok") is None and "grokError" in out:
+            old = fallback.get("grok")
+            if isinstance(old, dict) and old.get("pct") is not None and _window_live(old, now):
+                out["grok"] = json.loads(json.dumps(old))
+            else:
+                out.pop("grok", None)
+        return out
+    if key == "commandcode":
+        if "subscriptions" in failed:
+            old = fallback.get("monthly")
+            if _commandcode_monthly_live(old, now):
+                out["monthly"] = json.loads(json.dumps(old))
+        if "credits" in failed:
+            for name, _label in COMMANDCODE_WINDOWS:
+                old_w = fallback.get(name)
+                if commandcode_active_window(old_w, now) is not None and out.get(name) is None:
+                    out[name] = json.loads(json.dumps(old_w))
+        return out
+    return out
+
+
+def _failure_fallback(key, fallback, now):
+    if not isinstance(fallback, dict) or fallback.get("error"):
+        return fallback
+    if key in ("cursor", "commandcode", "claude", "agy"):
+        return visible_source_data(key, fallback, now)
+    return fallback
+
+
 def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=None,
                     manual=False, now=None, skip_fetch=False, last_error=None,
                     recover=False, ttl=None):
@@ -2725,10 +2803,12 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
 
     if active_backoff is not None:
         # 429 退避（含 Retry-After）不可被手动、重验或重启绕过。
-        return (fallback, active_backoff["error"], True, False) if fallback else (None, active_backoff["error"], False, False)
+        fb = _failure_fallback(key, fallback, now_val)
+        return (fb, active_backoff["error"], True, False) if fb else (None, active_backoff["error"], False, False)
 
     if active_failure is not None:
-        return (fallback, active_failure["error"], True, False) if fallback else (None, active_failure["error"], False, False)
+        fb = _failure_fallback(key, fallback, now_val)
+        return (fb, active_failure["error"], True, False) if fb else (None, active_failure["error"], False, False)
 
     guard = _guardrails_entry(state, key, create=True)
     if (manual or recover) and manual_throttled(guard, now_val):
@@ -2758,7 +2838,8 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         undo_manual()
         return fallback, None, False, False
     except InterruptedError:
-        return (fallback, last_error, bool(last_error and fallback), False) if fallback else (None, last_error, False, False)
+        fb = _failure_fallback(key, fallback, now_val)
+        return (fb, last_error, bool(last_error and fb), False) if fb else (None, last_error, False, False)
     except PartialFailure as exc:
         if not _refresh_allowed():
             undo_manual()
@@ -2771,21 +2852,24 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             _clear_failure(state, key)
             return None, str(exc), False, True
         partial = exc.data if (isinstance(exc.data, dict) and not exc.data.get("error")) else None
+        merged = _merge_partial_data(key, partial, fallback, now_val, getattr(exc, "failed", ()))
         if status == 429:
             cnt = (backoff["count"] if backoff is not None else 0) + 1
             delay = compute_backoff_seconds(cnt, getattr(exc, "retry_after", None), now=now_val)
             _set_backoff(state, key, cnt, now_val + delay, str(exc), now_val)
             _clear_failure(state, key)
-            if partial is not None:
-                # 保留另一个有效端点的结果，但整源按失败标快照；不进历史/趋势/新告警。
-                return partial, str(exc), True, False
-            return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+            if merged is not None:
+                # 保留另一个有效端点的结果和同身份旧值，但整源按失败标快照；不进历史/趋势/新告警。
+                return merged, str(exc), True, False
+            fb = _failure_fallback(key, fallback, now_val)
+            return (fb, str(exc), True, False) if fb else (None, str(exc), False, False)
         count = (failure["count"] if failure is not None else 0) + 1
         delay = compute_failure_retry_seconds(ttl_val, count)
         _set_failure(state, key, count, now_val + delay, str(exc), now_val)
-        if partial is not None:
-            return partial, str(exc), True, False
-        return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+        if merged is not None:
+            return merged, str(exc), True, False
+        fb = _failure_fallback(key, fallback, now_val)
+        return (fb, str(exc), True, False) if fb else (None, str(exc), False, False)
     except CredentialError as exc:
         if not _refresh_allowed():
             undo_manual()
@@ -2824,13 +2908,16 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             delay = compute_backoff_seconds(cnt, getattr(exc, "retry_after", None), now=now_val)
             _set_backoff(state, key, cnt, now_val + delay, str(exc), now_val)
             _clear_failure(state, key)
-            return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+            fb = _failure_fallback(key, fallback, now_val)
+            return (fb, str(exc), True, False) if fb else (None, str(exc), False, False)
         if key == "agy" and str(exc) == "未安装":
-            return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+            fb = _failure_fallback(key, fallback, now_val)
+            return (fb, str(exc), True, False) if fb else (None, str(exc), False, False)
         count = (failure["count"] if failure is not None else 0) + 1
         delay = compute_failure_retry_seconds(ttl_val, count)
         _set_failure(state, key, count, now_val + delay, str(exc), now_val)
-        return (fallback, str(exc), True, False) if fallback else (None, str(exc), False, False)
+        fb = _failure_fallback(key, fallback, now_val)
+        return (fb, str(exc), True, False) if fb else (None, str(exc), False, False)
 
     _clear_circuit(state, key)
     _clear_backoff(state, key)
@@ -3093,7 +3180,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         elif deepseek_err or (deepseek or {}).get("error"):
             add_col("DeepSeek", "--", "danger")
     if places["commandcode"][0]:
-        if commandcode and not cc_err and cc_windows:
+        if commandcode and cc_windows:
             pcts = [w["pct"] for _, _, w in cc_windows]
             tone = "danger" if any(w["exceeded"] for _, _, w in cc_windows) else level(max(pcts), warn, danger)
             add_col("CommandCode", claude_column_value(pcts), tone)
@@ -3275,36 +3362,36 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
 
     if places["commandcode"][1]:
         blk = blocks["commandcode"]
-        if cc_err:
-            blk.append(sep)
-            if "未配置" in cc_err or "密钥为空" in cc_err:
-                blk.append({"kind": "item", "style": "title", "segments": [{"text": "Command Code", "tone": "title", "emphasis": "semibold"}, {"text": " · " + short_reason(cc_err), "tone": "secondary"}]})
+        monthly = commandcode.get("monthly") if isinstance(commandcode, dict) else None
+        m_row = None
+        if isinstance(monthly, dict) and monthly.get("kind") == "percent" and _finite_number(monthly.get("pct")) is not None:
+            mp = min(max(_finite_number(monthly["pct"]), 0.0), 100.0)
+            m_row = metric_row("月度额度", mp, forced_tone=("danger" if (monthly.get("exceeded") is True or mp >= 100.0) else level(mp, warn, danger)))
+        elif isinstance(monthly, dict) and monthly.get("kind") == "balance" and _finite_number(monthly.get("remaining")) is not None:
+            m_row = {"kind": "item", "style": "metric", "tabs": [LABEL_TAB], "tabsRight": [PERCENT_RIGHT], "segments": [
+                {"text": "\t月度余额", "tone": "label"}, {"text": "\t%s" % format_credits(monthly["remaining"]), "tone": "label", "tabular": True},
+            ]}
+        if not cc_windows and m_row is None:
+            if cc_err:
+                blk.append(sep)
+                if "未配置" in cc_err or "密钥为空" in cc_err:
+                    blk.append({"kind": "item", "style": "title", "segments": [{"text": "Command Code", "tone": "title", "emphasis": "semibold"}, {"text": " · " + short_reason(cc_err), "tone": "secondary"}]})
+                else:
+                    blk.extend(empty_rows("Command Code 不可用", cc_err))
+                blk.append(item("去设置…", action="open-settings", source="commandcode"))
+            elif not isinstance(commandcode, dict):
+                blk.extend([sep] + empty_rows("Command Code 不可用", "读取失败", source="commandcode"))
             else:
-                blk.extend(empty_rows("Command Code 不可用", cc_err))
-            blk.append(item("去设置…", action="open-settings", source="commandcode"))
-        elif not isinstance(commandcode, dict):
-            blk.extend([sep] + empty_rows("Command Code 不可用", "读取失败", source="commandcode"))
-        else:
-            monthly = commandcode.get("monthly")
-            m_row = None
-            if isinstance(monthly, dict) and monthly.get("kind") == "percent" and _finite_number(monthly.get("pct")) is not None:
-                mp = min(max(_finite_number(monthly["pct"]), 0.0), 100.0)
-                m_row = metric_row("月度额度", mp, forced_tone=("danger" if (monthly.get("exceeded") is True or mp >= 100.0) else level(mp, warn, danger)))
-            elif isinstance(monthly, dict) and monthly.get("kind") == "balance" and _finite_number(monthly.get("remaining")) is not None:
-                m_row = {"kind": "item", "style": "metric", "tabs": [LABEL_TAB], "tabsRight": [PERCENT_RIGHT], "segments": [
-                    {"text": "\t月度余额", "tone": "label"}, {"text": "\t%s" % format_credits(monthly["remaining"]), "tone": "label", "tabular": True},
-                ]}
-            if not cc_windows and m_row is None:
                 blk.extend([sep] + empty_rows("Command Code 不可用", "没有可展示的额度", source="commandcode"))
-            else:
-                blk.extend([sep, section_title("Command Code")])
-                for k, lbl, w in cc_windows:
-                    append_window(blk, "commandcode", k, lbl, w["pct"], _finite_number(w.get("resetsAt")) or 0, forced_tone=("danger" if w["exceeded"] else level(w["pct"], warn, danger)), suppress_trend=commandcode_trend_suppressed(w))
-                if m_row is not None:
-                    blk.append(m_row)
-                    m_reset = _finite_number(monthly.get("resetsAt")) if (isinstance(monthly, dict) and monthly.get("kind") == "percent") else None
-                    if m_reset and m_reset > now:
-                        blk.append(reset_row(m_reset, label="月结时间"))
+        else:
+            blk.extend([sep, section_title("Command Code")])
+            for k, lbl, w in cc_windows:
+                append_window(blk, "commandcode", k, lbl, w["pct"], _finite_number(w.get("resetsAt")) or 0, forced_tone=("danger" if w["exceeded"] else level(w["pct"], warn, danger)), suppress_trend=commandcode_trend_suppressed(w))
+            if m_row is not None:
+                blk.append(m_row)
+                m_reset = _finite_number(monthly.get("resetsAt")) if (isinstance(monthly, dict) and monthly.get("kind") == "percent") else None
+                if m_reset and m_reset > now:
+                    blk.append(reset_row(m_reset, label="月结时间"))
 
     menu = [row for k in order for row in blocks[k]] + [sep]
     sources_map = {
@@ -3641,6 +3728,8 @@ def _refresh(manual, ctx, recover_codex, allowed):
             state.pop(k, None)
         elif d is not None and not d.get("error"):
             state[k] = d
+        elif d is None and results[k][1] and k in ("cursor", "commandcode", "claude", "agy"):
+            state.pop(k, None)
 
     err_entries = [
         (k, data_map[k], results[k][1], results[k][2], fresh_map[k] and not manual_net, cred_snapshot[k])
