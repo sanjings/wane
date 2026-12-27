@@ -25,6 +25,8 @@ private func locateScriptPath() -> String {
 private let scriptPath = locateScriptPath()
 private let refreshSeconds: TimeInterval = 60
 private let releaseCheckInterval: TimeInterval = 6 * 60 * 60
+/// 刷新与验证统一外层预算：覆盖 agy 内层能力探测 5 秒 + 查询 30 秒及余量。
+private let refreshVerifyBudget: TimeInterval = 45
 
 // MARK: - 常驻 Python Worker 客户端（消灭每 60s 的进程启停与脚本重解析开销）
 
@@ -344,10 +346,10 @@ private final class RefreshRunner {
     private let requestTimeout: TimeInterval
     private let cacheTimeout: TimeInterval
     private let fetchProcessLock = NSLock()
-    private var activeFetchProcess: Process?
+    private var activeFetchProcess: ProcessRunner.Handle?
     private var isTerminating = false
 
-    init(worker: ReportWorker, scriptPath: String, requestTimeout: TimeInterval = 45, cacheTimeout: TimeInterval = 8) {
+    init(worker: ReportWorker, scriptPath: String, requestTimeout: TimeInterval = refreshVerifyBudget, cacheTimeout: TimeInterval = 8) {
         self.worker = worker
         self.script = scriptPath
         self.requestTimeout = requestTimeout
@@ -392,52 +394,32 @@ private final class RefreshRunner {
 
     private func runSingleShot(manual: Bool, path: String) -> Payload? {
         if !path.isEmpty, !FileManager.default.fileExists(atPath: path) { return nil }
-        fetchProcessLock.lock()
-        if isTerminating {
-            fetchProcessLock.unlock()
-            return nil
-        }
-        fetchProcessLock.unlock()
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: script)
         var args = ["--json"]
         if manual { args.append("--manual") }
         if !path.isEmpty { args.append(contentsOf: ["--permit", path]) }
-        process.arguments = args
-        process.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
 
         fetchProcessLock.lock()
         if isTerminating {
             fetchProcessLock.unlock()
             return nil
         }
-        do { try process.run() } catch {
+        guard let handle = ProcessRunner.launch(executable: script, arguments: args) else {
             fetchProcessLock.unlock()
-            try? out.fileHandleForReading.close()
-            try? out.fileHandleForWriting.close()
             return nil
         }
-        activeFetchProcess = process
+        activeFetchProcess = handle
         fetchProcessLock.unlock()
         defer {
             fetchProcessLock.lock()
-            if activeFetchProcess === process { activeFetchProcess = nil }
+            if activeFetchProcess === handle { activeFetchProcess = nil }
             fetchProcessLock.unlock()
-            if process.isRunning { process.terminate() }
-            try? out.fileHandleForReading.close()
-            try? out.fileHandleForWriting.close()
         }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        guard let output = handle.wait(timeout: nil) else { return nil }
         fetchProcessLock.lock()
         let terminatedDuringRun = isTerminating
         fetchProcessLock.unlock()
-        guard !terminatedDuringRun, process.terminationStatus == 0 else { return nil }
-        return try? JSONDecoder().decode(Payload.self, from: data)
+        guard !terminatedDuringRun, output.status == 0 else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: output.data)
     }
 
     func terminate() {
@@ -446,7 +428,66 @@ private final class RefreshRunner {
         let proc = activeFetchProcess
         activeFetchProcess = nil
         fetchProcessLock.unlock()
-        if let proc, proc.isRunning { proc.terminate() }
+        proc?.cancel()
+    }
+}
+
+/// 两类验证（凭据校验与 Antigravity 真实校验）共用的许可与进程组生命周期。
+private final class VerificationSession {
+    let permitURL: URL
+    private let lock = NSLock()
+    private var handle: ProcessRunner.Handle?
+    private var cancelled = false
+    private var finished = false
+
+    init() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        permitURL = url
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: permitURL)
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// 后台进程启动后登记；若撤销已发生则立即回收该进程组。
+    func register(_ handle: ProcessRunner.Handle) -> Bool {
+        lock.lock()
+        if cancelled || finished {
+            lock.unlock()
+            return false
+        }
+        self.handle = handle
+        lock.unlock()
+        return true
+    }
+
+    /// 锁屏/睡眠/离线/退出时统一撤销：删除许可并清理整个子进程组。
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let active = handle
+        lock.unlock()
+        active?.cancel()
+        try? FileManager.default.removeItem(at: permitURL)
+    }
+
+    /// 等待结束后清理许可文件，并返回是否在途中被撤销。
+    func finish() -> Bool {
+        lock.lock()
+        finished = true
+        let wasCancelled = cancelled
+        lock.unlock()
+        try? FileManager.default.removeItem(at: permitURL)
+        return wasCancelled
     }
 }
 
@@ -569,8 +610,10 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "dev.sanjings.wane.network")
     private var permit: URL?
+    private var verifySessions: [VerificationSession] = []
     private var pendingRefreshState = PendingRefreshState()
     private var isMenuOpening = false
+    private var openMenu: NSMenu?
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
     private var isInstallingUpdate = false
@@ -628,9 +671,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let payload { apply(payload) }
     }
 
-    private func revoke() {
+    private func revokeRefreshPermit() {
         if let permit { try? FileManager.default.removeItem(at: permit) }
         permit = nil
+    }
+
+    private func revoke() {
+        revokeRefreshPermit()
+        for session in verifySessions { session.cancel() }
     }
 
     private func startNetworkMonitoring() {
@@ -693,7 +741,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             let result = self.refreshRunner.run(manual: manual, path: path, recover: recover)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.revoke()
+                self.revokeRefreshPermit()
                 self.isFetching = false
                 if !self.pendingRefreshState.check {
                     SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus)
@@ -899,7 +947,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 credentialStatus: { [weak self] kind, svc in self?.credentialStatus(for: kind, service: svc) ?? .missing },
                 onConfigureCredential: { [weak self] kind, svc, done in
                     guard let self else { done(false); return }
-                    done(self.configureCredential(Self.spec(for: kind), service: svc))
+                    self.configureCredential(Self.spec(for: kind), service: svc, completion: done)
                 },
                 codexStatus: self?.payload?.codexStatus,
                 recheck: { [weak self] in self?.refresh(manual: false, recover: true) },
@@ -907,13 +955,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                     switch source {
                     case .codex: return self?.payload?.codexStatus == "正常" ? .configured : .missing
                     case .agy:
-                        if let verified = self?.agyVerified { return verified ? .configured : .invalid }
-                        return OnboardingGuide.Environment.configured(source) ? .configured : .missing
+                        return OnboardingGuide.agyEnvironmentStatus(
+                            installed: OnboardingGuide.Environment.configured(source),
+                            verified: self?.agyVerified)
                     default: return .missing
                     }
                 },
                 onVerifyAgy: { [weak self] done in
-                    guard let self else { done(false); return }
+                    guard let self else { done(.failed("")); return }
                     self.verifyAgy(completion: done)
                 },
                 onQuit: { NSApp.terminate(nil) },
@@ -1077,14 +1126,16 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func configureCursorToken() { _ = configureCredential(Self.spec(for: .cursor), service: Self.spec(for: .cursor).service) }
+    @objc private func configureCursorToken() {
+        configureCredential(Self.spec(for: .cursor), service: Self.spec(for: .cursor).service) { _ in }
+    }
     @objc private func configureDeepSeekKey(_ sender: NSMenuItem) {
         let s = Self.spec(for: .deepseek)
-        _ = configureCredential(s, service: (sender.representedObject as? String) ?? s.service)
+        configureCredential(s, service: (sender.representedObject as? String) ?? s.service) { _ in }
     }
     @objc private func configureClaudeKey(_ sender: NSMenuItem) {
         let s = Self.spec(for: .claude)
-        _ = configureCredential(s, service: (sender.representedObject as? String) ?? s.service)
+        configureCredential(s, service: (sender.representedObject as? String) ?? s.service) { _ in }
     }
 
     private func credentialStatus(for kind: SettingsFormLayout.CredentialKind, service: String) -> SettingsFormLayout.CredentialStatus {
@@ -1096,8 +1147,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             ? .configured : .missing
     }
 
-    @discardableResult
-    private func configureCredential(_ spec: CredentialSpec, service: String) -> Bool {
+    private func configureCredential(_ spec: CredentialSpec, service: String,
+                                     completion: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = spec.title
         alert.informativeText = spec.hint
@@ -1114,30 +1165,81 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         container.addSubview(pasteBtn)
         alert.accessoryView = container
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            completion(false)
+            return
+        }
 
         let secret = Self.normalizeToken(field.stringValue)
         guard !secret.isEmpty else {
             showMessage("没有输入内容", "请粘贴\(spec.noun)后重试。", style: .warning)
-            return false
+            completion(false)
+            return
         }
-        guard let result = verify(secret, spec: spec) else {
-            showMessage("\(spec.noun)校验失败", "脚本返回了无法解析的结果", style: .warning)
-            return false
+        guard gate.allowed else {
+            showMessage("\(spec.noun)校验失败", "已暂停：锁屏、睡眠或离线期间不验证", style: .warning)
+            completion(false)
+            return
         }
-        guard result.ok else {
-            showMessage("\(spec.noun)校验失败", result.error ?? "未知错误", style: .warning)
-            return false
+        let session: VerificationSession
+        do {
+            session = try VerificationSession()
+        } catch {
+            showMessage("\(spec.noun)校验失败", "无法创建验证许可", style: .warning)
+            completion(false)
+            return
         }
-        if let writeErr = writeToKeychain(secret, service: service) {
-            showMessage("写入 Keychain 失败", writeErr, style: .critical)
-            return false
+        verifySessions.append(session)
+        let script = scriptPath
+        let args = [spec.verifyFlag, "--permit", session.permitURL.path]
+        let input = Data(secret.utf8)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let handle: ProcessRunner.Handle? = session.isCancelled
+                ? nil
+                : ProcessRunner.launch(executable: script, arguments: args, stdin: input)
+            var registered = false
+            if let handle {
+                registered = session.register(handle)
+                if !registered { handle.cancel() }
+            }
+            let output = registered
+                ? handle?.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+                : nil
+            let wasCancelled = session.finish()
+            var result: VerifyResult?
+            if registered, !wasCancelled, let output, output.status == 0 {
+                result = try? JSONDecoder().decode(VerifyResult.self, from: output.data)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.verifySessions.removeAll { $0 === session }
+                // 途中锁屏/睡眠/离线/退出：停止并丢弃迟到结果，不写入 Keychain。
+                guard !wasCancelled, self.gate.allowed else {
+                    completion(false)
+                    return
+                }
+                guard let result else {
+                    self.showMessage("\(spec.noun)校验失败", "脚本返回了无法解析的结果", style: .warning)
+                    completion(false)
+                    return
+                }
+                guard result.ok else {
+                    self.showMessage("\(spec.noun)校验失败", result.error ?? "未知错误", style: .warning)
+                    completion(false)
+                    return
+                }
+                if let writeErr = self.writeToKeychain(secret, service: service) {
+                    self.showMessage("写入 Keychain 失败", writeErr, style: .critical)
+                    completion(false)
+                    return
+                }
+                if spec.kind == .commandcode { self.enableCommandCodeDetail() }
+                self.showMessage("配置成功", result.summary ?? "已保存。")
+                completion(true)
+                // 验证成功已写入同身份有效缓存，随后自动刷新只补到期项。
+                self.refresh()
+            }
         }
-        if spec.kind == .commandcode { enableCommandCodeDetail() }
-        showMessage("配置成功", result.summary ?? "已保存。")
-        // 验证成功已写入同身份有效缓存，随后自动刷新只补到期项。
-        refresh()
-        return true
     }
 
     private func enableCommandCodeDetail() {
@@ -1157,49 +1259,57 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let text = NSPasteboard.general.string(forType: .string) { tokenField?.stringValue = text }
     }
 
-    /// 设置页交互式校验独立于后台刷新 worker，避免与慢刷新争用同一串行通道冻住 UI。
-    private func verify(_ secret: String, spec: CredentialSpec) -> VerifyResult? {
-        guard gate.allowed else {
-            return VerifyResult(ok: false, error: "已暂停：锁屏、睡眠或离线期间不验证", summary: nil)
-        }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
-            return VerifyResult(ok: false, error: "无法创建验证许可", summary: nil)
-        }
-        defer { try? FileManager.default.removeItem(at: url) }
-        guard let out = ProcessRunner.run(executable: scriptPath,
-                                          arguments: [spec.verifyFlag, "--permit", url.path],
-                                          stdin: Data(secret.utf8), timeout: 20) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(VerifyResult.self, from: out.data)
-    }
-
     /// Antigravity 的真实重新验证：必须实际跑通 usage 查询，仅发现本机装有 agy 不算成功。
-    private func verifyAgy(completion: @escaping (Bool) -> Void) {
+    private func verifyAgy(completion: @escaping (OnboardingGuide.AgyCheckResult) -> Void) {
         guard gate.allowed else {
-            DispatchQueue.main.async { completion(false) }
+            completion(.paused("已暂停：锁屏、睡眠或离线期间不验证"))
             return
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
-            DispatchQueue.main.async { completion(false) }
+        let session: VerificationSession
+        do {
+            session = try VerificationSession()
+        } catch {
+            completion(.failed("脚本返回了无法解析的结果"))
             return
         }
-        let permitPath = url.path
+        verifySessions.append(session)
+        let script = scriptPath
+        let args = ["--verify-agy", "--permit", session.permitURL.path]
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let out = ProcessRunner.run(executable: scriptPath,
-                                        arguments: ["--verify-agy", "--permit", permitPath], timeout: 20)
-            try? FileManager.default.removeItem(at: url)
-            var ok = false
-            if let out, let result = try? JSONDecoder().decode(VerifyResult.self, from: out.data) {
-                ok = result.ok
+            let handle: ProcessRunner.Handle? = session.isCancelled
+                ? nil
+                : ProcessRunner.launch(executable: script, arguments: args)
+            var registered = false
+            if let handle {
+                registered = session.register(handle)
+                if !registered { handle.cancel() }
             }
-            DispatchQueue.main.async {
+            let output = registered
+                ? handle?.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+                : nil
+            let wasCancelled = session.finish()
+            var result: OnboardingGuide.AgyCheckResult = .failed("脚本返回了无法解析的结果")
+            if wasCancelled {
+                result = .paused("已暂停：锁屏、睡眠或离线期间不验证")
+            } else if registered, let output, output.status == 0,
+                      let parsed = try? JSONDecoder().decode(VerifyResult.self, from: output.data) {
+                result = OnboardingGuide.agyCheckResult(ok: parsed.ok, error: parsed.error)
+            }
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.agyVerified = ok
-                completion(ok)
-                if ok { self.refresh() }
+                self.verifySessions.removeAll { $0 === session }
+                guard !wasCancelled, self.gate.allowed else {
+                    // 途中锁屏/睡眠/离线/退出：停止并丢弃迟到结果。
+                    completion(.paused("已暂停：锁屏、睡眠或离线期间不验证"))
+                    return
+                }
+                switch result {
+                case .success: self.agyVerified = true
+                case .paused, .rateLimited: break
+                default: self.agyVerified = false
+                }
+                completion(result)
+                if result.isSuccess { self.refresh() }
             }
         }
     }

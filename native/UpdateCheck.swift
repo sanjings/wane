@@ -13,60 +13,314 @@ enum ProcessRunner {
         let data: Data
     }
 
-    /// 异步并发排空 stdout/stderr，再用信号量做超时等待，彻底避免 >64KB 管道缓冲死锁（CE8）。
+    /// 在独立进程组（pgid == pid）里启动的子进程句柄。
+    /// 超时、取消、父进程正常退出后都按进程组清理，子孙进程不会残留。
+    final class Handle {
+        let pid: pid_t
+        private let captureStderr: Bool
+        private let outHandle: FileHandle
+        private let errHandle: FileHandle?
+        private let group = DispatchGroup()
+        private let dataLock = NSLock()
+        private var outData = Data()
+        private var errData = Data()
+        private let stateLock = NSLock()
+        private var cancelled = false
+        private var didReap = false
+        private var waitStatus: Int32 = 0
+        private var handlesClosed = false
+
+        fileprivate init(pid: pid_t, outFD: Int32, errFD: Int32?, captureStderr: Bool) {
+            self.pid = pid
+            self.captureStderr = captureStderr
+            self.outHandle = FileHandle(fileDescriptor: outFD, closeOnDealloc: false)
+            self.errHandle = errFD.map { FileHandle(fileDescriptor: $0, closeOnDealloc: false) }
+            startReaders()
+        }
+
+        deinit {
+            closeHandles()
+        }
+
+        private func startReaders() {
+            let outH = outHandle
+            group.enter()
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let data = outH.readDataToEndOfFile()
+                if let self {
+                    self.dataLock.lock()
+                    self.outData = data
+                    self.dataLock.unlock()
+                }
+                self?.group.leave()
+            }
+            if let errH = errHandle {
+                group.enter()
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let data = errH.readDataToEndOfFile()
+                    if let self {
+                        self.dataLock.lock()
+                        self.errData = data
+                        self.dataLock.unlock()
+                    }
+                    self?.group.leave()
+                }
+            }
+        }
+
+        private var isCancelled: Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return cancelled
+        }
+
+        /// 立即终止并清理整个进程组（含忽略 SIGTERM 的子孙进程）。
+        func cancel() {
+            stateLock.lock()
+            let first = !cancelled
+            cancelled = true
+            stateLock.unlock()
+            if first { ProcessRunner.killGroup(pid) }
+        }
+
+        private func reapStatus() -> Int32? {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if didReap { return waitStatus }
+            var status: Int32 = 0
+            let result = waitpid(pid, &status, WNOHANG)
+            if result == pid {
+                didReap = true
+                let low = status & 0x7f
+                if low == 0 {
+                    waitStatus = (status >> 8) & 0xff
+                } else if low != 0x7f {
+                    waitStatus = 128 + low
+                } else {
+                    waitStatus = -1
+                }
+                return waitStatus
+            }
+            if result < 0 && errno == ECHILD {
+                didReap = true
+                waitStatus = -1
+                return waitStatus
+            }
+            return nil
+        }
+
+        private func closeHandles() {
+            stateLock.lock()
+            if handlesClosed {
+                stateLock.unlock()
+                return
+            }
+            handlesClosed = true
+            stateLock.unlock()
+            try? outHandle.close()
+            try? errHandle?.close()
+        }
+
+        private func outputData() -> Data {
+            dataLock.lock()
+            defer { dataLock.unlock() }
+            return captureStderr ? errData : outData
+        }
+
+        /// 等待退出；返回 nil 表示启动失败、超时或已被取消。
+        func wait(timeout: TimeInterval? = nil, cancelled: (() -> Bool)? = nil) -> Output? {
+            let deadline = timeout.map { Date().addingTimeInterval(max(0, $0)) }
+            while true {
+                if isCancelled || (cancelled?() == true) {
+                    cancel()
+                    finishGroup()
+                    reapAfterSignal()
+                    _ = group.wait(timeout: .now() + 1.0)
+                    closeHandles()
+                    return nil
+                }
+                if let status = reapStatus() {
+                    finishGroup()
+                    _ = group.wait(timeout: .now() + 1.0)
+                    closeHandles()
+                    if isCancelled { return nil }
+                    return Output(status: status, data: outputData())
+                }
+                if let deadline, Date() >= deadline {
+                    ProcessRunner.killGroup(pid)
+                    finishGroup()
+                    reapAfterSignal()
+                    _ = group.wait(timeout: .now() + 1.0)
+                    closeHandles()
+                    return nil
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+
+        private func finishGroup() {
+            if ProcessRunner.groupAlive(pid) {
+                ProcessRunner.killGroup(pid)
+            }
+        }
+
+        /// 信号清理后回收子进程僵尸，保证 PID 不再占用。
+        private func reapAfterSignal() {
+            let deadline = Date().addingTimeInterval(1.0)
+            while Date() < deadline {
+                if reapStatus() != nil { return }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            _ = Darwin.kill(pid, SIGKILL)
+            var status: Int32 = 0
+            _ = waitpid(pid, &status, 0)
+            stateLock.lock()
+            if !didReap {
+                didReap = true
+                waitStatus = 137
+            }
+            stateLock.unlock()
+        }
+    }
+
+    private static func groupAlive(_ pgid: pid_t) -> Bool {
+        if Darwin.kill(-pgid, 0) == 0 { return true }
+        return errno != ESRCH
+    }
+
+    /// 只按进程组发信号；子进程由 posix_spawn 的 POSIX_SPAWN_SETPGROUP 建立独立组。
+    private static func signalGroup(_ pgid: pid_t, _ sig: Int32) {
+        _ = Darwin.kill(-pgid, sig)
+    }
+
+    private static func killGroup(_ pgid: pid_t) {
+        signalGroup(pgid, SIGTERM)
+        let deadline = Date().addingTimeInterval(0.2)
+        while groupAlive(pgid) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        signalGroup(pgid, SIGKILL)
+    }
+
+    private struct PipePair {
+        let read: Int32
+        let write: Int32
+    }
+
+    private static func makePipe() -> PipePair? {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return nil }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+        return PipePair(read: fds[0], write: fds[1])
+    }
+
+    /// 启动子进程并建立新进程组；stdout/stderr 异步排空，stdin 写完即关。
+    static func launch(
+        executable: String,
+        arguments: [String],
+        stdin: Data? = nil,
+        captureStderr: Bool = false
+    ) -> Handle? {
+        ensureSigpipeIgnored()
+        let outPipe = makePipe()
+        guard let outPipe else { return nil }
+        let errPipe = captureStderr ? makePipe() : nil
+        if captureStderr && errPipe == nil {
+            close(outPipe.read)
+            close(outPipe.write)
+            return nil
+        }
+        let inPipe = stdin != nil ? makePipe() : nil
+        if stdin != nil && inPipe == nil {
+            close(outPipe.read)
+            close(outPipe.write)
+            if let errPipe { close(errPipe.read); close(errPipe.write) }
+            return nil
+        }
+
+        var actions: posix_spawn_file_actions_t?
+        var attr: posix_spawnattr_t?
+        guard posix_spawn_file_actions_init(&actions) == 0,
+              posix_spawnattr_init(&attr) == 0 else { return nil }
+        defer {
+            posix_spawn_file_actions_destroy(&actions)
+            posix_spawnattr_destroy(&attr)
+        }
+
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&attr, 0)
+
+        if let inPipe {
+            posix_spawn_file_actions_adddup2(&actions, inPipe.read, STDIN_FILENO)
+            posix_spawn_file_actions_addclose(&actions, inPipe.read)
+            posix_spawn_file_actions_addclose(&actions, inPipe.write)
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
+        posix_spawn_file_actions_adddup2(&actions, outPipe.write, STDOUT_FILENO)
+        posix_spawn_file_actions_addclose(&actions, outPipe.read)
+        posix_spawn_file_actions_addclose(&actions, outPipe.write)
+        if let errPipe {
+            posix_spawn_file_actions_adddup2(&actions, errPipe.write, STDERR_FILENO)
+            posix_spawn_file_actions_addclose(&actions, errPipe.read)
+            posix_spawn_file_actions_addclose(&actions, errPipe.write)
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+        }
+
+        let argvStrings = [executable] + arguments
+        var cargs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        defer { for ptr in cargs { free(ptr) } }
+
+        var pid: pid_t = 0
+        let spawnResult = posix_spawn(&pid, executable, &actions, &attr, &cargs, environ)
+
+        // 父进程只保留自己需要的管道端。
+        close(outPipe.write)
+        if let errPipe { close(errPipe.write) }
+        if let inPipe { close(inPipe.read) }
+
+        guard spawnResult == 0 else {
+            close(outPipe.read)
+            if let errPipe { close(errPipe.read) }
+            if let inPipe { close(inPipe.write) }
+            return nil
+        }
+
+        if let stdin, let inPipe {
+            stdin.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(inPipe.write, base.advanced(by: written), raw.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            }
+            close(inPipe.write)
+        }
+
+        return Handle(pid: pid, outFD: outPipe.read, errFD: errPipe?.read, captureStderr: captureStderr)
+    }
+
+    /// 异步并发排空 stdout/stderr，超时/取消时清理整个进程组。
     static func run(
         executable: String,
         arguments: [String],
         stdin: Data? = nil,
         timeout: TimeInterval,
-        captureStderr: Bool = false
+        captureStderr: Bool = false,
+        cancelled: (() -> Bool)? = nil
     ) -> Output? {
-        ensureSigpipeIgnored()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-
-        let inPipe = stdin != nil ? Pipe() : nil
-        process.standardInput = inPipe ?? FileHandle.nullDevice
-        let outPipe = Pipe()
-        process.standardOutput = outPipe
-        let errPipe = captureStderr ? Pipe() : nil
-        process.standardError = errPipe ?? FileHandle.nullDevice
-
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-
-        do { try process.run() } catch { return nil }
-
-        if let stdin, let inPipe {
-            try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
-            try? inPipe.fileHandleForWriting.close()
-        }
-
-        var outData = Data()
-        var errData = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        if let errPipe {
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                group.leave()
-            }
-        }
-
-        if done.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            _ = done.wait(timeout: .now() + 2)
-            _ = group.wait(timeout: .now() + 1)
-            return nil
-        }
-        group.wait()
-        return Output(status: process.terminationStatus, data: captureStderr ? errData : outData)
+        guard let handle = launch(executable: executable, arguments: arguments,
+                                  stdin: stdin, captureStderr: captureStderr) else { return nil }
+        return handle.wait(timeout: timeout, cancelled: cancelled)
     }
 }
 

@@ -70,7 +70,7 @@ enum OnboardingGuide {
             case .claude:
                 return "填入后点「配置并立即验证」：先向 claude.ai 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有密钥。"
             case .agy:
-                return "点「立即验证」检查本机能否找到 agy；未登录时对应列保持不可用，其余数据源照常。"
+                return "点「立即验证」会实际查询 agy 额度；未安装、未登录、暂停或限流时会显示对应原因，其余数据源照常。"
             case .cursor:
                 return "填入后点「配置并立即验证」：先向 Cursor 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有 token。"
             case .deepseek:
@@ -258,6 +258,63 @@ enum OnboardingGuide {
 }
 
 extension OnboardingGuide {
+    /// Antigravity 真实校验结果：区分未安装、暂停、限流、未登录，并复用既有准确反馈。
+    enum AgyCheckResult: Equatable {
+        case success
+        case notInstalled
+        case paused(String)
+        case rateLimited(String)
+        case notLoggedIn
+        case failed(String)
+
+        var isSuccess: Bool {
+            if case .success = self { return true }
+            return false
+        }
+
+        var notice: String? {
+            switch self {
+            case .success: return nil
+            case .notInstalled:
+                return "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
+            case .paused(let reason):
+                return reason.isEmpty ? "已暂停：锁屏、睡眠或离线期间不验证" : reason
+            case .rateLimited(let reason):
+                return reason.isEmpty ? "请求受限，稍后自动重试" : reason
+            case .notLoggedIn:
+                return "未登录"
+            case .failed(let reason):
+                return reason.isEmpty ? "验证失败" : reason
+            }
+        }
+    }
+
+    static func agyCheckResult(ok: Bool, error: String?) -> AgyCheckResult {
+        if ok { return .success }
+        let message = (error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if message.contains("已暂停") || message.contains("锁屏") || message.contains("睡眠") || message.contains("正在刷新") {
+            return .paused(message.isEmpty ? "已暂停：锁屏、睡眠或离线期间不验证" : message)
+        }
+        if message.contains("受限") || message.contains("限流") || message.contains("429") || message.contains("频繁") {
+            return .rateLimited(message.isEmpty ? "请求受限，稍后自动重试" : message)
+        }
+        if message.contains("未安装") || message.contains("找不到") {
+            return .notInstalled
+        }
+        let low = message.lowercased()
+        if message.contains("未登录") || message.contains("登录") || low.contains("authentication") || low.contains("unauthorized") {
+            return .notLoggedIn
+        }
+        return .failed(message)
+    }
+
+    /// 仅检测到可执行文件存在不等于配置成功；只有真实验证成功才是已配置。
+    static func agyEnvironmentStatus(installed: Bool, verified: Bool?) -> SettingsFormLayout.CredentialStatus {
+        if verified == true { return .configured }
+        if !installed { return .missing }
+        return verified == false ? .invalid : .missing
+    }
+
     static func codexDescription(_ status: String) -> String {
         switch status {
         case "正常": return "就绪"

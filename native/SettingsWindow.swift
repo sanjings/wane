@@ -9,7 +9,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let credentialStatus: (SettingsFormLayout.CredentialKind, String) -> SettingsFormLayout.CredentialStatus
     private let onConfigureCredential: (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void
     private let environmentStatus: (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus
-    private let onVerifyAgy: (@escaping (Bool) -> Void) -> Void
+    private let onVerifyAgy: (@escaping (OnboardingGuide.AgyCheckResult) -> Void) -> Void
     private let onQuit: () -> Void
     private let isInstallingUpdate: () -> Bool
     private let autoStartPresentation: () -> AutoStartPresentation
@@ -87,7 +87,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
         codexStatus: String?, recheck: @escaping () -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
-        onVerifyAgy: @escaping (@escaping (Bool) -> Void) -> Void = { $0(false) },
+        onVerifyAgy: @escaping (@escaping (OnboardingGuide.AgyCheckResult) -> Void) -> Void = { $0(.notInstalled) },
         onQuit: @escaping () -> Void,
         isInstallingUpdate: @escaping () -> Bool,
         autoStartPresentation: @escaping () -> AutoStartPresentation,
@@ -124,7 +124,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         onConfigureCredential: @escaping (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void,
         codexStatus: String?, recheck: @escaping () -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
-        onVerifyAgy: @escaping (@escaping (Bool) -> Void) -> Void,
+        onVerifyAgy: @escaping (@escaping (OnboardingGuide.AgyCheckResult) -> Void) -> Void,
         onQuit: @escaping () -> Void,
         isInstallingUpdate: @escaping () -> Bool,
         autoStartPresentation: @escaping () -> AutoStartPresentation,
@@ -602,13 +602,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         if source == .codex { checkingGuide = true; checkCodex(); return }
         if source == .agy {
-            onVerifyAgy { [weak self] ok in
+            onVerifyAgy { [weak self] result in
                 guard let self, self.guideSession?.current == source else { return }
-                if ok {
+                switch result {
+                case .success:
                     self.guideConfirmed.insert(source)
                     self.advanceGuide(after: source)
-                } else {
-                    self.guideNotice = "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
+                default:
+                    self.guideNotice = result.notice
                     self.renderGuide(); self.resizeDocument()
                 }
             }
@@ -1074,7 +1075,7 @@ extension SettingsWindowController {
             onConfigureCredential: { _, _, done in done(false) },
             codexStatus: codexStatus, recheck: {},
             environmentStatus: { $0 == .codex && codexStatus == "正常" ? .configured : .missing },
-            onVerifyAgy: { $0(false) }, onQuit: {}, isInstallingUpdate: { false },
+            onVerifyAgy: { $0(.notInstalled) }, onQuit: {}, isInstallingUpdate: { false },
             autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange, onboardingStore: store)
         defaults.removePersistentDomain(forName: suite)
         return ctrl

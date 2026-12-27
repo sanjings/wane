@@ -38,6 +38,7 @@ extension OnboardingGuide {
         try expectResumePartialProgress()
         try expectManualReopen()
         try expectEnvironmentChecks()
+        try expectAgyResultMapping()
     }
 
     private static func expectCopyAndOrder() throws {
@@ -227,6 +228,46 @@ extension OnboardingGuide {
                        && !Environment.configured(.claude, home: root.path)
                        && !Environment.configured(.commandcode, home: root.path),
                    "凭据类数据源不按本机环境判断，也不读取命令行登录文件")
+    }
+
+    private static func expectAgyResultMapping() throws {
+        try expect(Source.agy.verify.contains("实际查询") && Source.agy.verify.contains("额度")
+                       && !Source.agy.verify.contains("能否找到"),
+                   "Antigravity 验证说明应说明真实查询，而不是只检查安装")
+        let success = OnboardingGuide.agyCheckResult(ok: true, error: nil)
+        try expect(success == .success && success.notice == nil,
+                   "Antigravity 验证成功无需错误提示")
+
+        let notInstalled = OnboardingGuide.agyCheckResult(ok: false, error: "未安装")
+        try expect(notInstalled == .notInstalled, "未安装应映射为未安装")
+        try expect(notInstalled.notice?.contains("安装") == true, "未安装应复用安装提示")
+
+        let paused = OnboardingGuide.agyCheckResult(ok: false, error: "已暂停：锁屏、睡眠或离线期间不验证")
+        try expect(paused == .paused("已暂停：锁屏、睡眠或离线期间不验证"), "暂停应映射为暂停")
+        try expect(paused.notice == "已暂停：锁屏、睡眠或离线期间不验证", "暂停应复用现有准确提示")
+
+        let rateLimited = OnboardingGuide.agyCheckResult(ok: false, error: "请求受限，稍后自动重试")
+        try expect(rateLimited == .rateLimited("请求受限，稍后自动重试"), "限流应映射为限流")
+        try expect(rateLimited.notice == "请求受限，稍后自动重试", "限流应复用现有准确提示")
+
+        let notLoggedIn = OnboardingGuide.agyCheckResult(ok: false, error: "未登录")
+        try expect(notLoggedIn == .notLoggedIn, "未登录应映射为未登录")
+        try expect(notLoggedIn.notice == "未登录", "未登录应复用现有准确提示")
+        try expect(OnboardingGuide.agyCheckResult(ok: false, error: "HTTP 403 Forbidden").notice != nil,
+                   "鉴权失败不应落入通用未找到提示")
+
+        let other = OnboardingGuide.agyCheckResult(ok: false, error: "查询超时")
+        try expect(other == .failed("查询超时") && other.notice == "查询超时",
+                   "其他失败应保留准确错误反馈")
+
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, verified: nil) == .missing,
+                   "仅检测到 agy 已安装不等于配置成功")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: false, verified: nil) == .missing,
+                   "未安装 agy 应为未配置")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, verified: false) == .invalid,
+                   "已安装但真实验证失败不应显示已配置")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, verified: true) == .configured,
+                   "真实校验成功后才显示已配置")
     }
 
     private static func makeDefaults() -> (UserDefaults, String) {
