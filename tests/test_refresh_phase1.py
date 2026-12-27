@@ -1263,6 +1263,7 @@ class AgyStreamClassificationTest(Phase1Base):
     def test_warning_variants_are_ignored_but_explicit_prompt_blocks(self):
         warnings = (
             "optional plugin: login required",
+            "warning: login required",
             "[WARN] optional-plugin: authentication required",
             "Optional plugin 'gemini' requires login required",
             "login required (optional plugin)",
@@ -1311,6 +1312,8 @@ class AgyStreamClassificationTest(Phase1Base):
              "sys.stderr.write('WARNING: 403 permission denied\\n'); sys.exit(1)\n"),
             ("warning_only_login_required",
              "sys.stderr.write('optional plugin: login required\\n'); sys.exit(1)\n"),
+            ("warning_login_required",
+             "sys.stderr.write('warning: login required\\n'); sys.exit(1)\n"),
         )
         for idx, (mode, body) in enumerate(cases):
             with self.subTest(mode=mode):
@@ -1602,49 +1605,99 @@ class AgyStreamClassificationTest(Phase1Base):
                     self.assertIn("25%", text, label)
                     self.assertIn("45%", text, label)
 
-    def test_warning_prefixed_login_required_with_valid_json_pauses(self):
+    def test_warning_prefixed_login_required_with_valid_json_keeps_result(self):
         payload = self._agy_payload()
         for idx, order in enumerate(("before", "after")):
-            with self.subTest(order=order):
+            for path in ("refresh", "verify"):
+                with self.subTest(order=order, path=path):
+                    self.usage_log.unlink(missing_ok=True)
+                    self.reset_state({"agy": {"enabled": True}})
+                    self.set_now(idx * 1000)
+                    self._install_fake(self._json_body(payload, order, "warning: login required"))
+                    before = self._usage_count()
+                    if path == "refresh":
+                        out = self.refresh()
+                        self.assertEqual(self._usage_count(), before + 1, order)
+                        self._assert_success_visible(
+                            json.dumps(out, ensure_ascii=False), order)
+                    else:
+                        res = self.verify("agy", "")
+                        self.assertTrue(res["ok"], res)
+                        self.assertEqual(self._usage_count(), before + 1, order)
+                        self._assert_success_visible(
+                            json.dumps(report.cached_payload(self.ctx, now=self.now + 1),
+                                       ensure_ascii=False), order)
+                    before_refresh = self._usage_count()
+                    out = self.refresh()
+                    self.assertEqual(self._usage_count(), before_refresh, order)
+                    text = json.dumps(out, ensure_ascii=False)
+                    self.assertIn("25%", text, order)
+                    self.assertIn("45%", text, order)
+
+    def test_warning_prefixed_login_required_unterminated_tail_keeps_result(self):
+        payload = self._agy_payload()
+        for idx, path in enumerate(("refresh", "verify")):
+            with self.subTest(path=path):
                 self.usage_log.unlink(missing_ok=True)
                 self.reset_state({"agy": {"enabled": True}})
                 self.set_now(idx * 1000)
-                self._install_fake(self._json_body(payload, order, "warning: login required"))
-                out = self.refresh()
-                state = report.load_state()
-                self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录", order)
-                self.assertNotIn("agy", state, order)
-                text = json.dumps(out, ensure_ascii=False)
-                self.assertIn("未登录", text, order)
-                self.assertNotIn("25%", text, order)
-                self.assertNotIn("45%", text, order)
+                self._install_fake(
+                    "sys.stderr.write('warning: login required')\n"
+                    "sys.stderr.flush()\n"
+                    "sys.stdout.write(%r)\n"
+                    "sys.stdout.flush()\n"
+                    "sys.exit(0)\n" % payload)
+                before = self._usage_count()
+                if path == "refresh":
+                    out = self.refresh()
+                    self.assertEqual(self._usage_count(), before + 1)
+                    self._assert_success_visible(json.dumps(out, ensure_ascii=False))
+                else:
+                    res = self.verify("agy", "")
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(self._usage_count(), before + 1)
+                    self._assert_success_visible(
+                        json.dumps(report.cached_payload(self.ctx, now=self.now + 1),
+                                   ensure_ascii=False))
 
     def test_chunked_429_keeps_rate_limit_without_auth_pause(self):
-        self.usage_log.unlink(missing_ok=True)
-        self.reset_state({"agy": {"enabled": True}})
-        self.set_now(0)
-        self._install_fake(
-            "sys.stderr.write('HTTP 429')\n"
-            "sys.stderr.flush()\n"
-            "time.sleep(0.05)\n"
-            "sys.stderr.write(' Too Many Requests\\n')\n"
-            "sys.stderr.flush()\n"
-            "sys.exit(1)\n")
-        out = self.refresh()
-        state = report.load_state()
-        guard = state.get("guardrails", {}).get("agy", {})
-        self.assertEqual(guard.get("backoff", {}).get("count"), 1)
-        self.assertNotIn("paused", guard)
-        self.assertNotIn("agy", state)
-        self.assertIn("受限", json.dumps(out, ensure_ascii=False))
-        before = self._usage_count()
-        self.set_now(20)
-        res = self.verify("agy", "")
-        self.assertFalse(res["ok"], res)
-        self.assertIn("受限", res["error"])
-        self.assertEqual(self._usage_count(), before)
-        guard = report.load_state().get("guardrails", {}).get("agy", {})
-        self.assertNotIn("paused", guard)
+        cases = (
+            ("http_429_chunks",
+             "sys.stderr.write('HTTP 429')\n"
+             "sys.stderr.flush()\n"
+             "time.sleep(0.05)\n"
+             "sys.stderr.write(' Too Many Requests\\n')\n"
+             "sys.stderr.flush()\n"
+             "sys.exit(1)\n"),
+            ("warning_login_required_http_429",
+             "sys.stderr.write('warning: login required\\n')\n"
+             "sys.stderr.flush()\n"
+             "time.sleep(0.05)\n"
+             "sys.stderr.write('HTTP 429 Too Many Requests\\n')\n"
+             "sys.stderr.flush()\n"
+             "sys.exit(1)\n"),
+        )
+        for idx, (label, body) in enumerate(cases):
+            with self.subTest(label=label):
+                self.usage_log.unlink(missing_ok=True)
+                self.reset_state({"agy": {"enabled": True}})
+                self.set_now(idx * 1000)
+                self._install_fake(body)
+                out = self.refresh()
+                state = report.load_state()
+                guard = state.get("guardrails", {}).get("agy", {})
+                self.assertEqual(guard.get("backoff", {}).get("count"), 1, label)
+                self.assertNotIn("paused", guard, label)
+                self.assertNotIn("agy", state, label)
+                self.assertIn("受限", json.dumps(out, ensure_ascii=False), label)
+                before = self._usage_count()
+                self.set_now(idx * 1000 + 20)
+                res = self.verify("agy", "")
+                self.assertFalse(res["ok"], res)
+                self.assertIn("受限", res["error"], label)
+                self.assertEqual(self._usage_count(), before, label)
+                guard = report.load_state().get("guardrails", {}).get("agy", {})
+                self.assertNotIn("paused", guard, label)
 
     def test_revocation_during_stream_discards_late_result_and_does_not_pause(self):
         payload = self._agy_payload()

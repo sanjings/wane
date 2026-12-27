@@ -1985,6 +1985,17 @@ _AGY_AUTH_PATTERN = (
     r"status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b|\b403\s+forbidden\b"
 )
 _AGY_AUTH_RE = re.compile(_AGY_AUTH_PATTERN, re.I)
+# 警告前缀行（WARNING/[WARN]）仍参与认证判定，但仅凭弱提示 login required 不足以触发。
+_AGY_AUTH_WARNING_PATTERN = (
+    r"authentication required|not logged in|please (?:log ?in|sign ?in)|unauthori[sz]ed|"
+    r"invalid (?:token|session|credential)|http\s*(?:401|403)\b|"
+    r"status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b|\b403\s+forbidden\b"
+)
+_AGY_AUTH_WARNING_RE = re.compile(_AGY_AUTH_WARNING_PATTERN, re.I)
+_AGY_WARNING_PREFIX_RE = re.compile(
+    r"^\s*(?:\[\s*warn(?:ing)?\s*\]|warn(?:ing)?\b)\s*[:：-]?",
+    re.I,
+)
 _AGY_AUTH_PROMPT_RE = re.compile(
     r"please\s+(?:log\s?in|sign\s?in)|authentication required|not logged in|unauthori[sz]ed",
     re.I,
@@ -2007,9 +2018,12 @@ def _agy_auth_pattern(*texts):
     for text in texts:
         if not text:
             continue
-        lines = [line for line in text.splitlines() if not _AGY_WARNING_LINE_RE.search(line)]
-        if lines and _AGY_AUTH_RE.search("\n".join(lines)):
-            return True
+        for line in text.splitlines():
+            if _AGY_WARNING_LINE_RE.search(line):
+                continue
+            pattern = _AGY_AUTH_WARNING_RE if _AGY_WARNING_PREFIX_RE.search(line) else _AGY_AUTH_RE
+            if pattern.search(line):
+                return True
     return False
 
 
