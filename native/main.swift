@@ -431,19 +431,16 @@ private final class RefreshRunner {
         return try? JSONDecoder().decode(Payload.self, from: output.data)
     }
 
-    /// 普通路径异步终止；宿主退出时传入有界超时，等待进程组清理完成后再退出。
-    func terminate(waitTimeout: TimeInterval? = nil) {
+    /// 普通路径与退出路径统一先异步撤销；返回活动句柄，由退出路径按共享截止时间等待清理。
+    @discardableResult
+    func terminate() -> ProcessRunner.Handle? {
         fetchProcessLock.lock()
         isTerminating = true
         let proc = activeFetchProcess
         activeFetchProcess = nil
         fetchProcessLock.unlock()
-        guard let proc else { return }
-        if let waitTimeout {
-            _ = proc.cancelAndWait(timeout: waitTimeout)
-        } else {
-            proc.cancel()
-        }
+        proc?.cancel()
+        return proc
     }
 }
 
@@ -493,7 +490,7 @@ private final class VerificationSession {
         return false
     }
 
-    /// 锁屏/睡眠/离线/退出时统一撤销：先删除许可，再清理整个子进程组。
+    /// 锁屏/睡眠/离线/退出时统一撤销：先删除许可，再异步启动整个子进程组清理。
     func cancel() {
         lock.lock()
         cancelled = true
@@ -503,12 +500,18 @@ private final class VerificationSession {
         active?.cancel()
     }
 
-    /// 退出清理：许可已由 revoke 撤销，此处只等待已撤销的活动进程组有界回收。
-    func waitForCleanup(timeout: TimeInterval = 3.0) {
+    func currentHandle() -> ProcessRunner.Handle? {
         lock.lock()
-        let active = handle
-        lock.unlock()
-        _ = active?.cancelAndWait(timeout: timeout)
+        defer { lock.unlock() }
+        return handle
+    }
+
+    /// 退出清理：许可已由 revoke 撤销，按共享单调截止时间等待已取消的活动进程组回收。
+    @discardableResult
+    func waitForCleanup(until deadline: TimeInterval) -> Bool {
+        guard let active = currentHandle() else { return true }
+        active.cancel()
+        return active.waitForCleanup(until: deadline)
     }
 
     /// 等待结束后清理许可文件，并返回是否在途中被撤销。
@@ -820,10 +823,17 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // 先统一异步撤销全部句柄，再按同一个单调截止时间等待，不按句柄重复累加预算。
+        let deadline = ProcessRunner.monotonicDeadline(after: 3.0)
         revoke()
         pathMonitor.cancel()
-        refreshRunner.terminate(waitTimeout: 3.0)
-        for session in verifySessions { session.waitForCleanup(timeout: 3.0) }
+        let refreshHandle = refreshRunner.terminate()
+        var handles: [ProcessRunner.Handle] = []
+        if let refreshHandle { handles.append(refreshHandle) }
+        for session in verifySessions {
+            if let handle = session.currentHandle() { handles.append(handle) }
+        }
+        _ = ProcessRunner.waitForCleanup(of: handles, until: deadline)
         worker.shutdown()
     }
 
@@ -1493,7 +1503,8 @@ fileprivate extension QuotaBarApp {
 
     func selfTestShutdown() { worker.shutdown() }
 
-    func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String) {
+    func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String,
+                                  extraVerify: [(String, String)] = []) {
         refreshRunner = RefreshRunner(worker: ReportWorker(scriptPath: missingWorker),
                                       scriptPath: script, requestTimeout: 1, cacheTimeout: 1)
         permit = permitURL
@@ -1501,9 +1512,22 @@ fileprivate extension QuotaBarApp {
         DispatchQueue.global().async {
             _ = activeRunner.run(manual: false, path: permitURL.path, recover: false)
         }
+        for (verifyScript, verifyPidFile) in extraVerify {
+            guard let handle = ProcessRunner.launch(executable: verifyScript, arguments: [verifyPidFile]),
+                  let session = try? VerificationSession(), session.register(handle) else {
+                preconditionFailure("exit cleanup verify fixture failed to launch")
+            }
+            verifySessions.append(session)
+        }
         let deadline = Date().addingTimeInterval(3)
         while Date() < deadline && !FileManager.default.fileExists(atPath: pidFile) {
             Thread.sleep(forTimeInterval: 0.01)
+        }
+        for (_, verifyPidFile) in extraVerify {
+            let verifyDeadline = Date().addingTimeInterval(3)
+            while Date() < verifyDeadline && !FileManager.default.fileExists(atPath: verifyPidFile) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
         }
     }
 }
@@ -1522,11 +1546,19 @@ if ProcessInfo.processInfo.environment["WANE_EXIT_CLEANUP_HOST"] == "1" {
     let missingWorker = env["WANE_EXIT_CLEANUP_WORKER"] ?? ""
     let permit = env["WANE_EXIT_CLEANUP_PERMIT"] ?? ""
     let pidFile = env["WANE_EXIT_CLEANUP_PIDFILE"] ?? ""
+    let extraScript = env["WANE_EXIT_CLEANUP_VERIFY_SCRIPT"] ?? ""
+    let extraPids = [env["WANE_EXIT_CLEANUP_VERIFY_PID1"] ?? "", env["WANE_EXIT_CLEANUP_VERIFY_PID2"] ?? ""]
+        .filter { !$0.isEmpty }
+    var extraVerify: [(String, String)] = []
+    if !extraScript.isEmpty {
+        for extraPid in extraPids { extraVerify.append((extraScript, extraPid)) }
+    }
     _ = NSApplication.shared
     let hostApp = QuotaBarApp()
     hostApp.selfTestStartExitCleanup(script: script, missingWorker: missingWorker,
-                                     permitURL: URL(fileURLWithPath: permit), pidFile: pidFile)
-    // 调用宿主真实退出入口：先撤销许可，再有界等待清理完成，随后进程真正退出。
+                                     permitURL: URL(fileURLWithPath: permit), pidFile: pidFile,
+                                     extraVerify: extraVerify)
+    // 调用宿主真实退出入口：先统一异步撤销全部句柄，再按共享单调截止时间等待，随后进程真正退出。
     hostApp.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
     exit(0)
 }
@@ -2027,6 +2059,72 @@ do {
     precondition(waitUntilGone(rejectPidValue, timeout: 2),
                  "rejected verification handle pid \(rejectPidValue) survived cancel+wait")
 
+    // 13d. 故意超预算：清理在后台异步进行，cancelAndWait 只按单调截止时间有界返回。
+    let overBudgetPid = dir.appendingPathComponent("over-budget.pid").path
+    let overBudgetScript = try writeScript("over-budget.sh", """
+    #!/bin/sh
+    echo $$ > "\(overBudgetPid)"
+    trap "" TERM
+    while :; do /bin/sleep 1; done
+    """)
+    guard let overBudgetHandle = ProcessRunner.launch(executable: overBudgetScript, arguments: []) else {
+        preconditionFailure("over-budget fixture failed to launch")
+    }
+    precondition(waitForFile(overBudgetPid, timeout: 2), "over-budget fixture did not start")
+    let overBudgetPidValue = Int32(((try? String(contentsOfFile: overBudgetPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(overBudgetPidValue > 0, "over-budget fixture pid missing")
+    let overBudgetStart = Date()
+    let overBudgetDone = overBudgetHandle.cancelAndWait(timeout: 0.1)
+    let overBudgetElapsed = Date().timeIntervalSince(overBudgetStart)
+    precondition(!overBudgetDone, "over-budget cleanup unexpectedly completed within 0.1s")
+    precondition(overBudgetElapsed < 0.3,
+                 "cancelAndWait blocked caller past budget: \(overBudgetElapsed)s")
+    precondition(overBudgetHandle.waitForCleanup(timeout: 3), "over-budget cleanup did not finish")
+    precondition(waitUntilGone(overBudgetPidValue, timeout: 2),
+                 "over-budget pid \(overBudgetPidValue) survived async cleanup")
+    print(String(format: "exit-cleanup over-budget timeout=0.100s elapsed=%.3fs done_within_budget=NO final_gone=YES",
+                 overBudgetElapsed))
+
+    // 13e. 多句柄共享同一单调截止时间，不按句柄重复累加预算。
+    let multiScript = try writeScript("multi-budget.sh", """
+    #!/bin/sh
+    echo $$ > "$1"
+    trap "" TERM
+    while :; do /bin/sleep 1; done
+    """)
+    var multiHandles: [ProcessRunner.Handle] = []
+    var multiPids: [Int32] = []
+    for idx in 0..<3 {
+        let multiPidPath = dir.appendingPathComponent("multi-\(idx).pid").path
+        guard let multiHandle = ProcessRunner.launch(executable: multiScript, arguments: [multiPidPath]) else {
+            preconditionFailure("multi-handle fixture failed to launch")
+        }
+        precondition(waitForFile(multiPidPath, timeout: 2), "multi-handle fixture did not start")
+        let multiPid = Int32(((try? String(contentsOfFile: multiPidPath, encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        precondition(multiPid > 0, "multi-handle fixture pid missing")
+        multiHandles.append(multiHandle)
+        multiPids.append(multiPid)
+    }
+    let sharedDeadline = ProcessRunner.monotonicDeadline(after: 0.2)
+    for handle in multiHandles { handle.cancel() }
+    let multiStart = Date()
+    let multiAllDone = ProcessRunner.waitForCleanup(of: multiHandles, until: sharedDeadline)
+    let multiElapsed = Date().timeIntervalSince(multiStart)
+    precondition(!multiAllDone, "multi-handle cleanup unexpectedly completed within 0.2s")
+    precondition(multiElapsed < 0.45,
+                 "multi-handle wait repeated per-handle budget: \(multiElapsed)s for \(multiHandles.count) handles")
+    for handle in multiHandles {
+        precondition(handle.waitForCleanup(timeout: 3), "multi-handle async cleanup did not finish")
+    }
+    for multiPid in multiPids {
+        precondition(waitUntilGone(multiPid, timeout: 2),
+                     "multi-handle pid \(multiPid) survived async cleanup")
+    }
+    print(String(format: "exit-cleanup multi-handle count=%d budget=0.200s elapsed=%.3fs shared_bounded=YES all_gone=YES",
+                 multiHandles.count, multiElapsed))
+
     // 14. 单次刷新取消时清理父进程与忽略 SIGTERM 的子孙进程。
     let runnerParentPid = dir.appendingPathComponent("runner-parent.pid").path
     let runnerChildPid = dir.appendingPathComponent("runner-child.pid").path
@@ -2183,7 +2281,8 @@ do {
                  "unsent verify should be allowed to fall back")
     unsentWorker.shutdown()
 
-    // 18. 宿主真正退出前先撤销许可并有界等待进程组清理；外部观察者在宿主退出后检查父子 PID。
+    // 18. 宿主真正退出前先统一异步撤销全部句柄并按共享单调截止时间等待；
+    // 外部观察者带超时检查刷新父子 PID 与额外验证句柄均已回收。
     for hostRun in 1...2 {
         let runTag = "exit-host-\(hostRun)"
         let hostParentPid = dir.appendingPathComponent("\(runTag)-parent.pid").path
@@ -2193,6 +2292,14 @@ do {
         echo $$ > "\(hostParentPid)"
         /bin/sh -c 'echo $$ > "\(hostChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
         wait
+        """)
+        let hostVerifyPid1 = dir.appendingPathComponent("\(runTag)-verify1.pid").path
+        let hostVerifyPid2 = dir.appendingPathComponent("\(runTag)-verify2.pid").path
+        let hostVerifyScript = try writeScript("\(runTag)-verify.sh", """
+        #!/bin/sh
+        echo $$ > "$1"
+        trap "" TERM
+        while :; do /bin/sleep 1; done
         """)
         let hostPermit = dir.appendingPathComponent("\(runTag).permit").path
         precondition(FileManager.default.createFile(atPath: hostPermit, contents: nil))
@@ -2204,27 +2311,49 @@ do {
         hostEnv["WANE_EXIT_CLEANUP_WORKER"] = dir.appendingPathComponent("missing-exit-worker.sh").path
         hostEnv["WANE_EXIT_CLEANUP_PERMIT"] = hostPermit
         hostEnv["WANE_EXIT_CLEANUP_PIDFILE"] = hostParentPid
+        hostEnv["WANE_EXIT_CLEANUP_VERIFY_SCRIPT"] = hostVerifyScript
+        hostEnv["WANE_EXIT_CLEANUP_VERIFY_PID1"] = hostVerifyPid1
+        hostEnv["WANE_EXIT_CLEANUP_VERIFY_PID2"] = hostVerifyPid2
         hostProcess.environment = hostEnv
+        let hostExitSem = DispatchSemaphore(value: 0)
+        hostProcess.terminationHandler = { _ in hostExitSem.signal() }
         let hostStart = Date()
         try hostProcess.run()
-        hostProcess.waitUntilExit()
+        let hostWait = hostExitSem.wait(timeout: .now() + 5.0)
+        if hostWait != .success {
+            hostProcess.terminationHandler = nil
+            hostProcess.terminate()
+            Thread.sleep(forTimeInterval: 0.2)
+            if hostProcess.isRunning { _ = Darwin.kill(hostProcess.processIdentifier, SIGKILL) }
+            preconditionFailure("\(runTag) host exit exceeded external observer timeout")
+        }
         let hostElapsed = Date().timeIntervalSince(hostStart)
         precondition(hostProcess.terminationStatus == 0,
                      "host exit status \(hostProcess.terminationStatus)")
         precondition(!FileManager.default.fileExists(atPath: hostPermit),
                      "host exit kept refresh permit")
-        let hostParentValue = Int32(((try? String(contentsOfFile: hostParentPid, encoding: .utf8)) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        let hostChildValue = Int32(((try? String(contentsOfFile: hostChildPid, encoding: .utf8)) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        func readPid(_ path: String) -> Int32 {
+            Int32(((try? String(contentsOfFile: path, encoding: .utf8)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        }
+        let hostParentValue = readPid(hostParentPid)
+        let hostChildValue = readPid(hostChildPid)
+        let hostVerifyValue1 = readPid(hostVerifyPid1)
+        let hostVerifyValue2 = readPid(hostVerifyPid2)
         precondition(hostParentValue > 0, "\(runTag) parent pid missing")
         precondition(hostChildValue > 0, "\(runTag) child pid missing")
-        // 测试宿主此时已真正退出，由外部观察者检查父子 PID。
+        precondition(hostVerifyValue1 > 0, "\(runTag) verify pid 1 missing")
+        precondition(hostVerifyValue2 > 0, "\(runTag) verify pid 2 missing")
+        // 测试宿主此时已真正退出，由外部观察者带超时检查全部父子 PID。
         precondition(waitUntilGone(hostParentValue, timeout: 2),
                      "\(runTag) parent pid \(hostParentValue) survived host exit")
         precondition(waitUntilGone(hostChildValue, timeout: 2),
                      "\(runTag) child pid \(hostChildValue) survived host exit")
-        print(String(format: "exit-cleanup host-run=%d host_exit=%.3fs parent_gone=YES child_gone=YES",
+        precondition(waitUntilGone(hostVerifyValue1, timeout: 2),
+                     "\(runTag) verify pid \(hostVerifyValue1) survived host exit")
+        precondition(waitUntilGone(hostVerifyValue2, timeout: 2),
+                     "\(runTag) verify pid \(hostVerifyValue2) survived host exit")
+        print(String(format: "exit-cleanup host-run=%d host_exit=%.3fs parent_gone=YES child_gone=YES verify_gone=YES",
                      hostRun, hostElapsed))
     }
 

@@ -80,26 +80,25 @@ enum ProcessRunner {
         /// 普通撤权只后台清理，不阻塞调用线程（日常锁屏/离线路径保持异步）。
         func cancel() {
             stateLock.lock()
-            let first = !cancelled
             cancelled = true
             stateLock.unlock()
-            guard first else { return }
-            DispatchQueue.global(qos: .utility).async { [self] in
-                runCleanupOnce()
-            }
+            startCleanupIfNeeded()
         }
 
-        /// 宿主退出路径：撤销后同步推进清理并做有界等待，确保子进程组回收在退出前完成。
+        /// 先异步启动清理，再只等到单调截止时间；不会在调用线程同步跑清理或阻塞 waitpid。
         @discardableResult
         func cancelAndWait(timeout: TimeInterval = 3.0) -> Bool {
-            stateLock.lock()
-            cancelled = true
-            stateLock.unlock()
-            runCleanupOnce()
-            return waitForCleanup(timeout: timeout)
+            cancel()
+            return waitForCleanup(until: ProcessRunner.monotonicDeadline(after: timeout))
         }
 
-        private func runCleanupOnce() {
+        @discardableResult
+        func cancelAndWait(until deadline: TimeInterval) -> Bool {
+            cancel()
+            return waitForCleanup(until: deadline)
+        }
+
+        private func startCleanupIfNeeded() {
             cleanupLock.lock()
             if cleanupStarted {
                 cleanupLock.unlock()
@@ -107,23 +106,33 @@ enum ProcessRunner {
             }
             cleanupStarted = true
             cleanupLock.unlock()
-            terminateGroupWithGrace()
-            cleanupLock.lock()
-            cleanupDone = true
-            cleanupLock.unlock()
+            DispatchQueue.global(qos: .utility).async { [self] in
+                terminateGroupWithGrace()
+                cleanupLock.lock()
+                cleanupDone = true
+                cleanupLock.unlock()
+            }
+        }
+
+        @discardableResult
+        func waitForCleanup(until deadline: TimeInterval) -> Bool {
+            while true {
+                if cleanupFinished { return true }
+                let remaining = deadline - ProcessRunner.monotonicNow()
+                if remaining <= 0 { return false }
+                Thread.sleep(forTimeInterval: min(0.005, remaining))
+            }
         }
 
         @discardableResult
         func waitForCleanup(timeout: TimeInterval = 3.0) -> Bool {
-            let deadline = Date().addingTimeInterval(max(0, timeout))
-            while true {
-                cleanupLock.lock()
-                let done = cleanupDone
-                cleanupLock.unlock()
-                if done { return true }
-                if Date() >= deadline { return false }
-                Thread.sleep(forTimeInterval: 0.01)
-            }
+            waitForCleanup(until: ProcessRunner.monotonicDeadline(after: timeout))
+        }
+
+        fileprivate var cleanupFinished: Bool {
+            cleanupLock.lock()
+            defer { cleanupLock.unlock() }
+            return cleanupDone
         }
 
         private func reapStatus() -> Int32? {
@@ -172,7 +181,7 @@ enum ProcessRunner {
 
         /// 等待退出；返回 nil 表示启动失败、超时或已被取消。
         func wait(timeout: TimeInterval? = nil, cancelled: (() -> Bool)? = nil) -> Output? {
-            let deadline = timeout.map { Date().addingTimeInterval(max(0, $0)) }
+            let deadline = timeout.map { ProcessRunner.monotonicDeadline(after: $0) }
             while true {
                 if isCancelled || (cancelled?() == true) {
                     cancel()
@@ -188,7 +197,7 @@ enum ProcessRunner {
                     if isCancelled { return nil }
                     return Output(status: status, data: outputData())
                 }
-                if let deadline, Date() >= deadline {
+                if let deadline, ProcessRunner.monotonicNow() >= deadline {
                     terminateGroupWithGrace()
                     _ = group.wait(timeout: .now() + 1.0)
                     closeHandles()
@@ -208,11 +217,13 @@ enum ProcessRunner {
         private func terminateGroupWithGrace() {
             guard ProcessRunner.groupAlive(pid) else { return }
             ProcessRunner.signalGroup(pid, SIGTERM)
-            let deadline = Date().addingTimeInterval(ProcessRunner.groupTermGrace)
-            while Date() < deadline {
+            let deadline = ProcessRunner.monotonicDeadline(after: ProcessRunner.groupTermGrace)
+            while ProcessRunner.monotonicNow() < deadline {
                 _ = reapStatus()
                 if !ProcessRunner.groupAlive(pid) { return }
-                Thread.sleep(forTimeInterval: 0.01)
+                let remaining = deadline - ProcessRunner.monotonicNow()
+                if remaining <= 0 { break }
+                Thread.sleep(forTimeInterval: min(0.01, remaining))
             }
             ProcessRunner.signalGroup(pid, SIGKILL)
             reapAfterSignal()
@@ -220,10 +231,12 @@ enum ProcessRunner {
 
         /// 信号清理后回收子进程僵尸，保证 PID 不再占用。
         private func reapAfterSignal() {
-            let deadline = Date().addingTimeInterval(1.0)
-            while Date() < deadline {
+            let deadline = ProcessRunner.monotonicDeadline(after: 1.0)
+            while ProcessRunner.monotonicNow() < deadline {
                 if reapStatus() != nil { return }
-                Thread.sleep(forTimeInterval: 0.01)
+                let remaining = deadline - ProcessRunner.monotonicNow()
+                if remaining <= 0 { break }
+                Thread.sleep(forTimeInterval: min(0.01, remaining))
             }
             _ = Darwin.kill(pid, SIGKILL)
             var status: Int32 = 0
@@ -234,6 +247,27 @@ enum ProcessRunner {
                 waitStatus = 137
             }
             stateLock.unlock()
+        }
+    }
+
+    /// 单调时钟（秒），供共享退出截止时间使用，不受系统墙钟跳变影响。
+    static func monotonicNow() -> TimeInterval {
+        TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
+    }
+
+    static func monotonicDeadline(after timeout: TimeInterval) -> TimeInterval {
+        monotonicNow() + max(0, timeout)
+    }
+
+    /// 等待一组已撤销句柄的清理完成；所有句柄共享同一单调截止时间，不逐句柄累加预算。
+    @discardableResult
+    static func waitForCleanup(of handles: [Handle], until deadline: TimeInterval) -> Bool {
+        guard !handles.isEmpty else { return true }
+        while true {
+            if handles.allSatisfy({ $0.cleanupFinished }) { return true }
+            let remaining = deadline - monotonicNow()
+            if remaining <= 0 { return false }
+            Thread.sleep(forTimeInterval: min(0.005, remaining))
         }
     }
 
