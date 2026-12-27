@@ -34,12 +34,16 @@
     "keychainService": "commandcode-api-key"
   },
   "display": {
-    "cacheSeconds": {
-      "fetch": 300
-    },
     "showBars": true,
     "barWidth": 8,
-    "sourceOrder": ["codex", "claude", "agy", "cursor", "deepseek", "commandcode"]
+    "sourceOrder": [
+      "codex",
+      "claude",
+      "agy",
+      "cursor",
+      "deepseek",
+      "commandcode"
+    ]
   },
   "thresholds": {
     "warn": 50.0,

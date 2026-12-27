@@ -58,8 +58,21 @@ AGY_SETUP_HINT = "需要本机已安装并登录的官方 Antigravity"
 
 FETCH_CACHE_DEFAULT_SECONDS = 300
 FETCH_CACHE_MIN_SECONDS = 60
+CODEX_CACHE_MIN_SECONDS = 300
+CODEX_CACHE_MAX_SECONDS = 600
+CACHE_GROUP_5M = ("codex", "agy", "deepseek", "commandcode")
+CACHE_GROUP_10M = ("cursor",)
+SOURCE_DEFAULT_FETCH_SECONDS = {
+    "codex": 300,
+    "claude": 300,
+    "agy": 300,
+    "cursor": 600,
+    "deepseek": 300,
+    "commandcode": 300,
+}
 BACKOFF_BASE_SECONDS = 15 * 60
 BACKOFF_MAX_SECONDS = 60 * 60
+FAILURE_BACKOFF_MAX_SECONDS = 6 * 60 * 60
 MANUAL_THROTTLE_SECONDS = 10
 
 DEFAULT_CONFIG = {
@@ -69,7 +82,7 @@ DEFAULT_CONFIG = {
     "claude": {"enabled": True, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
     "agy": {"enabled": False},
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
-    "display": {"cacheSeconds": {"fetch": FETCH_CACHE_DEFAULT_SECONDS}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
+    "display": {"cacheSeconds": {}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
     "thresholds": {"warn": 50.0, "danger": 80.0},
     "notifications": {"enabled": True},
 }
@@ -131,6 +144,74 @@ def clamp_fetch_cache_seconds(value):
     return _num_or_default(value, FETCH_CACHE_DEFAULT_SECONDS, minimum=FETCH_CACHE_MIN_SECONDS)
 
 
+def _fetch_number(value):
+    """返回有效正数缓存秒数（已钳制下限）；缺失、布尔、非有限值返回 None。"""
+    if isinstance(value, bool):
+        return None
+    num = _finite_number(value)
+    if num is None or num <= 0:
+        return None
+    return max(float(FETCH_CACHE_MIN_SECONDS), num)
+
+
+def _group_overrides(raw):
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    aliases = {
+        "5m": "5m", "5min": "5m", "5minute": "5m", "5minutes": "5m", "fiveminute": "5m",
+        "fiveminutes": "5m", "fast": "5m", "group5m": "5m", "group300": "5m",
+        "10m": "10m", "10min": "10m", "10minute": "10m", "10minutes": "10m",
+        "tenminute": "10m", "tenminutes": "10m", "slow": "10m", "group10m": "10m",
+        "group600": "10m",
+    }
+    def apply(src):
+        if not isinstance(src, dict):
+            return
+        for key, value in src.items():
+            if not isinstance(key, str):
+                continue
+            slug = key.lower().replace("-", "").replace("_", "").replace(" ", "")
+            sec = _fetch_number(value)
+            if slug in aliases and sec is not None:
+                out[aliases[slug]] = sec
+            elif key in SOURCE_ORDER_DEFAULT and sec is not None:
+                out.setdefault("sources", {})[key] = sec
+    apply(raw.get("groups"))
+    for map_key in ("sources", "perSource", "fetchBySource"):
+        apply(raw.get(map_key))
+    for key, value in raw.items():
+        if key in SOURCE_ORDER_DEFAULT:
+            sec = _fetch_number(value)
+            if sec is not None:
+                out.setdefault("sources", {})[key] = sec
+    return out
+
+
+def source_fetch_seconds(cfg, key):
+    """返回某个数据源当前生效的抓取周期（秒）。"""
+    if key not in SOURCE_DEFAULT_FETCH_SECONDS:
+        return FETCH_CACHE_DEFAULT_SECONDS
+    default = SOURCE_DEFAULT_FETCH_SECONDS[key]
+    if not isinstance(cfg, dict):
+        return default
+    cache = (cfg.get("display") or {}).get("cacheSeconds") if isinstance(cfg.get("display"), dict) else None
+    effective = cache.get("effective") if isinstance(cache, dict) else None
+    if isinstance(effective, dict):
+        value = _finite_number(effective.get(key))
+        if value is not None and value > 0:
+            value = max(float(FETCH_CACHE_MIN_SECONDS), value)
+            if key == "codex":
+                value = min(float(CODEX_CACHE_MAX_SECONDS), max(float(CODEX_CACHE_MIN_SECONDS), value))
+            return value
+    legacy = _fetch_number(cache.get("fetch")) if isinstance(cache, dict) else None
+    if legacy is not None:
+        if key == "codex":
+            return min(float(CODEX_CACHE_MAX_SECONDS), max(float(CODEX_CACHE_MIN_SECONDS), legacy))
+        return legacy
+    return float(default)
+
+
 def normalize_source_order(raw):
     ordered = []
     if isinstance(raw, list):
@@ -159,12 +240,48 @@ def source_places(cfg, key, default=True):
 
 
 def normalize_config(user_cfg):
-    cfg = deep_merge(DEFAULT_CONFIG, user_cfg if isinstance(user_cfg, dict) else {})
+    raw_user = user_cfg if isinstance(user_cfg, dict) else {}
+    raw_display = raw_user.get("display") if isinstance(raw_user.get("display"), dict) else {}
+    raw_cache = raw_display.get("cacheSeconds") if isinstance(raw_display.get("cacheSeconds"), dict) else {}
+    already = isinstance(raw_cache.get("effective"), dict) and "_fetchExplicit" in raw_cache
+    if already:
+        explicit_fetch = raw_cache.get("_fetchExplicit") is True
+        legacy_fetch = _finite_number(raw_cache.get("_legacyFetch")) if explicit_fetch else None
+        if legacy_fetch is not None:
+            legacy_fetch = max(float(FETCH_CACHE_MIN_SECONDS), legacy_fetch)
+    else:
+        legacy_fetch = _fetch_number(raw_cache.get("fetch"))
+        explicit_fetch = legacy_fetch is not None
+    overrides = _group_overrides(raw_cache)
+    effective = {}
+    for key, default in SOURCE_DEFAULT_FETCH_SECONDS.items():
+        if key == "claude":
+            # Claude 沿用旧的全局 fetch 或原默认 300 秒，不进入新的分组周期。
+            value = legacy_fetch if explicit_fetch else default
+        elif key in CACHE_GROUP_5M and "5m" in overrides:
+            value = overrides["5m"]
+        elif key in CACHE_GROUP_10M and "10m" in overrides:
+            value = overrides["10m"]
+        else:
+            value = legacy_fetch if explicit_fetch else default
+        per_source = overrides.get("sources") or {}
+        if key != "claude" and key in per_source:
+            value = per_source[key]
+        if key == "codex":
+            value = min(float(CODEX_CACHE_MAX_SECONDS), max(float(CODEX_CACHE_MIN_SECONDS), float(value)))
+        else:
+            value = max(float(FETCH_CACHE_MIN_SECONDS), float(value))
+        effective[key] = value
+
+    cfg = deep_merge(DEFAULT_CONFIG, raw_user)
     display = cfg["display"] if isinstance(cfg.get("display"), dict) else dict(DEFAULT_CONFIG["display"])
     cfg["display"] = display
     cache = display["cacheSeconds"] if isinstance(display.get("cacheSeconds"), dict) else dict(DEFAULT_CONFIG["display"]["cacheSeconds"])
     display["cacheSeconds"] = cache
-    cache["fetch"] = clamp_fetch_cache_seconds(cache.get("fetch"))
+    cache["fetch"] = legacy_fetch if explicit_fetch else float(FETCH_CACHE_DEFAULT_SECONDS)
+    cache["_fetchExplicit"] = explicit_fetch
+    cache["_legacyFetch"] = legacy_fetch
+    cache["effective"] = effective
     cache.pop("local", None)
     display["barWidth"] = _num_or_default(display.get("barWidth"), 8, minimum=0, as_int=True)
     display["showBars"] = bool(display.get("showBars", True))

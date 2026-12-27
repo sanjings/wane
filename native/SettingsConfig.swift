@@ -185,8 +185,17 @@ enum ConfigStore {
             display["showBars"] = showBars
             display["barWidth"] = barWidth
             display["sourceOrder"] = SettingsFormLayout.normalizeSourceOrder(sourceOrder.map(\.rawValue)).map(\.rawValue)
-            let cache = ConfigStore.child("cacheSeconds", in: display)
-            cache["fetch"] = ConfigStore.clampCacheFetch(cacheFetch).value
+            let displayExisted = display["cacheSeconds"] != nil
+            let existingCache = display["cacheSeconds"] as? NSDictionary
+            let hadFetch = existingCache?["fetch"] != nil
+            let clamped = ConfigStore.clampCacheFetch(cacheFetch).value
+            // 不把旧默认 300 写进原本没有显式 fetch 的用户配置；新建或缺省由分组默认接管。
+            if hadFetch || clamped.doubleValue != Double(ConfigStore.defaultCacheFetchSeconds) {
+                let cache = ConfigStore.child("cacheSeconds", in: display)
+                cache["fetch"] = clamped
+            } else if displayExisted, existingCache != nil {
+                // 保留用户原有 cacheSeconds 里的其它字段，不额外写入 fetch。
+            }
             let thresholds = ConfigStore.child("thresholds", in: root)
             thresholds["warn"] = warn
             thresholds["danger"] = danger
