@@ -1387,6 +1387,12 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
             _store_candidate_guard(state, kind, cid, None)
         else:
             _store_verified_guard(state, kind, new_guard)
+        if kind == "agy":
+            data = dict(data)
+            verified_ts = _finite_number(data.get("ts"))
+            if verified_ts is not None:
+                # 明确验证成功的结果绑定到该次成功时间，供随后自动刷新在 TTL 内跨进程复用。
+                data["verifiedAt"] = verified_ts
         state[kind] = data
         last_errors = state.get("lastErrors")
         if isinstance(last_errors, dict):
@@ -3596,8 +3602,14 @@ def _refresh(manual, ctx, recover_codex, allowed):
         if not isinstance(v, dict):
             return None
         if key == "agy":
-            # agy 身份无法核对，只复用本进程亲自观察过的快照，禁止跨进程复用磁盘旧值。
-            if ctx is None or getattr(ctx, "agy_ts", None) != v.get("ts"):
+            # agy 身份无法核对，只复用本进程亲自观察过的快照，禁止跨进程复用磁盘旧值；
+            # 明确验证成功（verifiedAt 与成功时间一致）的快照例外，供随后自动刷新在 TTL 内复用。
+            ts = _finite_number(v.get("ts"))
+            ctx_ts = _finite_number(getattr(ctx, "agy_ts", None)) if ctx is not None else None
+            verified = _finite_number(v.get("verifiedAt"))
+            observed_here = ctx is not None and ts is not None and ctx_ts == ts
+            verified_match = ts is not None and verified is not None and verified == ts
+            if not observed_here and not verified_match:
                 return None
         return v
 
@@ -3718,6 +3730,12 @@ def _refresh(manual, ctx, recover_codex, allowed):
 
     data_map = {k: results[k][0] for k in SOURCE_ORDER_DEFAULT}
     data_map["agy"] = apply_agy_reset(data_map["agy"])
+    if (ctx is not None and enabled["agy"] and not skip_net
+            and isinstance(data_map["agy"], dict)
+            and not data_map["agy"].get("error")
+            and results["agy"][1] is None and not results["agy"][2]):
+        # 本轮刷新复用/采集到有效 agy 结果后，本进程由此接管后续缓存读取。
+        ctx.agy_ts = data_map["agy"].get("ts")
 
     for k in SOURCE_ORDER_DEFAULT:
         d, drop = data_map[k], results[k][3]

@@ -527,6 +527,11 @@ private func verificationResultAllowed(_ session: VerificationSession, wasCancel
     !wasCancelled && !session.isCancelled && gate.allowed
 }
 
+/// 只有从未把验证帧发给 worker 时才允许回退单次进程；已写出遇到 EOF/超时不得重发。
+private func verificationFallbackAllowed(session: VerificationSession, worker: ReportWorker) -> Bool {
+    !session.isCancelled && !worker.didSendLastRequest && !worker.isTerminated
+}
+
 // MARK: - 颜色、字体与菜单行自绘视图
 
 private var isDarkAppearance: Bool {
@@ -1359,7 +1364,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 busy = true
             } else if let data = outcome.data {
                 parsed = try? JSONDecoder().decode(VerifyResult.self, from: data)
-            } else if !session.isCancelled, !worker.didSendLastRequest, !worker.isTerminated {
+            } else if verificationFallbackAllowed(session: session, worker: worker) {
                 let handle: ProcessRunner.Handle? = session.isCancelled
                     ? nil
                     : ProcessRunner.launch(executable: script, arguments: ["--verify-agy", "--permit", session.permitURL.path])
@@ -2144,6 +2149,39 @@ do {
     precondition(agyRefreshJSON?["cmd"] as? String == "refresh",
                  "agy refresh request payload wrong: \(agyRefreshFields)")
     agyWorker.shutdown()
+
+    // 17b. 已发送到 worker 的验证帧遇 EOF/退出时不得回退单次进程重发。
+    let eofVerifyLog = dir.appendingPathComponent("verify-eof.log").path
+    let eofVerifyScript = try writeScript("verify-eof.sh", """
+    #!/bin/sh
+    read line
+    echo "$line" >> "\(eofVerifyLog)"
+    exit 1
+    """)
+    let eofVerifyWorker = ReportWorker(scriptPath: eofVerifyScript)
+    let eofVerifySession = try VerificationSession()
+    let eofVerifyRequest = try JSONSerialization.data(withJSONObject: [
+        "cmd": "verify", "kind": "agy", "secret": "", "permit": eofVerifySession.permitURL.path
+    ])
+    let eofVerifyOutcome = eofVerifyWorker.tryRequestUnlessBusy(eofVerifyRequest, timeout: 3)
+    precondition(!eofVerifyOutcome.busy && eofVerifyOutcome.data == nil, "EOF verify should return no data")
+    precondition(eofVerifyWorker.didSendLastRequest, "EOF verify request should be marked sent")
+    precondition(!verificationFallbackAllowed(session: eofVerifySession, worker: eofVerifyWorker),
+                 "EOF-sent verify must not fall back to single-shot")
+    let eofVerifyLines = ((try? String(contentsOfFile: eofVerifyLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    precondition(eofVerifyLines == 1, "EOF verify resent: \(eofVerifyLines)")
+    eofVerifyWorker.shutdown()
+
+    // 17c. worker 未能启动（验证帧未写出）时才允许回退单次进程。
+    let unsentWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-verify-worker.sh").path)
+    let unsentSession = try VerificationSession()
+    let unsentOutcome = unsentWorker.tryRequestUnlessBusy(eofVerifyRequest, timeout: 1)
+    precondition(!unsentOutcome.busy && unsentOutcome.data == nil)
+    precondition(!unsentWorker.didSendLastRequest)
+    precondition(verificationFallbackAllowed(session: unsentSession, worker: unsentWorker),
+                 "unsent verify should be allowed to fall back")
+    unsentWorker.shutdown()
 
     // 18. 宿主真正退出前先撤销许可并有界等待进程组清理；外部观察者在宿主退出后检查父子 PID。
     for hostRun in 1...2 {

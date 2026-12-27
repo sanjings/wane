@@ -11,6 +11,8 @@ import fcntl
 import json
 import os
 import re
+import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -947,22 +949,32 @@ class AntigravityTest(Phase1Base):
             self.assertEqual(self.agy_calls["usage"], before["agy_usage"], mode)
 
     def test_agy_verify_and_worker_context_identity_rules(self):
-        # 设置真实路径（常驻 worker 同上下文验证）后立即自动刷新：累计 usage 只查 1 次。
+        # 设置真实路径（常驻 worker 同上下文验证）后立即自动刷新：累计 usage 只查 1 次，
+        # 其他到期源照常各查一次。
         self.reset_state({"agy": {"enabled": True}})
         self.set_now(1300)
         before = self.snapshot_counts()
         res = self.verify("agy", "")
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["agy"]["ts"], self.now)
+        self.assertEqual(state["agy"]["verifiedAt"], self.now)
         self.assertTrue(json.dumps(report.cached_payload(self.ctx, now=self.now + 1),
                                    ensure_ascii=False).find("25%") >= 0)
         out = self.refresh()
         self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        after = self.snapshot_counts()
+        self.assertEqual(after["deepseek"], before["deepseek"] + 1)
+        self.assertEqual(after["codex"], before["codex"] + 1)
+        self.assertEqual(after["cursor_main"], before["cursor_main"] + 1)
+        self.assertEqual(after["claude_orgs"], before["claude_orgs"] + 1)
         self.assertIn("25%", json.dumps(out, ensure_ascii=False))
         self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
 
-        # 实际独立验证上下文（单次进程 ctx=None）：结果落盘但保留跨进程身份保护；
-        # 另一个 worker 进程不能直接展示旧磁盘值，1301 刷新再查一次并更新本进程身份。
+        # 实际独立验证上下文（单次进程 ctx=None）：结果落盘并标记本次验证成功；
+        # 另一个 worker 进程仍隐藏旧磁盘值，但立即自动刷新在 TTL 内复用验证结果（+0），
+        # 并由此接管本进程显示；到 TTL 后按最近成功时间自动重查且同刻只查一次。
         self.reset_state({"agy": {"enabled": True}})
         self.set_now(1300)
         before = self.snapshot_counts()
@@ -971,6 +983,7 @@ class AntigravityTest(Phase1Base):
         self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
         state = report.load_state()
         self.assertEqual(state["agy"]["ts"], self.now)
+        self.assertEqual(state["agy"]["verifiedAt"], self.now)
         self.restart_ctx()
         before = self.snapshot_counts()
         cached = report.cached_payload(self.ctx, now=self.now + 1)
@@ -979,10 +992,40 @@ class AntigravityTest(Phase1Base):
         self.set_now(1301)
         before = self.snapshot_counts()
         out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"],
+                         "immediate refresh after single-shot verify must reuse verified result")
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        self.assertEqual(report.load_state()["agy"]["ts"], float(BASE_NOW + 1300))
+        self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
+        # 打开菜单与定时触发同刻重合不额外调用。
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"])
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        # 最近成功时间到 TTL 前继续复用；到 TTL 自动查询一次，同刻再次触发不重发。
+        self.set_now(1599)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"])
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        self.set_now(1600)
+        before = self.snapshot_counts()
+        out = self.refresh()
         self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
         self.assertIn("25%", json.dumps(out, ensure_ascii=False))
         self.assertEqual(report.load_state()["agy"]["ts"], self.now)
+        self.assertNotIn("verifiedAt", report.load_state()["agy"])
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"])
         self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
+        # 其他到期源仍按自己的到期时间正常查询。
+        self.set_now(1601)
+        before = self.snapshot_counts()
+        self.refresh()
+        after = self.snapshot_counts()
+        self.assertEqual(after["agy_usage"], before["agy_usage"])
+        self.assertEqual(after["deepseek"], before["deepseek"] + 1)
 
     def test_agy_installed_binary_alone_is_not_verified(self):
         self.assertIsNotNone(report.find_agy())
@@ -1957,6 +2000,192 @@ class AgyHelpAndCleanupTest(Phase1Base):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2)
+
+
+class AgyWorkerProtocolTest(unittest.TestCase):
+    """真实 Python worker NDJSON 协议与单次 CLI 的离线端到端验证。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.root = root
+        libdir = root / "lib"
+        libdir.mkdir()
+        shutil.copyfile(os.path.join(ROOT, "lib", "report.py"), libdir / "report.py")
+        shutil.copyfile(os.path.join(ROOT, "lib", "notify.py"), libdir / "notify.py")
+        bindir = root / "bin"
+        bindir.mkdir()
+        self.count_file = root / "agy-usage.count"
+        self.forbidden_file = root / "agy-forbidden"
+        payload = json.dumps({
+            "status": "SUCCESS",
+            "command": {"data": {"groups": [{"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.75, "reset_time": _iso(time.time() + 3600)},
+                {"id": "gemini-weekly", "remaining_fraction": 0.55, "reset_time": _iso(time.time() + 86400)},
+            ]}]}},
+        })
+        fake = bindir / "agy"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "case \"$1 $2\" in\n"
+            "  'usage --help') printf 'Usage:\\n  agy usage --json\\n'; exit 0;;\n"
+            "  'usage --json')\n"
+            "    printf x >> '%s'\n"
+            "    if [ -f '%s' ]; then echo 'HTTP 403 Forbidden' >&2; exit 1; fi\n"
+            "    printf '%%s\\n' '%s'\n"
+            "    exit 0;;\n"
+            "esac\n"
+            "exit 2\n" % (self.count_file, self.forbidden_file, payload)
+        )
+        fake.chmod(0o700)
+        config = {
+            "cursor": {"enabled": False}, "deepseek": {"enabled": False},
+            "codex": {"enabled": False}, "claude": {"enabled": False},
+            "agy": {"enabled": True}, "commandcode": {"enabled": False},
+        }
+        (root / "config.json").write_text(json.dumps(config))
+        self.permit = root / "permit"
+        self.permit.touch()
+        self.report_py = str(libdir / "report.py")
+        self.env = dict(os.environ)
+        self.env["HOME"] = str(root)
+        self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+
+    def _start_worker(self):
+        proc = subprocess.Popen(
+            [sys.executable, self.report_py, "--worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env,
+        )
+
+        def stop():
+            if proc.poll() is None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        self.addCleanup(stop)
+        return proc
+
+    def _request(self, proc, obj):
+        proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 10)
+        if not ready:
+            self.fail("worker response timed out")
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read1(4096).decode("utf-8", "replace") if proc.poll() is not None else ""
+            self.fail("worker EOF: %s" % stderr)
+        return json.loads(line.decode("utf-8"))
+
+    def _usage_count(self):
+        return self.count_file.read_text().count("x") if self.count_file.exists() else 0
+
+    def _state(self):
+        return json.loads((self.root / "cache" / "state.json").read_text(encoding="utf-8"))
+
+    def _rewind_state(self, seconds):
+        path = self.root / "cache" / "state.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        agy = state.get("agy")
+        if isinstance(agy, dict):
+            for key in ("ts", "verifiedAt"):
+                if isinstance(agy.get(key), (int, float)):
+                    agy[key] -= seconds
+        if isinstance(state.get("manualTs"), (int, float)):
+            state["manualTs"] -= seconds
+        guards = state.get("guardrails")
+        if isinstance(guards, dict):
+            for entry in guards.values():
+                if isinstance(entry, dict) and isinstance(entry.get("manualTs"), (int, float)):
+                    entry["manualTs"] -= seconds
+        path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    def _refresh_command(self):
+        return {"cmd": "refresh", "manual": False, "codexPermit": str(self.permit), "recoverCodex": False}
+
+    def test_single_shot_verify_then_worker_refresh_reuses_and_expiry_once(self):
+        before = self._usage_count()
+        single = subprocess.run(
+            [sys.executable, self.report_py, "--verify-agy", "--permit", str(self.permit)],
+            input="", capture_output=True, text=True, env=self.env, timeout=20,
+        )
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertTrue(json.loads(single.stdout)["ok"], single.stdout)
+        self.assertEqual(self._usage_count(), before + 1)
+        state = self._state()
+        self.assertEqual(state["agy"]["ts"], state["agy"]["verifiedAt"])
+        proc = self._start_worker()
+        cached = self._request(proc, {"cmd": "cached"})
+        self.assertNotIn("25%", json.dumps(cached, ensure_ascii=False))
+        self.assertEqual(self._usage_count(), before + 1)
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before + 1)
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        cached = self._request(proc, {"cmd": "cached"})
+        self.assertIn("25%", json.dumps(cached, ensure_ascii=False))
+        # 开菜单与定时触发同刻重合不额外调用。
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before + 1)
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        # 到 TTL 按最近成功时间自动重查一次；同刻再次刷新不重发。
+        self._rewind_state(301)
+        before_expire = self._usage_count()
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before_expire + 1)
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before_expire + 1)
+
+    def test_resident_worker_verify_refresh_403_recovery_display(self):
+        proc = self._start_worker()
+        before = self._usage_count()
+        res = self._request(proc, {"cmd": "verify", "kind": "agy", "secret": "", "permit": str(self.permit)})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self._usage_count(), before + 1)
+        cached = self._request(proc, {"cmd": "cached"})
+        ctext = json.dumps(cached, ensure_ascii=False)
+        self.assertIn("25%", ctext)
+        self.assertIn("45%", ctext)
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before + 1)
+        self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+        # 到期刷新遇 403：清空旧值并显示未登录。
+        self._rewind_state(301)
+        self.forbidden_file.write_text("1")
+        before = self._usage_count()
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before + 1)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("未登录", text)
+        self.assertNotIn("25%", text)
+        self.assertNotIn("45%", text)
+        # 恢复后重新验证成功：状态与值恢复显示，随后自动刷新复用结果（+0）。
+        self.forbidden_file.unlink()
+        before = self._usage_count()
+        res = self._request(proc, {"cmd": "verify", "kind": "agy", "secret": "", "permit": str(self.permit)})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self._usage_count(), before + 1)
+        cached = self._request(proc, {"cmd": "cached"})
+        ctext = json.dumps(cached, ensure_ascii=False)
+        self.assertIn("25%", ctext)
+        self.assertIn("45%", ctext)
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before + 1)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("25%", text)
+        self.assertIn("45%", text)
 
 
 class CodexEofTest(Phase1Base):
