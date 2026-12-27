@@ -136,6 +136,16 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 
 说明：此次离线反例与合成替身验证不等于已确定真机根因；真实 `agy` 是否输出该警告及其实际流/退出码仍待真机确认。
 
+## 第七轮定向复验返工
+
+在原有提交历史之上做最小修复，未重写历史、未联网、未使用真实凭据、未执行真实 `agy`、未启动日常版或候选应用，本轮未新增或修改用户可见文案：
+
+1. **警告前缀行参与认证判定**：`lib/report.py` 的警告过滤仅忽略无关插件警告（`optional plugin` 等），不再因为 `warn`/`warning` 前缀整行跳过；`WARNING: HTTP 401 Unauthorized`、`WARNING: HTTP 403 Forbidden`、`[WARN] usage request failed: HTTP 403 Forbidden` 在自动刷新与明确验证中都会清空旧值并持久暂停，重启后自动/手动均不重发，成功重验后恢复；`[WARN] Please log in to continue` 与 `warning: login required`（即使同时有成功 JSON）按明确登录失败处理并及时中断；单纯权限拒绝及带警告前缀的权限拒绝仍使用既有 `没有返回额度` 中性反馈，不报登录已过期并保留既有暂停。`native/OnboardingGuide.swift` 同步移除 `warn` 前缀整行忽略规则，补充 `please log in`/`please login`/`please sign in` 映射，权限拒绝与插件警告仍不映射为未登录。
+2. **分流尾行与退出判定**：`_run_process_capture` 按换行拆分已完成行与未完成尾行，流式阶段只对完整行立即分类；未换行的明确交互提示在 0.4 秒有界窗口后中断；流关闭（EOF）与进程结束时统一包含尾行判定。`login required` 先到并 flush、150ms 后补 `(optional plugin)` 换行及有效 JSON 时，与整行 `login required (optional plugin)` 一致，显示 25%/45% 且不暂停；覆盖多段切块、EOF 无换行尾行、警告后独立登录提示、`warning: login required` 配成功 JSON、撤权与 429 分块。
+3. **合成替身测试与前后证据**：`AgyStreamClassificationTest` 修复前原 12 项测试中记录 15 个子用例失败/错误（警告前缀 HTTP 401/403 漏判、`[WARN]` 提示不中断、分段 `login required` 误判、`warning: login required` 配成功 JSON 未暂停、EOF 警告尾行未暂停），修复后原组通过并补充权限拒绝保留暂停、分段认证警告行 2 项边界用例，整组 14 项测试通过；`native/OnboardingGuideSelfTest.swift` 补充对应警告前缀、混合提示、权限拒绝与分段插件警告断言，修复前首项新断言失败，修复后通过。
+
+说明：此次离线反例与合成替身验证不等于已确定真机根因；真实 `agy` 是否输出这些文本及其实际流/退出码仍待真机确认。
+
 ## 已执行检查与未验证项
 
 已执行（本地离线）：
