@@ -10,6 +10,8 @@ import base64
 import fcntl
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -333,6 +335,16 @@ class ConfigDefaultsTest(unittest.TestCase):
         for key in report.SOURCE_DEFAULT_FETCH_SECONDS:
             self.assertEqual(report.source_fetch_seconds(again, key),
                              report.source_fetch_seconds(cfg, key), key)
+
+    def test_swift_verify_budget_covers_agy_inner_timeouts(self):
+        source = (Path(ROOT) / "native" / "main.swift").read_text()
+        match = re.search(r"refreshVerifyBudget:\s*TimeInterval\s*=\s*(\d+(?:\.\d+)?)", source)
+        self.assertIsNotNone(match, "missing Swift refreshVerifyBudget")
+        budget = float(match.group(1))
+        self.assertGreaterEqual(budget, report.AGY_PROBE_TIMEOUT + report.AGY_TIMEOUT + 5,
+                                "Swift outer budget must cover agy probe+usage")
+        self.assertGreaterEqual(source.count("timeout: refreshVerifyBudget"), 2,
+                                "verify and verify-agy should share the outer budget")
 
 
 class FakeClockRefreshTest(Phase1Base):
@@ -1834,6 +1846,50 @@ class AgyHelpAndCleanupTest(Phase1Base):
                     break
                 time.sleep(0.02)
             self.assertFalse(alive, "%s child pid %d survived cleanup" % (label, pid))
+
+    def test_sigterm_cancellation_cleans_captured_child_group(self):
+        pidfile = self.root / "sigterm-child.pid"
+        script = self.root / "sigterm-hang.sh"
+        script.write_text(
+            "#!/bin/sh\n"
+            "/bin/sh -c 'echo $$ > \"$1\"; trap \"\" TERM; while :; do /bin/sleep 1; done' _ \"$1\" &\n"
+            "wait\n".replace("$1", str(pidfile)))
+        script.chmod(0o700)
+        helper = self.root / "sigterm_runner.py"
+        helper.write_text(
+            "import sys\n"
+            "sys.path.insert(0, %r)\n"
+            "import report\n"
+            "report._install_stop_signals()\n"
+            "try:\n"
+            "    report._run_process_capture([%r, %r], 30, cwd=%r)\n"
+            "except BaseException:\n"
+            "    pass\n" % (
+                os.path.join(ROOT, "lib"), str(script), str(pidfile),
+                os.path.realpath(str(self.root))))
+        proc = subprocess.Popen([sys.executable, str(helper)], start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 3
+            while not pidfile.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pidfile.exists(), "captured child did not start")
+            child_pid = int(pidfile.read_text().strip())
+            os.kill(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3)
+            alive = True
+            for _ in range(100):
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.02)
+            self.assertFalse(alive, "child pid %d survived SIGTERM cancellation" % child_pid)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
 
 
 class CodexEofTest(Phase1Base):

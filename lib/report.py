@@ -3913,15 +3913,21 @@ def cached_payload(ctx=None, now=None):
     )
 
 
+def _handle_stop_signal(signum, frame):
+    global _stopping
+    _stopping = True
+    raise SystemExit(0)
+
+
+def _install_stop_signals():
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
+
 def run_worker():
     """常驻 NDJSON worker：消灭每 60s 的 bash + python3 进程启停与模块重解析开销。"""
     import notify
-    def _handle_term(signum, frame):
-        global _stopping
-        _stopping = True
-        raise SystemExit(0)
-    signal.signal(signal.SIGTERM, _handle_term)
-    signal.signal(signal.SIGINT, _handle_term)
+    _install_stop_signals()
     ctx = WorkerContext()
     for raw in sys.stdin:
         line = raw.strip()
@@ -3968,6 +3974,7 @@ def main():
     if argv == ["--worker"]:
         run_worker()
         return
+    _install_stop_signals()
     permit = None
     if "--permit" in argv:
         idx = argv.index("--permit")
