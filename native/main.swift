@@ -700,13 +700,22 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     /// 启动/打开菜单时在后台读取按窗口与身份裁剪后的本地缓存，绝不阻塞主线程。
+    private func applyCachedPayload(_ cached: Payload?) {
+        if let cached {
+            payload = cached
+            apply(cached)
+        } else if payload != nil {
+            // 缓存双失败时不保留旧 payload，避免复用旧数字或旧身份的值。
+            payload = nil
+            setContent(.error("额度 !"))
+            rebuildOpenMenu()
+        }
+    }
+
     private func loadCachedPayload(completion: (() -> Void)? = nil) {
         loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
             guard let self else { return }
-            if let cached {
-                self.payload = cached
-                self.apply(cached)
-            }
+            self.applyCachedPayload(cached)
             completion?()
         }
     }
@@ -727,7 +736,13 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     @objc private func manualRefresh() { refresh(manual: true) }
 
     private func refresh(manual: Bool, recover: Bool = false) {
-        guard gate.allowed else { SettingsWindowController.updateCodex(payload?.codexStatus); return }
+        guard gate.allowed else {
+            SettingsWindowController.updateCodex(payload?.codexStatus)
+            // 离线/暂停期间不发网络请求，但仍按当前时间与身份重新裁剪本地缓存，
+            // 让菜单栏和已展开菜单按窗口到期隐藏旧值。
+            loadCachedPayload()
+            return
+        }
         guard !isFetching else {
             pendingRefreshState.request(manual: manual, recover: recover)
             return
@@ -755,7 +770,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                     self.payload = result
                     self.apply(result)
                 } else {
+                    self.payload = nil
                     self.setContent(.error("额度 !"))
+                    self.rebuildOpenMenu()
                 }
             }
         }
@@ -896,7 +913,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     private func addSettingsItem(to menu: NSMenu) {
-        if menu.items.isEmpty || !menu.items.last!.isSeparatorItem { menu.addItem(.separator()) }
+        if !menu.items.isEmpty && !menu.items.last!.isSeparatorItem { menu.addItem(.separator()) }
         let usage = NSMenuItem(title: "用量面板", action: nil, keyEquivalent: "")
         let pages = NSMenu()
         pages.autoenablesItems = false
@@ -979,6 +996,24 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             enabled: payload.notificationsEnabled,
             scriptPath: scriptPath,
             planner: { [weak self] data in self?.worker.tryRequest(data, timeout: 8) })
+        rebuildOpenMenu()
+    }
+
+    private func configureMenu(_ menu: NSMenu, payload: Payload?) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        if let payload {
+            Self.populateMenu(menu, payload: payload, target: self)
+        }
+        addReleaseNotice(to: menu)
+        addSettingsItem(to: menu)
+    }
+
+    /// 菜单已展开期间，刷新或离线窗口到期后同步更新其内容。
+    private func rebuildOpenMenu() {
+        guard let menu = openMenu else { return }
+        configureMenu(menu, payload: payload)
+        menu.update()
     }
 
     private func setContent(_ content: QuotaBarContent) {
@@ -992,21 +1027,15 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         isMenuOpening = true
         loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
             guard let self else { return }
-            if let cached {
-                self.payload = cached
-                self.apply(cached)
-            }
-            guard let payload = self.payload else {
-                self.isMenuOpening = false
-                self.refresh()
-                return
-            }
-            let menu = Self.buildMenu(payload, target: self)
-            self.addReleaseNotice(to: menu)
-            self.addSettingsItem(to: menu)
+            self.applyCachedPayload(cached)
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            self.configureMenu(menu, payload: self.payload)
             self.statusItem.menu = menu
+            self.openMenu = menu
             if self.gate.allowed { self.refresh() }
             self.statusItem.button?.performClick(nil)
+            self.openMenu = nil
             self.statusItem.menu = nil
             self.isMenuOpening = false
         }
@@ -1015,6 +1044,11 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private static func buildMenu(_ payload: Payload, target: QuotaBarApp) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        populateMenu(menu, payload: payload, target: target)
+        return menu
+    }
+
+    private static func populateMenu(_ menu: NSMenu, payload: Payload, target: QuotaBarApp) {
         let defaultColor = NSColor(white: isDarkAppearance ? 0.96 : 0.04, alpha: 1)
 
         for entry in payload.menu {
@@ -1073,7 +1107,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             if entry.kind == "sub" { item.indentationLevel = 1 }
             menu.addItem(item)
         }
-        return menu
     }
 
     private static func releaseStatus(_ outcome: ReleaseCheckOutcome) -> String {
