@@ -62,12 +62,14 @@ private final class ReportWorker {
     }
 
     private var lastTimedOut = false
+    private var lastRequestSent = false
 
     /// 发送一行 JSON 并等待单行响应；超时或 shutdown() 时立即返回 nil。
     func request(_ jsonLine: Data, timeout: TimeInterval = 45) -> Data? {
         requestLock.lock()
         defer { requestLock.unlock() }
         lastTimedOut = false
+        lastRequestSent = false
         return performLocked(jsonLine, timeout: timeout)
     }
 
@@ -77,10 +79,19 @@ private final class ReportWorker {
         return lastTimedOut
     }
 
+    /// 上一次请求帧是否已经写出（写出后遇到 EOF/坏包/超时都不得重发）。
+    var didSendLastRequest: Bool {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        return lastRequestSent
+    }
+
     /// 非阻塞抢锁版本：若主刷新正在占用 worker，立即返回 nil 由调用方回退，避免队头阻塞。
     func tryRequest(_ jsonLine: Data, timeout: TimeInterval = 8) -> Data? {
         guard requestLock.try() else { return nil }
         defer { requestLock.unlock() }
+        lastTimedOut = false
+        lastRequestSent = false
         return performLocked(jsonLine, timeout: timeout)
     }
 
@@ -114,6 +125,7 @@ private final class ReportWorker {
         guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
             return nil
         }
+        lastRequestSent = true
         guard writeAll(fd: inH.fileDescriptor, data: frame) else {
             stopIOLocked()
             return nil
@@ -285,6 +297,159 @@ private struct Payload: Decodable {
     }
 }
 
+private func cachedPayloadForMenuBackground(worker: ReportWorker, scriptPath: String) -> Payload? {
+    let cmd = Data(#"{"cmd":"cached"}"#.utf8)
+    if let data = worker.tryRequest(cmd, timeout: 2),
+       let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+        return decoded
+    }
+    guard let out = ProcessRunner.run(executable: scriptPath, arguments: ["--json", "--cached"], timeout: 5),
+          out.status == 0 else { return nil }
+    return try? JSONDecoder().decode(Payload.self, from: out.data)
+}
+
+private func loadCachedPayloadForMenu(worker: ReportWorker, scriptPath: String,
+                                      completionQueue: DispatchQueue = .main,
+                                      completion: @escaping (Payload?) -> Void) {
+    DispatchQueue.global(qos: .utility).async {
+        let cached = cachedPayloadForMenuBackground(worker: worker, scriptPath: scriptPath)
+        completionQueue.async { completion(cached) }
+    }
+}
+
+private struct PendingRefreshState {
+    private(set) var pending = false
+    private(set) var manual = false
+    private(set) var check = false
+
+    mutating func request(manual: Bool, recover: Bool) {
+        pending = true
+        self.manual = self.manual || manual
+        check = check || recover
+    }
+
+    mutating func take() -> (manual: Bool, recover: Bool)? {
+        guard pending else { return nil }
+        let next = (manual, check)
+        pending = false
+        manual = false
+        check = false
+        return next
+    }
+}
+
+private final class RefreshRunner {
+    private let worker: ReportWorker
+    private let script: String
+    private let requestTimeout: TimeInterval
+    private let cacheTimeout: TimeInterval
+    private let fetchProcessLock = NSLock()
+    private var activeFetchProcess: Process?
+    private var isTerminating = false
+
+    init(worker: ReportWorker, scriptPath: String, requestTimeout: TimeInterval = 45, cacheTimeout: TimeInterval = 8) {
+        self.worker = worker
+        self.script = scriptPath
+        self.requestTimeout = requestTimeout
+        self.cacheTimeout = cacheTimeout
+    }
+
+    var isIdle: Bool {
+        fetchProcessLock.lock()
+        defer { fetchProcessLock.unlock() }
+        return activeFetchProcess == nil
+    }
+
+    func run(manual: Bool, path: String, recover: Bool) -> Payload? {
+        guard let cmd = try? JSONSerialization.data(withJSONObject: [
+            "cmd": "refresh", "manual": manual, "codexPermit": path, "recoverCodex": recover
+        ]) else { return nil }
+        let response = worker.request(cmd, timeout: requestTimeout)
+        if let data = response, let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+            return decoded
+        }
+        if worker.isTerminated { return nil }
+        if worker.didSendLastRequest || worker.didTimeOut {
+            // 请求已经写出：EOF、坏包、超时或快源失败后的慢源挂起都只读缓存，绝不重发刷新。
+            return cachedOnly()
+        }
+        return runSingleShot(manual: manual, path: path)
+    }
+
+    private func cachedOnly() -> Payload? {
+        if worker.isTerminated { return nil }
+        if !worker.didTimeOut {
+            let cmd = Data(#"{"cmd":"cached"}"#.utf8)
+            if let data = worker.request(cmd, timeout: cacheTimeout),
+               let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+                return decoded
+            }
+        }
+        guard let out = ProcessRunner.run(executable: script, arguments: ["--json", "--cached"], timeout: cacheTimeout),
+              out.status == 0 else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: out.data)
+    }
+
+    private func runSingleShot(manual: Bool, path: String) -> Payload? {
+        if !path.isEmpty, !FileManager.default.fileExists(atPath: path) { return nil }
+        fetchProcessLock.lock()
+        if isTerminating {
+            fetchProcessLock.unlock()
+            return nil
+        }
+        fetchProcessLock.unlock()
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: script)
+        var args = ["--json"]
+        if manual { args.append("--manual") }
+        if !path.isEmpty { args.append(contentsOf: ["--permit", path]) }
+        process.arguments = args
+        process.standardInput = FileHandle.nullDevice
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = FileHandle.nullDevice
+
+        fetchProcessLock.lock()
+        if isTerminating {
+            fetchProcessLock.unlock()
+            return nil
+        }
+        do { try process.run() } catch {
+            fetchProcessLock.unlock()
+            try? out.fileHandleForReading.close()
+            try? out.fileHandleForWriting.close()
+            return nil
+        }
+        activeFetchProcess = process
+        fetchProcessLock.unlock()
+        defer {
+            fetchProcessLock.lock()
+            if activeFetchProcess === process { activeFetchProcess = nil }
+            fetchProcessLock.unlock()
+            if process.isRunning { process.terminate() }
+            try? out.fileHandleForReading.close()
+            try? out.fileHandleForWriting.close()
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        fetchProcessLock.lock()
+        let terminatedDuringRun = isTerminating
+        fetchProcessLock.unlock()
+        guard !terminatedDuringRun, process.terminationStatus == 0 else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: data)
+    }
+
+    func terminate() {
+        fetchProcessLock.lock()
+        isTerminating = true
+        let proc = activeFetchProcess
+        activeFetchProcess = nil
+        fetchProcessLock.unlock()
+        if let proc, proc.isRunning { proc.terminate() }
+    }
+}
+
 // MARK: - 颜色、字体与菜单行自绘视图
 
 private var isDarkAppearance: Bool {
@@ -397,16 +562,15 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var releaseTimer: Timer?
     private var payload: Payload?
+    private var agyVerified: Bool?
     private var isFetching = false
-    private let fetchProcessLock = NSLock()
-    private var activeFetchProcess: Process?
-    private var isTerminating = false
+    private lazy var refreshRunner = RefreshRunner(worker: worker, scriptPath: scriptPath)
     private var gate = SessionGate()
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "dev.sanjings.wane.network")
     private var permit: URL?
-    private var pendingRefresh = false
-    private var pendingCheck = false
+    private var pendingRefreshState = PendingRefreshState()
+    private var isMenuOpening = false
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
     private var isInstallingUpdate = false
@@ -487,38 +651,16 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if gate.allowed { refresh() } else { revoke() }
     }
 
-    /// 启动/打开菜单时先展示有效的同身份本地缓存，不等待任何网络刷新。
-    private func runCachedScript() -> Payload? {
-        let cmd = Data(#"{"cmd":"cached"}"#.utf8)
-        if let data = worker.request(cmd, timeout: 8),
-           let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
-            return decoded
-        }
-        if worker.isTerminated || worker.didTimeOut { return nil }
-        guard let out = ProcessRunner.run(executable: scriptPath, arguments: ["--json", "--cached"], timeout: 8),
-              out.status == 0 else { return nil }
-        return try? JSONDecoder().decode(Payload.self, from: out.data)
-    }
-
+    /// 启动/打开菜单时在后台读取按窗口与身份裁剪后的本地缓存，绝不阻塞主线程。
     private func loadCachedPayload(completion: (() -> Void)? = nil) {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
             guard let self else { return }
-            let cached = self.runCachedScript()
-            DispatchQueue.main.async {
-                if let cached {
-                    self.payload = cached
-                    self.apply(cached)
-                }
-                completion?()
+            if let cached {
+                self.payload = cached
+                self.apply(cached)
             }
+            completion?()
         }
-    }
-
-    private func cachedPayloadForMenu() -> Payload? {
-        let cmd = Data(#"{"cmd":"cached"}"#.utf8)
-        guard let data = worker.tryRequest(cmd, timeout: 5),
-              let decoded = try? JSONDecoder().decode(Payload.self, from: data) else { return nil }
-        return decoded
     }
 
     @objc private func screenLocked() { gate.locked = true; revoke() }
@@ -539,8 +681,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private func refresh(manual: Bool, recover: Bool = false) {
         guard gate.allowed else { SettingsWindowController.updateCodex(payload?.codexStatus); return }
         guard !isFetching else {
-            pendingRefresh = true
-            pendingCheck = pendingCheck || recover
+            pendingRefreshState.request(manual: manual, recover: recover)
             return
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -549,18 +690,17 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         isFetching = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let result = self.runScript(manual: manual, path: path, recover: recover)
+            let result = self.refreshRunner.run(manual: manual, path: path, recover: recover)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.revoke()
                 self.isFetching = false
-                if !self.pendingCheck { SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus) }
+                if !self.pendingRefreshState.check {
+                    SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus)
+                }
                 defer {
-                    if self.pendingRefresh {
-                        let check = self.pendingCheck
-                        self.pendingRefresh = false
-                        self.pendingCheck = false
-                        self.refresh(manual: false, recover: check)
+                    if let next = self.pendingRefreshState.take() {
+                        self.refresh(manual: next.manual, recover: next.recover)
                     }
                 }
                 if let result {
@@ -573,58 +713,11 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runScript(manual: Bool, path: String, recover: Bool) -> Payload? {
-        guard let cmd = try? JSONSerialization.data(withJSONObject: [
-            "cmd": "refresh", "manual": manual, "codexPermit": path, "recoverCodex": recover
-        ]) else { return nil }
-        if let data = worker.request(cmd, timeout: 45),
-           let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
-            return decoded
-        }
-        if worker.isTerminated || worker.didTimeOut { return nil }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: scriptPath)
-        var args = ["--json"]
-        if manual { args.append("--manual") }
-        if !path.isEmpty { args.append(contentsOf: ["--permit", path]) }
-        process.arguments = args
-        process.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
-
-        fetchProcessLock.lock()
-        if isTerminating {
-            fetchProcessLock.unlock()
-            return nil
-        }
-        do { try process.run() } catch {
-            fetchProcessLock.unlock()
-            return nil
-        }
-        activeFetchProcess = process
-        fetchProcessLock.unlock()
-        defer {
-            fetchProcessLock.lock()
-            if activeFetchProcess === process { activeFetchProcess = nil }
-            fetchProcessLock.unlock()
-        }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        return try? JSONDecoder().decode(Payload.self, from: data)
-    }
-
     func applicationWillTerminate(_ notification: Notification) {
         revoke()
         pathMonitor.cancel()
-        fetchProcessLock.lock()
-        isTerminating = true
-        let proc = activeFetchProcess
-        activeFetchProcess = nil
-        fetchProcessLock.unlock()
+        refreshRunner.terminate()
         worker.shutdown()
-        if let proc, proc.isRunning { proc.terminate() }
     }
 
     // MARK: 版本检查与更新
@@ -813,9 +906,15 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 environmentStatus: { [weak self] source in
                     switch source {
                     case .codex: return self?.payload?.codexStatus == "正常" ? .configured : .missing
-                    case .agy: return OnboardingGuide.Environment.configured(source) ? .configured : .missing
+                    case .agy:
+                        if let verified = self?.agyVerified { return verified ? .configured : .invalid }
+                        return OnboardingGuide.Environment.configured(source) ? .configured : .missing
                     default: return .missing
                     }
+                },
+                onVerifyAgy: { [weak self] done in
+                    guard let self else { done(false); return }
+                    self.verifyAgy(completion: done)
                 },
                 onQuit: { NSApp.terminate(nil) },
                 isInstallingUpdate: { [weak self] in self?.isInstallingUpdate ?? false },
@@ -840,18 +939,28 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleClick() {
-        if let cached = cachedPayloadForMenu() {
-            payload = cached
-            apply(cached)
+        guard !isMenuOpening else { return }
+        isMenuOpening = true
+        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
+            guard let self else { return }
+            if let cached {
+                self.payload = cached
+                self.apply(cached)
+            }
+            guard let payload = self.payload else {
+                self.isMenuOpening = false
+                self.refresh()
+                return
+            }
+            let menu = Self.buildMenu(payload, target: self)
+            self.addReleaseNotice(to: menu)
+            self.addSettingsItem(to: menu)
+            self.statusItem.menu = menu
+            if self.gate.allowed { self.refresh() }
+            self.statusItem.button?.performClick(nil)
+            self.statusItem.menu = nil
+            self.isMenuOpening = false
         }
-        guard let payload else { refresh(); return }
-        let menu = Self.buildMenu(payload, target: self)
-        addReleaseNotice(to: menu)
-        addSettingsItem(to: menu)
-        statusItem.menu = menu
-        if gate.allowed { refresh() }
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
     }
 
     private static func buildMenu(_ payload: Payload, target: QuotaBarApp) -> NSMenu {
@@ -1026,7 +1135,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
         if spec.kind == .commandcode { enableCommandCodeDetail() }
         showMessage("配置成功", result.summary ?? "已保存。")
-        refresh(manual: true)
+        // 验证成功已写入同身份有效缓存，随后自动刷新只补到期项。
+        refresh()
         return true
     }
 
@@ -1047,12 +1157,51 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let text = NSPasteboard.general.string(forType: .string) { tokenField?.stringValue = text }
     }
 
-    /// 设置页交互式校验独立于后台刷新 worker，避免与 30s 慢刷新争用同一串行通道冻住 UI。
+    /// 设置页交互式校验独立于后台刷新 worker，避免与慢刷新争用同一串行通道冻住 UI。
     private func verify(_ secret: String, spec: CredentialSpec) -> VerifyResult? {
-        guard let out = ProcessRunner.run(executable: scriptPath, arguments: [spec.verifyFlag], stdin: Data(secret.utf8), timeout: 20) else {
+        guard gate.allowed else {
+            return VerifyResult(ok: false, error: "已暂停：锁屏、睡眠或离线期间不验证", summary: nil)
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            return VerifyResult(ok: false, error: "无法创建验证许可", summary: nil)
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let out = ProcessRunner.run(executable: scriptPath,
+                                          arguments: [spec.verifyFlag, "--permit", url.path],
+                                          stdin: Data(secret.utf8), timeout: 20) else {
             return nil
         }
         return try? JSONDecoder().decode(VerifyResult.self, from: out.data)
+    }
+
+    /// Antigravity 的真实重新验证：必须实际跑通 usage 查询，仅发现本机装有 agy 不算成功。
+    private func verifyAgy(completion: @escaping (Bool) -> Void) {
+        guard gate.allowed else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        let permitPath = url.path
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let out = ProcessRunner.run(executable: scriptPath,
+                                        arguments: ["--verify-agy", "--permit", permitPath], timeout: 20)
+            try? FileManager.default.removeItem(at: url)
+            var ok = false
+            if let out, let result = try? JSONDecoder().decode(VerifyResult.self, from: out.data) {
+                ok = result.ok
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.agyVerified = ok
+                completion(ok)
+                if ok { self.refresh() }
+            }
+        }
     }
 
     /// 与 Python normalize_token / normalize_claude_session 严格一致（修复 CE2：去引号 & 反向匹配 sessionKey=）。
@@ -1164,6 +1313,7 @@ do {
     let request = Data(#"{"cmd":"refresh","codexPermit":"test","recoverCodex":true}"#.utf8)
     let eofResponse = eofWorker.request(request, timeout: 3)
     precondition(eofResponse == nil, "EOF must not resend")
+    precondition(eofWorker.didSendLastRequest, "EOF request should be marked sent")
     let eofCalls = ((try? String(contentsOfFile: eofLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").count
     precondition(eofCalls == 1, "EOF resent request: \(eofCalls)")
@@ -1209,7 +1359,240 @@ do {
     precondition(r3 == nil, "crashing worker should return nil without SIGPIPE death")
     w3.shutdown()
 
-    print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs)", shutElapsed, reqElapsed, tryElapsed, e2))
+    func waitUntilGone(_ pid: Int32, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+
+    func waitForFile(_ path: String, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: path) { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    // 4. PendingRefreshState 忙时合并多次请求但保留手动意图，并且只补一次。
+    var pending = PendingRefreshState()
+    if pending.take() != nil { preconditionFailure("empty pending state should return nil") }
+    pending.request(manual: false, recover: false)
+    pending.request(manual: true, recover: false)
+    pending.request(manual: true, recover: true)
+    if let next = pending.take() {
+        precondition(next.manual && next.recover, "pending manual/recover intent lost")
+    } else {
+        preconditionFailure("pending refresh missing")
+    }
+    if pending.take() != nil { preconditionFailure("pending refresh must be consumed once") }
+
+    // 5. 坏包后只读缓存，不重发 refresh 帧。
+    let malformedLog = dir.appendingPathComponent("malformed.log").path
+    let malformedScript = try writeScript("malformed.sh", """
+    #!/bin/sh
+    while read line; do
+      echo "$line" >> "\(malformedLog)"
+      case "$line" in
+        *'"cmd":"cached"'*) printf '%s\\n' '{"stale":false,"columns":[{"label":"WorkerCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+        *) printf '%s\\n' 'not-json' ;;
+      esac
+    done
+    """)
+    let malformedSingleLog = dir.appendingPathComponent("malformed-single.log").path
+    let malformedSingle = try writeScript("malformed-single.sh", """
+    #!/bin/sh
+    echo "$*" >> "\(malformedSingleLog)"
+    printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleRefresh","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    let malformedWorker = ReportWorker(scriptPath: malformedScript)
+    let malformedRunner = RefreshRunner(worker: malformedWorker, scriptPath: malformedSingle,
+                                        requestTimeout: 3, cacheTimeout: 2)
+    let malformedResult = malformedRunner.run(manual: false, path: "", recover: false)
+    precondition(malformedResult?.columns.first?.label == "WorkerCached",
+                 "bad packet should fall back to cached worker payload")
+    let malformedLines = ((try? String(contentsOfFile: malformedLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    precondition(malformedLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
+                 "refresh frame resent after bad packet: \(malformedLines)")
+    precondition(malformedLines.filter { $0.contains("\"cmd\":\"cached\"") }.count == 1,
+                 "cached frame missing: \(malformedLines)")
+    malformedWorker.shutdown()
+
+    // 6. EOF 后只读单次缓存，不重发 refresh。
+    let eofRunnerLog = dir.appendingPathComponent("eof-runner.log").path
+    let eofRunnerScript = try writeScript("eof-runner.sh", """
+    #!/bin/sh
+    read line
+    echo "$line" >> "\(eofRunnerLog)"
+    exit 1
+    """)
+    let eofSingleLog = dir.appendingPathComponent("eof-single.log").path
+    let eofSingleScript = try writeScript("eof-single.sh", """
+    #!/bin/sh
+    echo "$*" >> "\(eofSingleLog)"
+    case "$*" in
+      *--cached*) printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+      *) printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleRefresh","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+    esac
+    """)
+    let eofRunWorker = ReportWorker(scriptPath: eofRunnerScript)
+    let eofRunner = RefreshRunner(worker: eofRunWorker, scriptPath: eofSingleScript,
+                                  requestTimeout: 3, cacheTimeout: 2)
+    let eofRunResult = eofRunner.run(manual: false, path: "", recover: false)
+    precondition(eofRunResult?.columns.first?.label == "SingleCached",
+                 "EOF runner should return cached payload only")
+    let eofRunnerLines = ((try? String(contentsOfFile: eofRunnerLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    precondition(eofRunnerLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
+                 "EOF resend refresh: \(eofRunnerLines)")
+    let eofSingleArgs = ((try? String(contentsOfFile: eofSingleLog, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    precondition(eofSingleArgs.contains("--cached") && !eofSingleArgs.contains("--manual"),
+                 "EOF fallback did not request cache-only: \(eofSingleArgs)")
+    eofRunWorker.shutdown()
+
+    // 7. 快源 429 后慢源挂起超时：不重发 refresh，仅读缓存并清理 worker 进程。
+    let hangLog = dir.appendingPathComponent("hang.log").path
+    let hangFast = dir.appendingPathComponent("hang-429").path
+    let hangPid = dir.appendingPathComponent("hang.pid").path
+    let hangScript = try writeScript("hang.sh", """
+    #!/bin/sh
+    echo $$ > "\(hangPid)"
+    read line
+    echo "$line" >> "\(hangLog)"
+    echo "429" > "\(hangFast)"
+    exec /bin/sleep 2
+    """)
+    let hangSingle = try writeScript("hang-single.sh", """
+    #!/bin/sh
+    printf '%s\\n' '{"stale":false,"columns":[{"label":"CachedAfterTimeout","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    let hangWorker = ReportWorker(scriptPath: hangScript)
+    let hangRunner = RefreshRunner(worker: hangWorker, scriptPath: hangSingle,
+                                   requestTimeout: 0.8, cacheTimeout: 2)
+    let hangResult = hangRunner.run(manual: false, path: "", recover: false)
+    precondition(hangResult?.columns.first?.label == "CachedAfterTimeout")
+    precondition(FileManager.default.fileExists(atPath: hangFast))
+    let hangLines = ((try? String(contentsOfFile: hangLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    precondition(hangLines == 1, "slow-source timeout resent refresh: \(hangLines)")
+    precondition(hangRunner.isIdle)
+    if let pidText = try? String(contentsOfFile: hangPid, encoding: .utf8),
+       let pid = Int32(pidText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        precondition(waitUntilGone(pid, timeout: 2), "hung worker pid \(pid) survived cleanup")
+    } else {
+        preconditionFailure("hung worker pid file missing")
+    }
+    hangWorker.shutdown()
+
+    // 8. runScript 完整回退路径：worker 无法启动时走单次脚本，并清理进程状态。
+    let missingWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-worker.sh").path)
+    let fallbackLog = dir.appendingPathComponent("fallback.log").path
+    let fallbackPid = dir.appendingPathComponent("fallback.pid").path
+    let fallbackScript = try writeScript("fallback.sh", """
+    #!/bin/sh
+    echo $$ > "\(fallbackPid)"
+    echo "$*" >> "\(fallbackLog)"
+    printf '%s\\n' '{"stale":false,"columns":[{"label":"FallbackSingle","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    let fallbackRunner = RefreshRunner(worker: missingWorker, scriptPath: fallbackScript,
+                                       requestTimeout: 1, cacheTimeout: 1)
+    let fallbackPermit = dir.appendingPathComponent("fallback.permit").path
+    precondition(FileManager.default.createFile(atPath: fallbackPermit, contents: nil))
+    let fallbackResult = fallbackRunner.run(manual: true, path: fallbackPermit, recover: false)
+    precondition(fallbackResult?.columns.first?.label == "FallbackSingle")
+    precondition(fallbackRunner.isIdle, "fallback left active process state")
+    let fallbackArgs = ((try? String(contentsOfFile: fallbackLog, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    precondition(fallbackArgs.contains("--json") && fallbackArgs.contains("--manual")
+                 && fallbackArgs.contains("--permit") && fallbackArgs.contains(fallbackPermit),
+                 "single-shot fallback args wrong: \(fallbackArgs)")
+    let missingPermitResult = fallbackRunner.run(manual: false, path: dir.appendingPathComponent("missing.permit").path, recover: false)
+    precondition(missingPermitResult == nil, "single-shot must recheck permit before spawning")
+    let fallbackArgsAfter = ((try? String(contentsOfFile: fallbackLog, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    precondition(fallbackArgsAfter == fallbackArgs, "missing permit still spawned single-shot")
+    if let pidText = try? String(contentsOfFile: fallbackPid, encoding: .utf8),
+       let pid = Int32(pidText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        precondition(waitUntilGone(pid, timeout: 1), "single-shot process \(pid) not cleaned up")
+    }
+    missingWorker.shutdown()
+
+    // 9. 单次脚本运行中终止：不遗留进程和 active 状态。
+    let stopPid = dir.appendingPathComponent("stop.pid").path
+    let stopScript = try writeScript("stop.sh", """
+    #!/bin/sh
+    echo $$ > "\(stopPid)"
+    exec /bin/sleep 5
+    """)
+    let stopWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-stop-worker.sh").path)
+    let stopRunner = RefreshRunner(worker: stopWorker, scriptPath: stopScript,
+                                   requestTimeout: 1, cacheTimeout: 1)
+    let stopSem = DispatchSemaphore(value: 0)
+    var stopResult: Payload? = nil
+    DispatchQueue.global().async {
+        stopResult = stopRunner.run(manual: false, path: "", recover: false)
+        stopSem.signal()
+    }
+    precondition(waitForFile(stopPid, timeout: 2), "single-shot did not start")
+    let stopPidValue = Int32(((try? String(contentsOfFile: stopPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    stopRunner.terminate()
+    _ = stopSem.wait(timeout: .now() + 3)
+    precondition(stopResult == nil, "terminated single-shot should return nil")
+    precondition(stopRunner.isIdle, "terminated runner kept active process state")
+    if stopPidValue > 0 {
+        precondition(waitUntilGone(stopPidValue, timeout: 2), "single-shot pid \(stopPidValue) survived terminate")
+    }
+    stopWorker.shutdown()
+
+    // 10. 异步缓存读取不阻塞调用线程；worker 忙时回退单次缓存读。
+    let cacheScript = try writeScript("cache.sh", """
+    #!/bin/sh
+    if [ "$1" = "--worker" ]; then
+      while read line; do
+        case "$line" in
+          *'"cmd":"slow"'*) exec /bin/sleep 1 ;;
+          *'"cmd":"cached"'*) printf '%s\\n' '{"stale":false,"columns":[{"label":"WorkerCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+        esac
+      done
+    else
+      printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    fi
+    """)
+    let cacheWorker = ReportWorker(scriptPath: cacheScript)
+    let busyDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = cacheWorker.request(Data(#"{"cmd":"slow"}"#.utf8), timeout: 5)
+        busyDone.signal()
+    }
+    Thread.sleep(forTimeInterval: 0.15)
+    let completionQueue = DispatchQueue(label: "wane.cache.selftest")
+    let cacheDone = DispatchSemaphore(value: 0)
+    var cachePayload: Payload? = nil
+    let loadStart = Date()
+    loadCachedPayloadForMenu(worker: cacheWorker, scriptPath: cacheScript,
+                             completionQueue: completionQueue) { payload in
+        cachePayload = payload
+        cacheDone.signal()
+    }
+    let callElapsed = Date().timeIntervalSince(loadStart)
+    precondition(callElapsed < 0.1, "cache load blocked caller: \(callElapsed)s")
+    let waited = cacheDone.wait(timeout: .now() + 2)
+    let cacheElapsed = Date().timeIntervalSince(loadStart)
+    precondition(waited == .success, "cache completion timed out")
+    precondition(cachePayload?.columns.first?.label == "SingleCached",
+                 "busy worker menu cache should fall back to cache-only single-shot")
+    precondition(cacheElapsed < 0.8, "busy menu cache waited for slow worker: \(cacheElapsed)s")
+    cacheWorker.shutdown()
+    _ = busyDone.wait(timeout: .now() + 3)
+
+    print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs, cache_load=%.3fs)",
+                 shutElapsed, reqElapsed, tryElapsed, e2, cacheElapsed))
 } catch {
     fputs("worker self-test failed: \(error)\n", stderr)
     exit(1)
