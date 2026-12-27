@@ -1399,6 +1399,45 @@ extension QuotaBarApp {
 }
 #endif
 
+#if WORKER_SELFTEST
+fileprivate extension QuotaBarApp {
+    static func selfTestDecodePayload(_ json: String) -> Payload? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: data)
+    }
+
+    func selfTestSetup() {
+        _ = NSApplication.shared
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.addSubview(barView)
+    }
+
+    var selfTestPayloadValue: Payload? { payload }
+    var selfTestBarContent: QuotaBarContent { barView.content }
+
+    func selfTestOpenMenu(with payload: Payload) -> NSMenu {
+        self.payload = payload
+        let menu = NSMenu()
+        configureMenu(menu, payload: payload)
+        statusItem.menu = menu
+        openMenu = menu
+        return menu
+    }
+
+    func selfTestOpenMenuValue() -> NSMenu? { openMenu }
+    func selfTestApplyCached(_ cached: Payload?) { applyCachedPayload(cached) }
+
+    static func selfTestMenuTexts(_ menu: NSMenu) -> String {
+        menu.items.map { item in
+            let attributed = item.attributedTitle?.string ?? ""
+            return attributed.isEmpty ? item.title : attributed
+        }.joined(separator: "\n")
+    }
+
+    func selfTestShutdown() { worker.shutdown() }
+}
+#endif
+
 // MARK: - 入口
 
 #if PREVIEW
@@ -1733,6 +1772,144 @@ do {
     precondition(cacheElapsed < 0.8, "busy menu cache waited for slow worker: \(cacheElapsed)s")
     cacheWorker.shutdown()
     _ = busyDone.wait(timeout: .now() + 3)
+
+    // 11. Swift 外层超时先触发：回收整个进程组（含忽略 SIGTERM 的子孙进程）。
+    precondition(refreshVerifyBudget >= 5 + 30 + 5, "verify outer budget must cover agy probe+usage")
+    let groupChildPid = dir.appendingPathComponent("group-child.pid").path
+    let groupScript = try writeScript("group-parent.sh", """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\(groupChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    /bin/sleep 30
+    """)
+    let outerStart = Date()
+    let outerResult = ProcessRunner.run(executable: groupScript, arguments: [], timeout: 0.8)
+    let outerElapsed = Date().timeIntervalSince(outerStart)
+    precondition(outerResult == nil, "outer timeout should return nil")
+    precondition(outerElapsed < 2.5, "outer timeout took too long: \(outerElapsed)s")
+    precondition(waitForFile(groupChildPid, timeout: 1), "descendant pid file missing")
+    let groupChildValue = Int32(((try? String(contentsOfFile: groupChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(groupChildValue > 0)
+    precondition(waitUntilGone(groupChildValue, timeout: 2),
+                 "descendant pid \(groupChildValue) survived outer timeout")
+
+    // 12. 父进程先退出时，同组子孙进程也会被清理。
+    let exitChildPid = dir.appendingPathComponent("exit-child.pid").path
+    let exitGroupScript = try writeScript("group-exit-parent.sh", """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\(exitChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    while [ ! -s "\(exitChildPid)" ]; do /bin/sleep 0.01; done
+    echo parent-done
+    exit 0
+    """)
+    let exitRun = ProcessRunner.run(executable: exitGroupScript, arguments: [], timeout: 5)
+    precondition(exitRun?.status == 0, "parent exit should preserve status")
+    precondition(String(data: exitRun?.data ?? Data(), encoding: .utf8)?.contains("parent-done") == true)
+    let exitChildValue = Int32(((try? String(contentsOfFile: exitChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(exitChildValue > 0)
+    precondition(waitUntilGone(exitChildValue, timeout: 2),
+                 "descendant pid \(exitChildValue) survived parent exit")
+
+    // 13. 验证取消（外部撤销许可）回收整个进程组，并丢弃迟到结果。
+    let verifyChildPid = dir.appendingPathComponent("verify-child.pid").path
+    let verifyScript = try writeScript("verify-group.sh", """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\(verifyChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    /bin/sleep 30
+    """)
+    let session = try VerificationSession()
+    precondition(FileManager.default.fileExists(atPath: session.permitURL.path))
+    guard let verifyHandle = ProcessRunner.launch(executable: verifyScript, arguments: []) else {
+        preconditionFailure("verification handle launch failed")
+    }
+    precondition(session.register(verifyHandle), "verification session rejected fresh handle")
+    let verifySem = DispatchSemaphore(value: 0)
+    var verifyOutput: ProcessRunner.Output? = nil
+    DispatchQueue.global().async {
+        verifyOutput = verifyHandle.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+        verifySem.signal()
+    }
+    precondition(waitForFile(verifyChildPid, timeout: 2), "verification child did not start")
+    let verifyChildValue = Int32(((try? String(contentsOfFile: verifyChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    session.cancel()
+    let verifyWasCancelled = session.finish()
+    _ = verifySem.wait(timeout: .now() + 3)
+    precondition(verifyWasCancelled, "verification session did not mark cancellation")
+    precondition(verifyOutput == nil, "cancelled verification kept late output")
+    precondition(!FileManager.default.fileExists(atPath: session.permitURL.path),
+                 "cancelled verification kept permit file")
+    precondition(waitUntilGone(verifyChildValue, timeout: 2),
+                 "verification descendant pid \(verifyChildValue) survived cancel")
+
+    // 14. 单次刷新取消时清理父进程与忽略 SIGTERM 的子孙进程。
+    let runnerParentPid = dir.appendingPathComponent("runner-parent.pid").path
+    let runnerChildPid = dir.appendingPathComponent("runner-child.pid").path
+    let runnerGroupScript = try writeScript("runner-group.sh", """
+    #!/bin/sh
+    echo $$ > "\(runnerParentPid)"
+    /bin/sh -c 'echo $$ > "\(runnerChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    wait
+    """)
+    let runnerGroupWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-group-worker.sh").path)
+    let runnerGroup = RefreshRunner(worker: runnerGroupWorker, scriptPath: runnerGroupScript,
+                                    requestTimeout: 1, cacheTimeout: 1)
+    let runnerSem = DispatchSemaphore(value: 0)
+    var runnerGroupResult: Payload? = nil
+    DispatchQueue.global().async {
+        runnerGroupResult = runnerGroup.run(manual: false, path: "", recover: false)
+        runnerSem.signal()
+    }
+    precondition(waitForFile(runnerParentPid, timeout: 2), "runner group parent did not start")
+    precondition(waitForFile(runnerChildPid, timeout: 2), "runner group child did not start")
+    let runnerParentValue = Int32(((try? String(contentsOfFile: runnerParentPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    let runnerChildValue = Int32(((try? String(contentsOfFile: runnerChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    runnerGroup.terminate()
+    _ = runnerSem.wait(timeout: .now() + 3)
+    precondition(runnerGroupResult == nil, "cancelled single-shot should return nil")
+    precondition(runnerGroup.isIdle, "cancelled single-shot kept active state")
+    if runnerParentValue > 0 {
+        precondition(waitUntilGone(runnerParentValue, timeout: 2),
+                     "single-shot parent pid \(runnerParentValue) survived terminate")
+    }
+    if runnerChildValue > 0 {
+        precondition(waitUntilGone(runnerChildValue, timeout: 2),
+                     "single-shot descendant pid \(runnerChildValue) survived terminate")
+    }
+    runnerGroupWorker.shutdown()
+
+    // 15. 离线/隐藏数字：缓存双失败不复用旧 payload；已展开菜单重建后保留设置入口。
+    let oldMenuPayload = QuotaBarApp.selfTestDecodePayload(
+        #"{"stale":false,"columns":[{"label":"DeepSeek","value":"¥88.60"},{"label":"Cursor","value":"12%"}],"menu":[{"kind":"item","title":"DeepSeek ¥88.60"},{"kind":"item","title":"Cursor 12%"}],"alerts":[],"notificationsEnabled":false}"#)!
+    let prunedMenuPayload = QuotaBarApp.selfTestDecodePayload(
+        #"{"stale":false,"columns":[{"label":"DeepSeek","value":"¥12.00"}],"menu":[{"kind":"item","title":"DeepSeek ¥12.00"}],"alerts":[],"notificationsEnabled":false}"#)!
+    let menuApp = QuotaBarApp()
+    menuApp.selfTestSetup()
+    let openMenu = menuApp.selfTestOpenMenu(with: oldMenuPayload)
+    let beforeMenuText = QuotaBarApp.selfTestMenuTexts(openMenu)
+    precondition(beforeMenuText.contains("Cursor 12%") && beforeMenuText.contains("设置 Settings"),
+                 "initial open menu missing values or settings entry: \(beforeMenuText)")
+    menuApp.selfTestApplyCached(prunedMenuPayload)
+    let prunedMenuText = QuotaBarApp.selfTestMenuTexts(openMenu)
+    precondition(prunedMenuText.contains("DeepSeek ¥12.00"), "open menu not refreshed after window expiry")
+    precondition(!prunedMenuText.contains("Cursor 12%"), "expired value remained in open menu")
+    precondition(prunedMenuText.contains("设置 Settings"), "settings entry lost after window expiry")
+    menuApp.selfTestApplyCached(nil)
+    precondition(menuApp.selfTestPayloadValue == nil, "cache dual failure reused old payload")
+    if case .error = menuApp.selfTestBarContent {
+        // expected hidden-number error state
+    } else {
+        preconditionFailure("cache dual failure did not hide numbers")
+    }
+    let hiddenMenu = menuApp.selfTestOpenMenuValue() ?? openMenu
+    let hiddenMenuText = QuotaBarApp.selfTestMenuTexts(hiddenMenu)
+    precondition(hiddenMenuText.contains("设置 Settings"), "settings entry missing after hiding numbers")
+    precondition(!hiddenMenuText.contains("DeepSeek ¥12.00") && !hiddenMenuText.contains("Cursor 12%"),
+                 "old values reused after cache dual failure: \(hiddenMenuText)")
+    menuApp.selfTestShutdown()
 
     print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs, cache_load=%.3fs)",
                  shutElapsed, reqElapsed, tryElapsed, e2, cacheElapsed))
