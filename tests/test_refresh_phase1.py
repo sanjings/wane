@@ -1272,7 +1272,41 @@ class VerifyChainTest(Phase1Base):
         # 旧身份 429 等待仍保持；新候选换不同身份（已过全局冷却）仍受自己的失败等待约束。
         self.assertIn("backoff", report.load_state()["guardrails"]["deepseek"])
 
-    def test_verify_candidate_401_403_wait_stays_off_old_identity(self):
+    def test_verify_first_config_403_recovers_on_explicit_reverify(self):
+        # 首配 DeepSeek 403 后，同一候选在明确重验时应可恢复；10 秒冷却与旧身份隔离保留。
+        self.reset_state({"deepseek": {"enabled": True}})
+        self.secrets.pop("deepseek-api-key", None)
+        self.http_fail["deepseek"] = report.HttpStatusError(403, "HTTP 403")
+        self.set_now(0)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        state = report.load_state()
+        self.assertNotIn("deepseek", state)
+        slot = state["verifyGuards"]["deepseek:%s" % report.cred_id("sk-ds-first")]
+        self.assertEqual(slot["circuit"]["status"], 403)
+        self.assertEqual(state["manualTs"], self.now)
+
+        # 全局 10 秒冷却内仍拦截，不发请求。
+        self.restart_ctx()
+        self.set_now(5)
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertTrue(res.get("throttled"))
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+        # 冷却过后，明确重验不再被候选自身的 403 熔断拦截，成功即恢复并清掉候选槽。
+        self.http_fail.pop("deepseek")
+        self.set_now(11)
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 2)
+        state = report.load_state()
+        self.assertNotIn("verifyGuards", state)
+        self.assertEqual(state["deepseek"]["credId"], report.cred_id("sk-ds-first"))
+        self.assertEqual(state["manualTs"], self.now)
+
+    def test_verify_candidate_401_403_reverify_recovers_while_isolating_old_identity(self):
         self.set_now(0)
         self.refresh()
         old_state = report.load_state()
@@ -1289,16 +1323,28 @@ class VerifyChainTest(Phase1Base):
         slot = state["verifyGuards"]["deepseek:%s" % report.cred_id("sk-ds-forbidden")]
         self.assertEqual(slot["circuit"]["status"], 403)
         self.assertEqual(slot["circuit"]["credId"], report.cred_id("sk-ds-forbidden"))
-        # 同一候选 10 秒后仍被持久暂停拦截，不发请求。
-        self.set_now(311)
-        res = self.verify("deepseek", "sk-ds-forbidden")
-        self.assertFalse(res["ok"])
-        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
         # 旧身份有效缓存与身份保护不变。
         cached = report.cached_payload(self.ctx, now=self.now)
         self.assertIn("88.60", json.dumps(cached, ensure_ascii=False))
         self.assertEqual(cached["credentials"]["deepseek"]["status"], "configured")
         self.assertEqual(old_cid, report.cred_id("sk-ds-test"))
+
+        # 全局 10 秒冷却内同一候选不发请求。
+        self.set_now(302)
+        res = self.verify("deepseek", "sk-ds-forbidden")
+        self.assertTrue(res.get("throttled"))
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+        # 冷却过后同一候选明确重验可恢复；旧身份缓存只在不成功的验证期间保持隔离。
+        self.http_fail.pop("deepseek")
+        self.set_now(311)
+        res = self.verify("deepseek", "sk-ds-forbidden")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 2)
+        state = report.load_state()
+        self.assertNotIn("verifyGuards", state)
+        self.assertEqual(state["deepseek"]["credId"], report.cred_id("sk-ds-forbidden"))
+        self.assertNotIn("circuit", state.get("guardrails", {}).get("deepseek", {}))
 
     def test_verify_success_reuses_result_and_refresh_only_fills_due(self):
         self.set_now(0)

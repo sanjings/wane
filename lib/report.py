@@ -1306,9 +1306,8 @@ def _candidate_guard_error(state, kind, cid, now, ttl):
     if not entry:
         return None
     sub = {"guardrails": {kind: entry}}
-    circuit = _read_circuit(sub, kind)
-    if circuit is not None:
-        return circuit["error"]
+    # 显式重验是 401/403 的恢复路径，候选凭据自己的熔断不拦截再次验证；
+    # 429 退避与普通失败等待仍必须跨重启持久拦截。
     backoff = _read_backoff(sub, kind)
     if _backoff_active(backoff, now):
         return backoff["error"]
