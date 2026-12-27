@@ -30,6 +30,7 @@ enum ProcessRunner {
         private var waitStatus: Int32 = 0
         private var handlesClosed = false
         private let cleanupLock = NSLock()
+        private var cleanupStarted = false
         private var cleanupDone = false
 
         fileprivate init(pid: pid_t, outFD: Int32, errFD: Int32?, captureStderr: Bool) {
@@ -76,7 +77,7 @@ enum ProcessRunner {
             return cancelled
         }
 
-        /// 撤销时异步通知并回收整个进程组；调用线程不等待慢清理。
+        /// 普通撤权只后台清理，不阻塞调用线程（日常锁屏/离线路径保持异步）。
         func cancel() {
             stateLock.lock()
             let first = !cancelled
@@ -84,20 +85,43 @@ enum ProcessRunner {
             stateLock.unlock()
             guard first else { return }
             DispatchQueue.global(qos: .utility).async { [self] in
-                terminateGroupWithGrace()
-                cleanupLock.lock()
-                cleanupDone = true
-                cleanupLock.unlock()
+                runCleanupOnce()
             }
         }
 
-        private func waitForCleanup() {
-            let deadline = Date().addingTimeInterval(3.0)
-            while Date() < deadline {
+        /// 宿主退出路径：撤销后同步推进清理并做有界等待，确保子进程组回收在退出前完成。
+        @discardableResult
+        func cancelAndWait(timeout: TimeInterval = 3.0) -> Bool {
+            stateLock.lock()
+            cancelled = true
+            stateLock.unlock()
+            runCleanupOnce()
+            return waitForCleanup(timeout: timeout)
+        }
+
+        private func runCleanupOnce() {
+            cleanupLock.lock()
+            if cleanupStarted {
+                cleanupLock.unlock()
+                return
+            }
+            cleanupStarted = true
+            cleanupLock.unlock()
+            terminateGroupWithGrace()
+            cleanupLock.lock()
+            cleanupDone = true
+            cleanupLock.unlock()
+        }
+
+        @discardableResult
+        func waitForCleanup(timeout: TimeInterval = 3.0) -> Bool {
+            let deadline = Date().addingTimeInterval(max(0, timeout))
+            while true {
                 cleanupLock.lock()
                 let done = cleanupDone
                 cleanupLock.unlock()
-                if done { return }
+                if done { return true }
+                if Date() >= deadline { return false }
                 Thread.sleep(forTimeInterval: 0.01)
             }
         }

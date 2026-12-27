@@ -431,13 +431,19 @@ private final class RefreshRunner {
         return try? JSONDecoder().decode(Payload.self, from: output.data)
     }
 
-    func terminate() {
+    /// 普通路径异步终止；宿主退出时传入有界超时，等待进程组清理完成后再退出。
+    func terminate(waitTimeout: TimeInterval? = nil) {
         fetchProcessLock.lock()
         isTerminating = true
         let proc = activeFetchProcess
         activeFetchProcess = nil
         fetchProcessLock.unlock()
-        proc?.cancel()
+        guard let proc else { return }
+        if let waitTimeout {
+            _ = proc.cancelAndWait(timeout: waitTimeout)
+        } else {
+            proc.cancel()
+        }
     }
 }
 
@@ -495,6 +501,14 @@ private final class VerificationSession {
         lock.unlock()
         try? FileManager.default.removeItem(at: permitURL)
         active?.cancel()
+    }
+
+    /// 退出清理：许可已由 revoke 撤销，此处只等待已撤销的活动进程组有界回收。
+    func waitForCleanup(timeout: TimeInterval = 3.0) {
+        lock.lock()
+        let active = handle
+        lock.unlock()
+        _ = active?.cancelAndWait(timeout: timeout)
     }
 
     /// 等待结束后清理许可文件，并返回是否在途中被撤销。
@@ -803,7 +817,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         revoke()
         pathMonitor.cancel()
-        refreshRunner.terminate()
+        refreshRunner.terminate(waitTimeout: 3.0)
+        for session in verifySessions { session.waitForCleanup(timeout: 3.0) }
         worker.shutdown()
     }
 
@@ -1472,6 +1487,20 @@ fileprivate extension QuotaBarApp {
     }
 
     func selfTestShutdown() { worker.shutdown() }
+
+    func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String) {
+        refreshRunner = RefreshRunner(worker: ReportWorker(scriptPath: missingWorker),
+                                      scriptPath: script, requestTimeout: 1, cacheTimeout: 1)
+        permit = permitURL
+        let activeRunner = refreshRunner
+        DispatchQueue.global().async {
+            _ = activeRunner.run(manual: false, path: permitURL.path, recover: false)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline && !FileManager.default.fileExists(atPath: pidFile) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
 }
 #endif
 
@@ -1482,6 +1511,20 @@ PreviewMain.run()
 #elseif WORKER_SELFTEST
 // 离屏自测 ReportWorker：中断退出、读超时、SIGPIPE 防崩溃、tryRequest 非阻塞。
 signal(SIGPIPE, SIG_IGN)
+if ProcessInfo.processInfo.environment["WANE_EXIT_CLEANUP_HOST"] == "1" {
+    let env = ProcessInfo.processInfo.environment
+    let script = env["WANE_EXIT_CLEANUP_SCRIPT"] ?? ""
+    let missingWorker = env["WANE_EXIT_CLEANUP_WORKER"] ?? ""
+    let permit = env["WANE_EXIT_CLEANUP_PERMIT"] ?? ""
+    let pidFile = env["WANE_EXIT_CLEANUP_PIDFILE"] ?? ""
+    _ = NSApplication.shared
+    let hostApp = QuotaBarApp()
+    hostApp.selfTestStartExitCleanup(script: script, missingWorker: missingWorker,
+                                     permitURL: URL(fileURLWithPath: permit), pidFile: pidFile)
+    // 调用宿主真实退出入口：先撤销许可，再有界等待清理完成，随后进程真正退出。
+    hostApp.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    exit(0)
+}
 do {
     let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
     let dir = URL(fileURLWithPath: base).appendingPathComponent("wane-worker-test-\(UUID().uuidString)")
@@ -1948,7 +1991,10 @@ do {
     let pyChildValue = Int32(((try? String(contentsOfFile: pyChildPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     precondition(pyChildValue > 0, "python cancel fixture pid missing")
+    let pyCancelStart = Date()
     pyHandle.cancel()
+    let pyCancelElapsed = Date().timeIntervalSince(pyCancelStart)
+    precondition(pyCancelElapsed < 0.1, "normal cancel must stay async: \(pyCancelElapsed)s")
     precondition(pyWaitSem.wait(timeout: .now() + 3) == .success, "cancelled python wait did not return")
     precondition(pyWaitOutput == nil, "cancelled python wait kept output")
     Thread.sleep(forTimeInterval: 0.4)
@@ -2098,6 +2144,51 @@ do {
     precondition(agyRefreshJSON?["cmd"] as? String == "refresh",
                  "agy refresh request payload wrong: \(agyRefreshFields)")
     agyWorker.shutdown()
+
+    // 18. 宿主真正退出前先撤销许可并有界等待进程组清理；外部观察者在宿主退出后检查父子 PID。
+    for hostRun in 1...2 {
+        let runTag = "exit-host-\(hostRun)"
+        let hostParentPid = dir.appendingPathComponent("\(runTag)-parent.pid").path
+        let hostChildPid = dir.appendingPathComponent("\(runTag)-child.pid").path
+        let hostScript = try writeScript("\(runTag)-group.sh", """
+        #!/bin/sh
+        echo $$ > "\(hostParentPid)"
+        /bin/sh -c 'echo $$ > "\(hostChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+        wait
+        """)
+        let hostPermit = dir.appendingPathComponent("\(runTag).permit").path
+        precondition(FileManager.default.createFile(atPath: hostPermit, contents: nil))
+        let hostProcess = Process()
+        hostProcess.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).standardizedFileURL
+        var hostEnv = ProcessInfo.processInfo.environment
+        hostEnv["WANE_EXIT_CLEANUP_HOST"] = "1"
+        hostEnv["WANE_EXIT_CLEANUP_SCRIPT"] = hostScript
+        hostEnv["WANE_EXIT_CLEANUP_WORKER"] = dir.appendingPathComponent("missing-exit-worker.sh").path
+        hostEnv["WANE_EXIT_CLEANUP_PERMIT"] = hostPermit
+        hostEnv["WANE_EXIT_CLEANUP_PIDFILE"] = hostParentPid
+        hostProcess.environment = hostEnv
+        let hostStart = Date()
+        try hostProcess.run()
+        hostProcess.waitUntilExit()
+        let hostElapsed = Date().timeIntervalSince(hostStart)
+        precondition(hostProcess.terminationStatus == 0,
+                     "host exit status \(hostProcess.terminationStatus)")
+        precondition(!FileManager.default.fileExists(atPath: hostPermit),
+                     "host exit kept refresh permit")
+        let hostParentValue = Int32(((try? String(contentsOfFile: hostParentPid, encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let hostChildValue = Int32(((try? String(contentsOfFile: hostChildPid, encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        precondition(hostParentValue > 0, "\(runTag) parent pid missing")
+        precondition(hostChildValue > 0, "\(runTag) child pid missing")
+        // 测试宿主此时已真正退出，由外部观察者检查父子 PID。
+        precondition(waitUntilGone(hostParentValue, timeout: 2),
+                     "\(runTag) parent pid \(hostParentValue) survived host exit")
+        precondition(waitUntilGone(hostChildValue, timeout: 2),
+                     "\(runTag) child pid \(hostChildValue) survived host exit")
+        print(String(format: "exit-cleanup host-run=%d host_exit=%.3fs parent_gone=YES child_gone=YES",
+                     hostRun, hostElapsed))
+    }
 
     print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs, cache_load=%.3fs)",
                  shutElapsed, reqElapsed, tryElapsed, e2, cacheElapsed))
