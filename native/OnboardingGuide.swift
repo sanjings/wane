@@ -298,17 +298,24 @@ extension OnboardingGuide {
         }
     }
 
+    private static let agyWarningPattern =
+        #"(?i)\bwarn(?:ing)?s?\b|\boptional[-_\s]+plugin\b|\bplugin\b[^\n]{0,80}\b(?:optional|notice|skipp?ed|disabled|ignored|deprecated)\b|\boptional\b[^\n]{0,80}\bplugin\b"#
+
     static func isAgyAuthFailure(_ message: String) -> Bool {
-        let low = message.lowercased()
-        if low.contains("未登录") || low.contains("登录已过期") || low.contains("登录失效")
-            || low.contains("重新登录") || low.contains("请登录")
-            || low.contains("authentication") || low.contains("unauthorized")
-            || low.contains("not logged in") || low.contains("login required")
-            || low.contains("invalid token") || low.contains("invalid session")
-            || low.contains("invalid credential")
-            || low.contains("http 401") || low.contains("http 403") || low.contains("403 forbidden")
-            || low.contains("401 unauthorized") {
-            return true
+        for line in message.split(separator: "\n", omittingEmptySubsequences: false) {
+            let raw = String(line)
+            if raw.range(of: agyWarningPattern, options: .regularExpression) != nil { continue }
+            let low = raw.lowercased()
+            if low.contains("未登录") || low.contains("登录已过期") || low.contains("登录失效")
+                || low.contains("重新登录") || low.contains("请登录")
+                || low.contains("authentication") || low.contains("unauthorized")
+                || low.contains("not logged in") || low.contains("login required")
+                || low.contains("invalid token") || low.contains("invalid session")
+                || low.contains("invalid credential")
+                || low.contains("http 401") || low.contains("http 403") || low.contains("403 forbidden")
+                || low.contains("401 unauthorized") {
+                return true
+            }
         }
         return false
     }

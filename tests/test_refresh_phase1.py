@@ -1178,6 +1178,213 @@ class AntigravityTest(Phase1Base):
             self.assertNotIn("25%", json.dumps(cached, ensure_ascii=False))
 
 
+class AgyStreamClassificationTest(Phase1Base):
+    """合成 agy 替身：分流 stdout/stderr 与警告内容，覆盖认证提示与无关警告。"""
+
+    def setUp(self):
+        super().setUp()
+        self.usage_log = self.root / "agy-usage.log"
+        real_capture = patch.object(report, "_run_process_capture", ORIG_RUN_CAPTURE)
+        real_capture.start()
+        self.addCleanup(real_capture.stop)
+
+    def _usage_count(self):
+        return self.usage_log.read_text().count("x") if self.usage_log.exists() else 0
+
+    def _install_fake(self, body):
+        self.fake_agy.write_text(
+            "#!" + sys.executable + "\n"
+            "import sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['usage', '--help']:\n"
+            "    sys.stdout.write('Usage:\\n  agy usage --json\\n')\n"
+            "    sys.exit(0)\n"
+            "if args != ['usage', '--json']:\n"
+            "    sys.exit(2)\n"
+            "open(%r, 'a').write('x')\n" % str(self.usage_log)
+            + body
+        )
+        self.fake_agy.chmod(0o700)
+        report._AGY_CAPABILITY_MEMO.clear()
+        (self.root / "agy-capability.json").unlink(missing_ok=True)
+
+    @staticmethod
+    def _json_body(payload, order="before", warning="optional plugin: login required"):
+        if order == "before":
+            return (
+                "sys.stderr.write(%r)\n"
+                "sys.stderr.flush()\n"
+                "time.sleep(0.15)\n"
+                "sys.stdout.write(%r)\n"
+                "sys.stdout.flush()\n"
+                "sys.exit(0)\n" % (warning + "\n", payload)
+            )
+        return (
+            "sys.stdout.write(%r)\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(0.15)\n"
+            "sys.stderr.write(%r)\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(0)\n" % (payload, warning + "\n")
+        )
+
+    def test_unrelated_stderr_warning_keeps_valid_result_in_both_orders(self):
+        for order in ("before", "after"):
+            for path in ("refresh", "verify"):
+                with self.subTest(order=order, path=path):
+                    self.usage_log.unlink(missing_ok=True)
+                    self.reset_state({"agy": {"enabled": True}})
+                    self.set_now(0)
+                    self._install_fake(self._json_body(self._agy_payload(), order))
+                    before = self._usage_count()
+                    if path == "refresh":
+                        out = self.refresh()
+                        self.assertEqual(self._usage_count(), before + 1)
+                        text = json.dumps(out, ensure_ascii=False)
+                        self.assertIn("25%", text)
+                        self.assertIn("45%", text)
+                    else:
+                        res = self.verify("agy", "")
+                        self.assertTrue(res["ok"], res)
+                        self.assertEqual(self._usage_count(), before + 1)
+                    state = report.load_state()
+                    self.assertIn("agy", state)
+                    self.assertNotIn("paused", state.get("guardrails", {}).get("agy", {}))
+                    cached = json.dumps(report.cached_payload(self.ctx, now=self.now), ensure_ascii=False)
+                    self.assertIn("25%", cached)
+                    self.assertIn("45%", cached)
+                    before_refresh = self._usage_count()
+                    out = self.refresh()
+                    self.assertEqual(self._usage_count(), before_refresh, "must not duplicate within TTL")
+                    text = json.dumps(out, ensure_ascii=False)
+                    self.assertIn("25%", text)
+                    self.assertIn("45%", text)
+
+    def test_warning_variants_are_ignored_but_explicit_prompt_blocks(self):
+        warnings = (
+            "optional plugin: login required",
+            "warning: login required",
+            "[WARN] optional-plugin: authentication required",
+            "Optional plugin 'gemini' requires login required",
+        )
+        for idx, warning in enumerate(warnings):
+            with self.subTest(warning=warning):
+                self.usage_log.unlink(missing_ok=True)
+                self.reset_state({"agy": {"enabled": True}})
+                self.set_now(0)
+                self._install_fake(self._json_body(self._agy_payload(), "before", warning))
+                out = self.refresh()
+                self.assertIn("25%", json.dumps(out, ensure_ascii=False), warning)
+                state = report.load_state()
+                self.assertNotIn("paused", state.get("guardrails", {}).get("agy", {}), warning)
+
+        self.usage_log.unlink(missing_ok=True)
+        self.reset_state({"agy": {"enabled": True}})
+        self.set_now(0)
+        self._install_fake(
+            "sys.stderr.write('optional plugin: login required\\n')\n"
+            "sys.stderr.write('Please login: authentication required\\n')\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(30)\n"
+            "sys.exit(1)\n"
+        )
+        start = time.perf_counter()
+        with self.assertRaises(report.CredentialError):
+            report._run_agy_usage(str(self.fake_agy))
+        self.assertLess(time.perf_counter() - start, 2.0)
+        start = time.perf_counter()
+        out = self.refresh()
+        self.assertLess(time.perf_counter() - start, 2.0)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录")
+        self.assertNotIn("agy", state)
+        self.assertIn("未登录", json.dumps(out, ensure_ascii=False))
+
+    def test_empty_exit_1_and_permission_denied_use_existing_failure_feedback(self):
+        cases = (
+            ("empty_exit_1", "sys.exit(1)\n"),
+            ("permission_denied", "sys.stderr.write('permission denied\\n'); sys.exit(1)\n"),
+            ("permission_denied_403", "sys.stderr.write('403 permission denied\\n'); sys.exit(1)\n"),
+            ("warning_only_login_required",
+             "sys.stderr.write('optional plugin: login required\\n'); sys.exit(1)\n"),
+        )
+        for idx, (mode, body) in enumerate(cases):
+            with self.subTest(mode=mode):
+                self.usage_log.unlink(missing_ok=True)
+                self.reset_state({"agy": {"enabled": True}})
+                self.set_now(idx * 1000)
+                self._install_fake(body)
+                out = self.refresh()
+                state = report.load_state()
+                guard = state.get("guardrails", {}).get("agy", {})
+                self.assertNotIn("paused", guard, mode)
+                self.assertIn("failure", guard, mode)
+                self.assertNotIn("agy", state, mode)
+                text = json.dumps(out, ensure_ascii=False)
+                self.assertIn("没有返回额度", text, mode)
+                self.assertNotIn("未登录", text, mode)
+                self.assertNotIn("登录已过期", text, mode)
+
+                res = self.verify("agy", "")
+                self.assertFalse(res["ok"], mode)
+                self.assertEqual(res["error"], "没有返回额度", mode)
+                guard = report.load_state().get("guardrails", {}).get("agy", {})
+                self.assertNotIn("paused", guard, mode)
+
+    def test_real_fake_401_403_clears_value_and_persists_pause(self):
+        for idx, (label, bad) in enumerate((
+            ("http_401", "HTTP 401\n"),
+            ("http_403_forbidden", "HTTP 403 Forbidden\n"),
+        )):
+            with self.subTest(label=label):
+                self.usage_log.unlink(missing_ok=True)
+                self.reset_state({"agy": {"enabled": True}})
+                self.set_now(0)
+                payload = self._agy_payload()
+                self._install_fake("sys.stdout.write(%r); sys.stdout.flush(); sys.exit(0)\n" % payload)
+                out = self.refresh()
+                self.assertIn("25%", json.dumps(out, ensure_ascii=False))
+                self._install_fake("sys.stderr.write(%r); sys.stderr.flush(); sys.exit(1)\n" % bad)
+                self.set_now(300)
+                before = self._usage_count()
+                out = self.refresh()
+                self.assertEqual(self._usage_count(), before + 1)
+                state = report.load_state()
+                self.assertEqual(state["guardrails"]["agy"]["paused"], "未登录")
+                self.assertNotIn("agy", state)
+                text = json.dumps(out, ensure_ascii=False)
+                self.assertNotIn("25%", text)
+                self.assertNotIn("45%", text)
+                self.assertIn("未登录", text)
+
+                self.restart_ctx()
+                self.set_now(400)
+                before = self._usage_count()
+                self.refresh()
+                self.refresh(manual=True)
+                self.assertEqual(self._usage_count(), before)
+                cached = json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False)
+                self.assertIn("未登录", cached)
+                self.assertNotIn("25%", cached)
+
+                self.set_now(410)
+                res = self.verify("agy", "")
+                self.assertFalse(res["ok"])
+                self.assertEqual(self._usage_count(), before + 1)
+                self.assertEqual(report.load_state()["guardrails"]["agy"]["paused"], "未登录")
+                self.assertNotIn("agy", report.load_state())
+
+                self._install_fake("sys.stdout.write(%r); sys.stdout.flush(); sys.exit(0)\n" % payload)
+                self.set_now(425)
+                res = self.verify("agy", "")
+                self.assertTrue(res["ok"], res)
+                state = report.load_state()
+                self.assertNotIn("paused", state.get("guardrails", {}).get("agy", {}))
+                self.assertIn("agy", state)
+                self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1),
+                                                ensure_ascii=False))
+
+
 class VerifyChainTest(Phase1Base):
     def test_verify_revoke_and_busy_lock_never_reach_endpoints(self):
         self.set_now(0)
@@ -2152,6 +2359,7 @@ class AgyWorkerProtocolTest(unittest.TestCase):
         self.count_file = root / "agy-usage.count"
         self.forbidden_file = root / "agy-forbidden"
         self.unknown_file = root / "agy-unknown"
+        self.warning_file = root / "agy-warning"
         self.payload_file = root / "agy-payload.json"
         payload = json.dumps({
             "status": "SUCCESS",
@@ -2167,13 +2375,14 @@ class AgyWorkerProtocolTest(unittest.TestCase):
             "  'usage --help') printf 'Usage:\\n  agy usage --json\\n'; exit 0;;\n"
             "  'usage --json')\n"
             "    printf x >> '%s'\n"
+            "    if [ -f '%s' ]; then printf 'optional plugin: login required\\n' >&2; fi\n"
             "    if [ -f '%s' ]; then echo 'HTTP 403 Forbidden' >&2; exit 1; fi\n"
             "    if [ -f '%s' ]; then printf '%%s\\n' '{\"status\":\"SUCCESS\",\"usage\":{\"guessed\":true}}'; exit 0; fi\n"
             "    if [ -f '%s' ]; then cat '%s'; exit 0; fi\n"
             "    printf '%%s\\n' '%s'\n"
             "    exit 0;;\n"
             "esac\n"
-            "exit 2\n" % (self.count_file, self.forbidden_file, self.unknown_file,
+            "exit 2\n" % (self.count_file, self.warning_file, self.forbidden_file, self.unknown_file,
                            self.payload_file, self.payload_file, payload)
         )
         fake.chmod(0o700)
@@ -2382,6 +2591,23 @@ class AgyWorkerProtocolTest(unittest.TestCase):
                 self._stop_worker(proc)
                 if self.count_file.exists():
                     self.count_file.unlink()
+
+    def test_worker_ignores_unrelated_stderr_warning_and_keeps_valid_result(self):
+        self.warning_file.write_text("1")
+        proc = self._start_worker()
+        before = self._usage_count()
+        out = self._request(proc, self._refresh_command())
+        self.assertEqual(self._usage_count(), before + 1)
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("25%", text)
+        self.assertIn("45%", text)
+        self.assertNotIn("未登录", text)
+        state = self._state()
+        self.assertNotIn("paused", state.get("guardrails", {}).get("agy", {}))
+        cached = self._request(proc, {"cmd": "cached"})
+        self.assertIn("25%", json.dumps(cached, ensure_ascii=False))
+        self.assertEqual(self._usage_count(), before + 1)
+        self._stop_worker(proc)
 
     def test_resident_worker_verify_refresh_403_recovery_display(self):
         proc = self._start_worker()

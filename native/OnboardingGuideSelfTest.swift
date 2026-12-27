@@ -272,6 +272,22 @@ extension OnboardingGuide {
         try expect(forbidden == .notLoggedIn, "HTTP 403 是鉴权失败依据，应映射为未登录")
         try expect(forbidden.notice == "未登录", "鉴权失败应复用现有未登录反馈")
 
+        let permissionDenied = OnboardingGuide.agyCheckResult(ok: false, error: "permission denied")
+        try expect(permissionDenied == .failed("permission denied"),
+                   "单纯权限拒绝不应映射为鉴权失败")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: permissionDenied) == .missing,
+                   "单纯权限拒绝不应显示登录已过期")
+        try expect(permissionDenied.notice == "permission denied",
+                   "单纯权限拒绝应复用原错误反馈")
+
+        let warningOnly = OnboardingGuide.agyCheckResult(ok: false, error: "optional plugin: login required")
+        try expect(warningOnly != .notLoggedIn, "无关警告不应映射为未登录")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: warningOnly) != .invalid,
+                   "无关警告不应显示登录已过期")
+        let mixedPrompt = OnboardingGuide.agyCheckResult(
+            ok: false, error: "optional plugin: login required\nPlease login: authentication required")
+        try expect(mixedPrompt == .notLoggedIn, "警告行之外的明确登录提示仍应映射为未登录")
+
         let timeout = OnboardingGuide.agyCheckResult(ok: false, error: "查询超时")
         try expect(timeout == .failed("查询超时") && timeout.notice == "查询超时",
                    "普通超时应保留准确错误反馈")

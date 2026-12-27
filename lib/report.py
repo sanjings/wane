@@ -1985,11 +1985,28 @@ _AGY_AUTH_PATTERN = (
     r"status(?:\s+code)?\s*[:=]?\s*(?:401|403)\b|\b403\s+forbidden\b"
 )
 _AGY_AUTH_RE = re.compile(_AGY_AUTH_PATTERN, re.I)
-_AGY_AUTH_RE_BYTES = re.compile(_AGY_AUTH_PATTERN.encode("ascii"), re.I)
+# 仅过滤警告行（如 optional plugin: login required），不把无关警告当登录失败。
+_AGY_WARNING_LINE_RE = re.compile(
+    r"\bwarn(?:ing)?s?\b|"
+    r"\boptional[-_\s]+plugin\b|"
+    r"\bplugin\b[^\n]{0,80}\b(?:optional|notice|skipp?ed|disabled|ignored|deprecated)\b|"
+    r"\boptional\b[^\n]{0,80}\bplugin\b",
+    re.I,
+)
 _AGY_UNSUPPORTED_RE = re.compile(
     r"unknown (?:command|subcommand)|unrecognized (?:command|subcommand|argument|option|flag)|"
     r"unexpected argument|invalid (?:choice|subcommand|command)|no such (?:command|subcommand)|"
     r"not a (?:valid )?(?:command|subcommand)|unknown option", re.I)
+
+
+def _agy_auth_pattern(*texts):
+    for text in texts:
+        if not text:
+            continue
+        lines = [line for line in text.splitlines() if not _AGY_WARNING_LINE_RE.search(line)]
+        if lines and _AGY_AUTH_RE.search("\n".join(lines)):
+            return True
+    return False
 
 
 def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
@@ -2016,7 +2033,8 @@ def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
                     stdout += chunk
                 else:
                     stderr += chunk
-            if auth_abort and _AGY_AUTH_RE_BYTES.search(stdout + stderr):
+            if auth_abort and _agy_auth_pattern(
+                    stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")):
                 raise CredentialError("未登录")
         while True:
             _check_refresh_allowed()
@@ -2029,7 +2047,8 @@ def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
             except subprocess.TimeoutExpired:
                 continue
         _check_refresh_allowed()
-        if auth_abort and _AGY_AUTH_RE_BYTES.search(stdout + stderr):
+        if auth_abort and _agy_auth_pattern(
+                stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")):
             raise CredentialError("未登录")
         return proc.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
     except BaseException:
@@ -2042,10 +2061,6 @@ def _run_process_capture(argv, timeout, cwd=None, env=None, auth_abort=False):
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
-
-
-def _agy_auth_pattern(text):
-    return bool(_AGY_AUTH_RE.search(text))
 
 
 def _agy_rate_limit_pattern(text):
@@ -2151,7 +2166,7 @@ def _run_agy_usage(bin_path, command=None):
     rc, stdout, stderr = _run_process_capture(
         [bin_path] + list(args), AGY_TIMEOUT, cwd=HOME, env=_agy_env(), auth_abort=True)
     looked = (stdout + "\n" + stderr).lower()
-    if _agy_auth_pattern(looked):
+    if _agy_auth_pattern(stdout, stderr):
         raise CredentialError("未登录")
     if _agy_rate_limit_pattern(looked) and (rc != 0 or not stdout.strip()):
         raise HttpStatusError(429, "请求受限，稍后自动重试")
