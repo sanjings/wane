@@ -1317,6 +1317,27 @@ def _candidate_guard_error(state, kind, cid, now, ttl):
     return None
 
 
+def _agy_last_success_ts(state):
+    """agy 最近一次成功调度时间，仅用于到期判断，不授权跨进程展示或认领。"""
+    if not isinstance(state, dict):
+        return None
+    ts = _finite_number(state.get("agyLastSuccessAt"))
+    if ts is not None:
+        return ts
+    raw = state.get("agy")
+    if isinstance(raw, dict) and not raw.get("error"):
+        return _finite_number(raw.get("ts"))
+    return None
+
+
+def _record_agy_success(state, data):
+    if not isinstance(state, dict) or not isinstance(data, dict) or data.get("error"):
+        return
+    ts = _finite_number(data.get("ts"))
+    if ts is not None:
+        state["agyLastSuccessAt"] = ts
+
+
 def _verify_guarded(kind, secret, ctx=None, permit=None):
     global _runtime_allowed
     cfg = ctx.get_config() if ctx is not None else load_config()
@@ -1387,13 +1408,9 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
             _store_candidate_guard(state, kind, cid, None)
         else:
             _store_verified_guard(state, kind, new_guard)
-        if kind == "agy":
-            data = dict(data)
-            verified_ts = _finite_number(data.get("ts"))
-            if verified_ts is not None:
-                # 明确验证成功的结果绑定到该次成功时间，供随后自动刷新在 TTL 内跨进程复用。
-                data["verifiedAt"] = verified_ts
         state[kind] = data
+        if kind == "agy":
+            _record_agy_success(state, data)
         last_errors = state.get("lastErrors")
         if isinstance(last_errors, dict):
             last_errors.pop(kind, None)
@@ -2760,6 +2777,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
     ttl_val = _finite_number(ttl)
     if ttl_val is None or ttl_val <= 0:
         ttl_val = float(SOURCE_DEFAULT_FETCH_SECONDS.get(key, FETCH_CACHE_DEFAULT_SECONDS))
+    fresh_for_ttl = fresh
     if manual or recover:
         fresh = False
     cached = cached if isinstance(cached, dict) else None
@@ -2770,6 +2788,9 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         else:
             fallback = cached if (current_cid is None or not cached.get("credId") or cached.get("credId") == current_cid) else None
     else:
+        fallback = None
+    if key == "agy" and not fresh_for_ttl:
+        # agy 无法核对身份：TTL 到期后失败/超时/退避不得回退旧值，只能等待下一次成功采样。
         fallback = None
     circuit = _read_circuit(state, key)
     backoff = _read_backoff(state, key)
@@ -2819,7 +2840,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
     if (manual or recover) and manual_throttled(guard, now_val):
         return fallback, None, False, False
 
-    if fresh and fallback and not manual and not recover:
+    if fresh and not manual and not recover:
         return fallback, None, False, False
 
     previous_manual = guard.get("manualTs")
@@ -3588,6 +3609,10 @@ def _refresh(manual, ctx, recover_codex, allowed):
     cfg = ctx.get_config() if ctx is not None else load_config()
     state = load_state()
     now = time.time()
+    if _finite_number(state.get("agyLastSuccessAt")) is None:
+        agy_success = _agy_last_success_ts(state)
+        if agy_success is not None:
+            state["agyLastSuccessAt"] = agy_success
     manual_net, skip_net = network_manual_skip(manual, state, now)
     if not isinstance(state.get("lastErrors"), dict):
         state["lastErrors"] = {}
@@ -3602,14 +3627,13 @@ def _refresh(manual, ctx, recover_codex, allowed):
         if not isinstance(v, dict):
             return None
         if key == "agy":
-            # agy 身份无法核对，只复用本进程亲自观察过的快照，禁止跨进程复用磁盘旧值；
-            # 明确验证成功（verifiedAt 与成功时间一致）的快照例外，供随后自动刷新在 TTL 内复用。
+            # agy 身份无法核对：只有同一 worker 亲自成功采样才可展示、兜底或认领；
+            # verifiedAt 与磁盘缓存命中都不构成可信交接。
+            if ctx is None:
+                return None
             ts = _finite_number(v.get("ts"))
-            ctx_ts = _finite_number(getattr(ctx, "agy_ts", None)) if ctx is not None else None
-            verified = _finite_number(v.get("verifiedAt"))
-            observed_here = ctx is not None and ts is not None and ctx_ts == ts
-            verified_match = ts is not None and verified is not None and verified == ts
-            if not observed_here and not verified_match:
+            ctx_ts = _finite_number(getattr(ctx, "agy_ts", None))
+            if ts is None or ctx_ts != ts:
                 return None
         return v
 
@@ -3623,6 +3647,11 @@ def _refresh(manual, ctx, recover_codex, allowed):
     secrets, cred_snapshot = _read_credentials(cfg, enabled, ctx, force=manual_net)
 
     def is_fresh(key):
+        if key == "agy":
+            # 查询到期只看最近成功调度时间（普通采样与独立验证都保留），不等于允许展示旧值。
+            ts = _agy_last_success_ts(state)
+            limit = source_fetch_seconds(cfg, "agy")
+            return ts is not None and 0 <= (now - ts) < limit
         c = cached(key)
         if not c or c.get("error"):
             return False
@@ -3649,6 +3678,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
     results = {}
     cache_hits = {k: False for k in SOURCE_ORDER_DEFAULT}
     fetched_ok = {k: False for k in SOURCE_ORDER_DEFAULT}
+    fetched_raw = {}
     sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in guarded_keys}
 
     def run_one(k):
@@ -3659,17 +3689,25 @@ def _refresh(manual, ctx, recover_codex, allowed):
             def wrapped_fetch():
                 data = fetchers[k]()
                 fetched_ok[k] = True
-                if k == "agy" and ctx is not None and isinstance(data, dict):
-                    ctx.agy_ts = data.get("ts")
+                if k == "agy":
+                    fetched_raw["data"] = data
                 return data
 
             if k == "agy" and not enabled[k]:
                 return None, None, False, False
-            return resolve_guarded(
+            result = resolve_guarded(
                 k, enabled[k], wrapped_fetch, cached(k), fresh_map[k], sub_states[k],
                 current_cid=cred_snapshot[k] if k in net_keys and enabled[k] else None,
                 manual=manual_net, skip_fetch=skip_net, last_error=last_errors.get(k), now=now, ttl=ttl_k,
             )
+            if k == "agy" and ctx is not None:
+                data_k, err_k, stale_k, drop_k = result
+                raw = fetched_raw.get("data")
+                if (isinstance(raw, dict) and data_k is raw and err_k is None and not stale_k
+                        and not drop_k and not raw.get("error")):
+                    # 仅本 worker 亲自成功采集的结果可认领；缓存命中与失败兜底都不认领。
+                    ctx.agy_ts = raw.get("ts")
+            return result
         if k == "codex":
             data, err, stale, sampled = resolve_codex(
                 cfg, state, now, manual_net, recover_codex,
@@ -3730,12 +3768,6 @@ def _refresh(manual, ctx, recover_codex, allowed):
 
     data_map = {k: results[k][0] for k in SOURCE_ORDER_DEFAULT}
     data_map["agy"] = apply_agy_reset(data_map["agy"])
-    if (ctx is not None and enabled["agy"] and not skip_net
-            and isinstance(data_map["agy"], dict)
-            and not data_map["agy"].get("error")
-            and results["agy"][1] is None and not results["agy"][2]):
-        # 本轮刷新复用/采集到有效 agy 结果后，本进程由此接管后续缓存读取。
-        ctx.agy_ts = data_map["agy"].get("ts")
 
     for k in SOURCE_ORDER_DEFAULT:
         d, drop = data_map[k], results[k][3]
@@ -3745,6 +3777,9 @@ def _refresh(manual, ctx, recover_codex, allowed):
             state.pop(k, None)
         elif d is not None and not d.get("error"):
             state[k] = d
+            if (k == "agy" and results["agy"][1] is None
+                    and not results["agy"][2] and not drop):
+                _record_agy_success(state, d)
         elif d is None and results[k][1] and k in ("cursor", "commandcode", "claude", "agy"):
             state.pop(k, None)
 
