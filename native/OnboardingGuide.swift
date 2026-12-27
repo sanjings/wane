@@ -289,6 +289,21 @@ extension OnboardingGuide {
         }
     }
 
+    static func isAgyAuthFailure(_ message: String) -> Bool {
+        let low = message.lowercased()
+        if low.contains("未登录") || low.contains("登录已过期") || low.contains("登录失效")
+            || low.contains("重新登录") || low.contains("请登录")
+            || low.contains("authentication") || low.contains("unauthorized")
+            || low.contains("not logged in") || low.contains("login required")
+            || low.contains("invalid token") || low.contains("invalid session")
+            || low.contains("invalid credential")
+            || low.contains("http 401") || low.contains("http 403") || low.contains("403 forbidden")
+            || low.contains("401 unauthorized") {
+            return true
+        }
+        return false
+    }
+
     static func agyCheckResult(ok: Bool, error: String?) -> AgyCheckResult {
         if ok { return .success }
         let message = (error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -301,18 +316,30 @@ extension OnboardingGuide {
         if message.contains("未安装") || message.contains("找不到") {
             return .notInstalled
         }
-        let low = message.lowercased()
-        if message.contains("未登录") || message.contains("登录") || low.contains("authentication") || low.contains("unauthorized") {
+        if isAgyAuthFailure(message) {
             return .notLoggedIn
         }
-        return .failed(message)
+        return .failed(message.isEmpty ? "验证失败" : message)
     }
 
-    /// 仅检测到可执行文件存在不等于配置成功；只有真实验证成功才是已配置。
-    static func agyEnvironmentStatus(installed: Bool, verified: Bool?) -> SettingsFormLayout.CredentialStatus {
-        if verified == true { return .configured }
-        if !installed { return .missing }
-        return verified == false ? .invalid : .missing
+    /// 仅鉴权失败依据才显示登录过期；普通超时、解析失败保留准确失败反馈，状态不误报过期。
+    static func agyEnvironmentStatus(installed: Bool, result: AgyCheckResult?) -> SettingsFormLayout.CredentialStatus {
+        if result == .success { return .configured }
+        guard installed else { return .missing }
+        if case .notLoggedIn? = result { return .invalid }
+        return .missing
+    }
+
+    /// 引导同屏展示状态和提示：状态标签与失败原因同时返回，互不覆盖。
+    struct AgyGuideFeedback: Equatable {
+        let status: SettingsFormLayout.CredentialStatus
+        let statusText: String
+        let notice: String?
+    }
+
+    static func agyGuideFeedback(installed: Bool, result: AgyCheckResult?) -> AgyGuideFeedback {
+        let status = agyEnvironmentStatus(installed: installed, result: result)
+        return AgyGuideFeedback(status: status, statusText: "当前状态：\(status.badgeText)", notice: result?.notice)
     }
 
     static func codexDescription(_ status: String) -> String {

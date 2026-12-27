@@ -253,21 +253,44 @@ extension OnboardingGuide {
         let notLoggedIn = OnboardingGuide.agyCheckResult(ok: false, error: "未登录")
         try expect(notLoggedIn == .notLoggedIn, "未登录应映射为未登录")
         try expect(notLoggedIn.notice == "未登录", "未登录应复用现有准确提示")
-        try expect(OnboardingGuide.agyCheckResult(ok: false, error: "HTTP 403 Forbidden").notice != nil,
-                   "鉴权失败不应落入通用未找到提示")
+        let forbidden = OnboardingGuide.agyCheckResult(ok: false, error: "HTTP 403 Forbidden")
+        try expect(forbidden == .notLoggedIn, "HTTP 403 是鉴权失败依据，应映射为未登录")
+        try expect(forbidden.notice == "未登录", "鉴权失败应复用现有未登录反馈")
 
-        let other = OnboardingGuide.agyCheckResult(ok: false, error: "查询超时")
-        try expect(other == .failed("查询超时") && other.notice == "查询超时",
-                   "其他失败应保留准确错误反馈")
+        let timeout = OnboardingGuide.agyCheckResult(ok: false, error: "查询超时")
+        try expect(timeout == .failed("查询超时") && timeout.notice == "查询超时",
+                   "普通超时应保留准确错误反馈")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: timeout) == .missing,
+                   "普通超时不能映射为登录已过期")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: timeout).badgeText != "登录已过期",
+                   "普通超时状态不应显示登录已过期")
 
-        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, verified: nil) == .missing,
+        let parseFailure = OnboardingGuide.agyCheckResult(ok: false, error: "脚本返回了无法解析的结果")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: parseFailure) == .missing,
+                   "解析失败不能映射为登录已过期")
+        try expect(parseFailure.notice == "脚本返回了无法解析的结果",
+                   "解析失败应保留准确错误反馈")
+
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: nil) == .missing,
                    "仅检测到 agy 已安装不等于配置成功")
-        try expect(OnboardingGuide.agyEnvironmentStatus(installed: false, verified: nil) == .missing,
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: false, result: nil) == .missing,
                    "未安装 agy 应为未配置")
-        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, verified: false) == .invalid,
-                   "已安装但真实验证失败不应显示已配置")
-        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, verified: true) == .configured,
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: notLoggedIn) == .invalid
+                       && notLoggedIn.notice == "未登录",
+                   "仅鉴权失败依据显示登录已过期，并保留未登录提示")
+        try expect(OnboardingGuide.agyEnvironmentStatus(installed: true, result: success) == .configured,
                    "真实校验成功后才显示已配置")
+
+        let timeoutFeedback = OnboardingGuide.agyGuideFeedback(installed: true, result: timeout)
+        try expect(timeoutFeedback.status == .missing
+                       && timeoutFeedback.statusText == "当前状态：未配置"
+                       && timeoutFeedback.notice == "查询超时",
+                   "超时后的状态与提示应在同屏同时给出")
+        let authFeedback = OnboardingGuide.agyGuideFeedback(installed: true, result: notLoggedIn)
+        try expect(authFeedback.status == .invalid
+                       && authFeedback.statusText == "当前状态：登录已过期"
+                       && authFeedback.notice == "未登录",
+                   "鉴权失败后的状态与提示应在同屏同时给出")
     }
 
     private static func makeDefaults() -> (UserDefaults, String) {

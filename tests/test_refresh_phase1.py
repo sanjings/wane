@@ -947,22 +947,22 @@ class AntigravityTest(Phase1Base):
             self.assertEqual(self.agy_calls["usage"], before["agy_usage"], mode)
 
     def test_agy_verify_and_worker_context_identity_rules(self):
-        # 常驻 worker 上下文：1300 显式验证后，1301 刷新复用本进程亲见的快照，只查一次。
+        # 设置真实路径（常驻 worker 同上下文验证）后立即自动刷新：累计 usage 只查 1 次。
         self.reset_state({"agy": {"enabled": True}})
         self.set_now(1300)
         before = self.snapshot_counts()
         res = self.verify("agy", "")
         self.assertTrue(res["ok"], res)
         self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
-        self.set_now(1301)
-        before = self.snapshot_counts()
+        self.assertTrue(json.dumps(report.cached_payload(self.ctx, now=self.now + 1),
+                                   ensure_ascii=False).find("25%") >= 0)
         out = self.refresh()
-        self.assertEqual(self.agy_calls["usage"], before["agy_usage"])
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
         self.assertIn("25%", json.dumps(out, ensure_ascii=False))
         self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
 
-        # 实际独立验证上下文（单次进程 ctx=None）：结果落盘但不放宽身份限制；
-        # 另一个 worker 进程不能直接展示旧磁盘值，1301 刷新只再查一次并更新本进程身份。
+        # 实际独立验证上下文（单次进程 ctx=None）：结果落盘但保留跨进程身份保护；
+        # 另一个 worker 进程不能直接展示旧磁盘值，1301 刷新再查一次并更新本进程身份。
         self.reset_state({"agy": {"enabled": True}})
         self.set_now(1300)
         before = self.snapshot_counts()
@@ -1370,6 +1370,27 @@ class VerifyChainTest(Phase1Base):
         self.assertEqual(delta["codex"], 1)
         self.assertEqual(delta["agy_usage"], 1)
         self.assertEqual(report.load_state()["deepseek"]["credId"], report.cred_id("sk-ds-new"))
+
+    def test_settings_single_shot_verify_then_resident_refresh_total_one_call(self):
+        # 设置真实路径：单次进程验证成功后写入 Keychain，常驻 worker 立即刷新复用结果，累计只查 1 次。
+        self.reset_state({"deepseek": {"enabled": True}})
+        self.secrets.pop("deepseek-api-key", None)
+        self.kc_fp[0] = ("test.keychain-db", 1, 120, 620)
+        self.ctx.invalidate_keychain()
+        self.set_now(300)
+        before = self.snapshot_counts()
+        res = report.run_verify("deepseek", "sk-ds-first", ctx=None, permit=str(self.permit))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        # 模拟设置页把已验证凭据写入 Keychain 后立即触发常驻 worker 自动刷新。
+        self.secrets["deepseek-api-key"] = "sk-ds-first"
+        self.kc_fp[0] = ("test.keychain-db", 1, 200, 600)
+        self.ctx.invalidate_keychain()
+        self.set_now(301)
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        self.assertIn("88.60", json.dumps(out, ensure_ascii=False))
+        self.assertEqual(report.load_state()["deepseek"]["credId"], report.cred_id("sk-ds-first"))
 
     def test_recover_codex_then_manual_deepseek_within_cooldown_zero_calls(self):
         self.set_now(0)

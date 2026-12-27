@@ -97,6 +97,15 @@ private final class ReportWorker {
         return performLocked(jsonLine, timeout: timeout)
     }
 
+    /// 非阻塞请求并明确区分“worker 正忙”，供设置验证优先走常驻 worker 上下文。
+    func tryRequestUnlessBusy(_ jsonLine: Data, timeout: TimeInterval = 8) -> (data: Data?, busy: Bool) {
+        guard requestLock.try() else { return (nil, true) }
+        defer { requestLock.unlock() }
+        lastTimedOut = false
+        lastRequestSent = false
+        return (performLocked(jsonLine, timeout: timeout), false)
+    }
+
     /// 立即中断正在进行的读写并终止子进程，不等待 requestLock。
     func shutdown() {
         stateLock.lock()
@@ -470,14 +479,22 @@ private final class VerificationSession {
         return true
     }
 
-    /// 锁屏/睡眠/离线/退出时统一撤销：删除许可并清理整个子进程组。
+    /// 登记后台验证进程；注册失败（已撤销/已结束）时撤销并等待回收整个进程组。
+    func adopt(_ handle: ProcessRunner.Handle) -> Bool {
+        if register(handle) { return true }
+        handle.cancel()
+        _ = handle.wait(timeout: 2)
+        return false
+    }
+
+    /// 锁屏/睡眠/离线/退出时统一撤销：先删除许可，再清理整个子进程组。
     func cancel() {
         lock.lock()
         cancelled = true
         let active = handle
         lock.unlock()
-        active?.cancel()
         try? FileManager.default.removeItem(at: permitURL)
+        active?.cancel()
     }
 
     /// 等待结束后清理许可文件，并返回是否在途中被撤销。
@@ -489,6 +506,11 @@ private final class VerificationSession {
         try? FileManager.default.removeItem(at: permitURL)
         return wasCancelled
     }
+}
+
+/// 主线程采纳结果前统一复查：finish 之后被撤销、恢复后再回调时也不写入结果。
+private func verificationResultAllowed(_ session: VerificationSession, wasCancelled: Bool, gate: SessionGate) -> Bool {
+    !wasCancelled && !session.isCancelled && gate.allowed
 }
 
 // MARK: - 颜色、字体与菜单行自绘视图
@@ -603,7 +625,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var releaseTimer: Timer?
     private var payload: Payload?
-    private var agyVerified: Bool?
+    private var agyCheckResult: OnboardingGuide.AgyCheckResult?
     private var isFetching = false
     private lazy var refreshRunner = RefreshRunner(worker: worker, scriptPath: scriptPath)
     private var gate = SessionGate()
@@ -974,7 +996,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                     case .agy:
                         return OnboardingGuide.agyEnvironmentStatus(
                             installed: OnboardingGuide.Environment.configured(source),
-                            verified: self?.agyVerified)
+                            result: self?.agyCheckResult)
                     default: return .missing
                     }
                 },
@@ -1232,8 +1254,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 : ProcessRunner.launch(executable: script, arguments: args, stdin: input)
             var registered = false
             if let handle {
-                registered = session.register(handle)
-                if !registered { handle.cancel() }
+                registered = session.adopt(handle)
             }
             let output = registered
                 ? handle?.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
@@ -1246,8 +1267,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.verifySessions.removeAll { $0 === session }
-                // 途中锁屏/睡眠/离线/退出：停止并丢弃迟到结果，不写入 Keychain。
-                guard !wasCancelled, self.gate.allowed else {
+                // 途中锁屏/睡眠/离线/退出，或 finish 后撤权又恢复再回调：丢弃迟到结果，不写入 Keychain。
+                guard verificationResultAllowed(session, wasCancelled: wasCancelled, gate: self.gate) else {
                     completion(false)
                     return
                 }
@@ -1293,6 +1314,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     /// Antigravity 的真实重新验证：必须实际跑通 usage 查询，仅发现本机装有 agy 不算成功。
+    /// 优先走常驻 worker 同上下文验证，随后自动刷新复用本次结果；worker 不可用时再走单次进程。
     private func verifyAgy(completion: @escaping (OnboardingGuide.AgyCheckResult) -> Void) {
         guard gate.allowed else {
             completion(.paused("已暂停：锁屏、睡眠或离线期间不验证"))
@@ -1305,41 +1327,56 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             completion(.failed("脚本返回了无法解析的结果"))
             return
         }
+        guard let request = try? JSONSerialization.data(withJSONObject: [
+            "cmd": "verify", "kind": "agy", "secret": "", "permit": session.permitURL.path
+        ]) else {
+            completion(.failed("脚本返回了无法解析的结果"))
+            return
+        }
         verifySessions.append(session)
+        let worker = self.worker
         let script = scriptPath
-        let args = ["--verify-agy", "--permit", session.permitURL.path]
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let handle: ProcessRunner.Handle? = session.isCancelled
-                ? nil
-                : ProcessRunner.launch(executable: script, arguments: args)
-            var registered = false
-            if let handle {
-                registered = session.register(handle)
-                if !registered { handle.cancel() }
+            let outcome = worker.tryRequestUnlessBusy(request, timeout: refreshVerifyBudget)
+            var parsed: VerifyResult?
+            var busy = false
+            if outcome.busy {
+                busy = true
+            } else if let data = outcome.data {
+                parsed = try? JSONDecoder().decode(VerifyResult.self, from: data)
+            } else if !session.isCancelled, !worker.didSendLastRequest, !worker.isTerminated {
+                let handle: ProcessRunner.Handle? = session.isCancelled
+                    ? nil
+                    : ProcessRunner.launch(executable: script, arguments: ["--verify-agy", "--permit", session.permitURL.path])
+                if let handle, session.adopt(handle) {
+                    let output = handle.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+                    if let output, output.status == 0 {
+                        parsed = try? JSONDecoder().decode(VerifyResult.self, from: output.data)
+                    }
+                }
             }
-            let output = registered
-                ? handle?.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
-                : nil
             let wasCancelled = session.finish()
             var result: OnboardingGuide.AgyCheckResult = .failed("脚本返回了无法解析的结果")
             if wasCancelled {
                 result = .paused("已暂停：锁屏、睡眠或离线期间不验证")
-            } else if registered, let output, output.status == 0,
-                      let parsed = try? JSONDecoder().decode(VerifyResult.self, from: output.data) {
+            } else if busy {
+                result = OnboardingGuide.agyCheckResult(ok: false, error: "正在刷新，请稍后重试")
+            } else if let parsed {
                 result = OnboardingGuide.agyCheckResult(ok: parsed.ok, error: parsed.error)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.verifySessions.removeAll { $0 === session }
-                guard !wasCancelled, self.gate.allowed else {
-                    // 途中锁屏/睡眠/离线/退出：停止并丢弃迟到结果。
+                // 途中撤权、finish 后撤权恢复再回调：丢弃迟到结果，不更新验证状态。
+                guard verificationResultAllowed(session, wasCancelled: wasCancelled, gate: self.gate) else {
                     completion(.paused("已暂停：锁屏、睡眠或离线期间不验证"))
                     return
                 }
                 switch result {
-                case .success: self.agyVerified = true
-                case .paused, .rateLimited: break
-                default: self.agyVerified = false
+                case .success, .notLoggedIn, .notInstalled, .failed:
+                    self.agyCheckResult = result
+                case .paused, .rateLimited:
+                    break
                 }
                 completion(result)
                 if result.isSuccess { self.refresh() }
@@ -1843,6 +1880,102 @@ do {
     precondition(waitUntilGone(verifyChildValue, timeout: 2),
                  "verification descendant pid \(verifyChildValue) survived cancel")
 
+    // 13b. Swift Handle → Python 信号处理 + 线程池 → 独立进程组忽略 TERM 替身：
+    // 取消等待后 400ms，子孙 PID 必须已不存在。
+    let pyChildPid = dir.appendingPathComponent("py-cancel-child.pid").path
+    let pyGroupScript = try writeScript("py-cancel-worker.py", #"""
+    import os, signal, subprocess, sys, threading, time
+    from concurrent.futures import ThreadPoolExecutor
+    child_pid_path = sys.argv[1]
+    stopping = False
+    lock = threading.Lock()
+    def handle(signum, frame):
+        global stopping
+        with lock:
+            stopping = True
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, handle)
+    signal.signal(signal.SIGINT, handle)
+    def child_task():
+        script = 'trap "" TERM; echo $$ > "%s"; while :; do /bin/sleep 1; done' % child_pid_path
+        p = subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            while p.poll() is None:
+                with lock:
+                    stop = stopping
+                if stop:
+                    break
+                time.sleep(0.1)
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 0.2
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(p.pid, 0)
+                    time.sleep(0.01)
+                except OSError:
+                    break
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(child_task)
+        while True:
+            with lock:
+                if stopping:
+                    break
+            time.sleep(0.1)
+    """#)
+    guard let pyHandle = ProcessRunner.launch(executable: "/usr/bin/python3", arguments: [pyGroupScript, pyChildPid]) else {
+        preconditionFailure("python cancel fixture failed to launch")
+    }
+    let pyWaitSem = DispatchSemaphore(value: 0)
+    var pyWaitOutput: ProcessRunner.Output? = nil
+    DispatchQueue.global().async {
+        pyWaitOutput = pyHandle.wait(timeout: 10)
+        pyWaitSem.signal()
+    }
+    precondition(waitForFile(pyChildPid, timeout: 3), "python cancel fixture child did not start")
+    let pyChildValue = Int32(((try? String(contentsOfFile: pyChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(pyChildValue > 0, "python cancel fixture pid missing")
+    pyHandle.cancel()
+    precondition(pyWaitSem.wait(timeout: .now() + 3) == .success, "cancelled python wait did not return")
+    precondition(pyWaitOutput == nil, "cancelled python wait kept output")
+    Thread.sleep(forTimeInterval: 0.4)
+    let pyChildAlive = !(kill(pyChildValue, 0) != 0 && errno == ESRCH)
+    if pyChildAlive { _ = Darwin.kill(pyChildValue, SIGKILL) }
+    precondition(!pyChildAlive, "python descendant pid \(pyChildValue) survived cancel wait + 400ms")
+
+    // 13c. 验证会话已撤销时注册失败仍执行 cancel+wait 回收整个进程组。
+    let rejectPid = dir.appendingPathComponent("verify-reject.pid").path
+    let rejectScript = try writeScript("verify-reject.sh", """
+    #!/bin/sh
+    echo $$ > "\(rejectPid)"
+    exec /bin/sleep 30
+    """)
+    let rejectSession = try VerificationSession()
+    guard let rejectHandle = ProcessRunner.launch(executable: rejectScript, arguments: []) else {
+        preconditionFailure("reject fixture failed to launch")
+    }
+    precondition(waitForFile(rejectPid, timeout: 2), "reject fixture did not start")
+    let rejectPidValue = Int32(((try? String(contentsOfFile: rejectPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(rejectPidValue > 0, "reject fixture pid missing")
+    rejectSession.cancel()
+    precondition(!rejectSession.adopt(rejectHandle), "cancelled verification session adopted handle")
+    precondition(waitUntilGone(rejectPidValue, timeout: 2),
+                 "rejected verification handle pid \(rejectPidValue) survived cancel+wait")
+
     // 14. 单次刷新取消时清理父进程与忽略 SIGTERM 的子孙进程。
     let runnerParentPid = dir.appendingPathComponent("runner-parent.pid").path
     let runnerChildPid = dir.appendingPathComponent("runner-child.pid").path
@@ -1910,6 +2043,61 @@ do {
     precondition(!hiddenMenuText.contains("DeepSeek ¥12.00") && !hiddenMenuText.contains("Cursor 12%"),
                  "old values reused after cache dual failure: \(hiddenMenuText)")
     menuApp.selfTestShutdown()
+
+    // 16. finish 后撤权、恢复、再回调时，迟到验证结果仍不得采纳。
+    let lateSession = try VerificationSession()
+    let lateWasCancelled = lateSession.finish()
+    lateSession.cancel()
+    var recoveredGate = SessionGate()
+    recoveredGate.observe(["kCGSSessionOnConsoleKey": true])
+    recoveredGate.online = true
+    precondition(!lateWasCancelled && recoveredGate.allowed)
+    precondition(!verificationResultAllowed(lateSession, wasCancelled: lateWasCancelled, gate: recoveredGate),
+                 "finished-then-revoked verification result must not be adopted after recovery")
+
+    // 17. 设置 agy 验证优先走常驻 worker；随后刷新复用同一 worker 进程上下文。
+    let agyWorkerLog = dir.appendingPathComponent("agy-verify-worker.log").path
+    let agyWorkerScript = try writeScript("agy-verify-worker.sh", """
+    #!/bin/sh
+    while read line; do
+      echo "$$ $line" >> "\(agyWorkerLog)"
+      case "$line" in
+        *'"cmd":"verify"'*) printf '%s\\n' '{"ok":true,"summary":"Gemini 5h 25.0%"}' ;;
+        *'"cmd":"refresh"'*) printf '%s\\n' '{"stale":false,"columns":[{"label":"Antigravity","value":"25%"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+        *) printf '%s\\n' '{"ok":false,"error":"unknown"}' ;;
+      esac
+    done
+    """)
+    let agyWorker = ReportWorker(scriptPath: agyWorkerScript)
+    let agySession = try VerificationSession()
+    let agyVerifyRequest = try JSONSerialization.data(withJSONObject: [
+        "cmd": "verify", "kind": "agy", "secret": "", "permit": agySession.permitURL.path
+    ])
+    let agyVerifyOutcome = agyWorker.tryRequestUnlessBusy(agyVerifyRequest, timeout: 3)
+    precondition(!agyVerifyOutcome.busy && agyVerifyOutcome.data != nil,
+                 "agy verify did not use resident worker")
+    let agyRefreshRequest = Data(#"{"cmd":"refresh","manual":false,"codexPermit":"","recoverCodex":false}"#.utf8)
+    let agyRefreshOutcome = agyWorker.tryRequestUnlessBusy(agyRefreshRequest, timeout: 3)
+    precondition(!agyRefreshOutcome.busy && agyRefreshOutcome.data != nil,
+                 "agy refresh did not reuse resident worker")
+    precondition(!agySession.finish(), "fresh agy session should not be cancelled")
+    let agyWorkerLines = ((try? String(contentsOfFile: agyWorkerLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    precondition(agyWorkerLines.count == 2, "agy verify/refresh command count wrong: \(agyWorkerLines)")
+    let agyVerifyFields = agyWorkerLines[0].split(separator: " ", maxSplits: 1).map(String.init)
+    let agyRefreshFields = agyWorkerLines[1].split(separator: " ", maxSplits: 1).map(String.init)
+    precondition(agyVerifyFields.count == 2 && agyRefreshFields.count == 2
+                 && agyVerifyFields[0] == agyRefreshFields[0],
+                 "agy verify and refresh did not share resident worker context: \(agyWorkerLines)")
+    let agyVerifyJSON = try JSONSerialization.jsonObject(with: Data(agyVerifyFields[1].utf8)) as? [String: Any]
+    let agyRefreshJSON = try JSONSerialization.jsonObject(with: Data(agyRefreshFields[1].utf8)) as? [String: Any]
+    precondition(agyVerifyJSON?["cmd"] as? String == "verify"
+                 && agyVerifyJSON?["kind"] as? String == "agy"
+                 && agyVerifyJSON?["permit"] as? String == agySession.permitURL.path,
+                 "agy verify request payload wrong: \(agyVerifyFields)")
+    precondition(agyRefreshJSON?["cmd"] as? String == "refresh",
+                 "agy refresh request payload wrong: \(agyRefreshFields)")
+    agyWorker.shutdown()
 
     print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs, cache_load=%.3fs)",
                  shutElapsed, reqElapsed, tryElapsed, e2, cacheElapsed))
