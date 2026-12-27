@@ -29,6 +29,8 @@ enum ProcessRunner {
         private var didReap = false
         private var waitStatus: Int32 = 0
         private var handlesClosed = false
+        private let cleanupLock = NSLock()
+        private var cleanupDone = false
 
         fileprivate init(pid: pid_t, outFD: Int32, errFD: Int32?, captureStderr: Bool) {
             self.pid = pid
@@ -74,13 +76,30 @@ enum ProcessRunner {
             return cancelled
         }
 
-        /// 立即终止并清理整个进程组（含忽略 SIGTERM 的子孙进程）。
+        /// 撤销时异步通知并回收整个进程组；调用线程不等待慢清理。
         func cancel() {
             stateLock.lock()
             let first = !cancelled
             cancelled = true
             stateLock.unlock()
-            if first { ProcessRunner.killGroup(pid) }
+            guard first else { return }
+            DispatchQueue.global(qos: .utility).async { [self] in
+                terminateGroupWithGrace()
+                cleanupLock.lock()
+                cleanupDone = true
+                cleanupLock.unlock()
+            }
+        }
+
+        private func waitForCleanup() {
+            let deadline = Date().addingTimeInterval(3.0)
+            while Date() < deadline {
+                cleanupLock.lock()
+                let done = cleanupDone
+                cleanupLock.unlock()
+                if done { return }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
         }
 
         private func reapStatus() -> Int32? {
@@ -133,8 +152,7 @@ enum ProcessRunner {
             while true {
                 if isCancelled || (cancelled?() == true) {
                     cancel()
-                    finishGroup()
-                    reapAfterSignal()
+                    waitForCleanup()
                     _ = group.wait(timeout: .now() + 1.0)
                     closeHandles()
                     return nil
@@ -147,9 +165,7 @@ enum ProcessRunner {
                     return Output(status: status, data: outputData())
                 }
                 if let deadline, Date() >= deadline {
-                    ProcessRunner.killGroup(pid)
-                    finishGroup()
-                    reapAfterSignal()
+                    terminateGroupWithGrace()
                     _ = group.wait(timeout: .now() + 1.0)
                     closeHandles()
                     return nil
@@ -160,8 +176,22 @@ enum ProcessRunner {
 
         private func finishGroup() {
             if ProcessRunner.groupAlive(pid) {
-                ProcessRunner.killGroup(pid)
+                terminateGroupWithGrace()
             }
+        }
+
+        /// 先给内层清理留足时间，再强杀残留组并回收僵尸，避免外层过早 SIGKILL 导致子孙逃逸。
+        private func terminateGroupWithGrace() {
+            guard ProcessRunner.groupAlive(pid) else { return }
+            ProcessRunner.signalGroup(pid, SIGTERM)
+            let deadline = Date().addingTimeInterval(ProcessRunner.groupTermGrace)
+            while Date() < deadline {
+                _ = reapStatus()
+                if !ProcessRunner.groupAlive(pid) { return }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            ProcessRunner.signalGroup(pid, SIGKILL)
+            reapAfterSignal()
         }
 
         /// 信号清理后回收子进程僵尸，保证 PID 不再占用。
@@ -189,18 +219,12 @@ enum ProcessRunner {
     }
 
     /// 只按进程组发信号；子进程由 posix_spawn 的 POSIX_SPAWN_SETPGROUP 建立独立组。
-    private static func signalGroup(_ pgid: pid_t, _ sig: Int32) {
+    static func signalGroup(_ pgid: pid_t, _ sig: Int32) {
         _ = Darwin.kill(-pgid, sig)
     }
 
-    private static func killGroup(_ pgid: pid_t) {
-        signalGroup(pgid, SIGTERM)
-        let deadline = Date().addingTimeInterval(0.2)
-        while groupAlive(pgid) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        signalGroup(pgid, SIGKILL)
-    }
+    /// 覆盖内层信号处理 + 进程组清理 0.1+0.2 秒预算，避免外层抢先用 SIGKILL 中断内层回收。
+    static let groupTermGrace: TimeInterval = 0.5
 
     private struct PipePair {
         let read: Int32
