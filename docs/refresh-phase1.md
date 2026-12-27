@@ -126,6 +126,16 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 1. **Antigravity 引导文案**：仅将 Antigravity 引导步骤小标题改为“验证额度”，说明改为已批准的逐字文案“点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。”；其他数据源标题与小标题、引导布局、按钮及验证行为保持不变。`native/OnboardingGuideSelfTest.swift` 同步更新逐字文案断言，并补充其他数据源标题与小标题保持不变断言。
 2. **隔离候选包**：使用一次性唯一 bundle id 与 `APP_OUTPUT` 构建到独立候选目录，不覆盖、不启动日常版 Wane.app，不联网、不执行真实查询；构建后仅离线执行 `codesign --verify --deep --strict` 等签名校验，真实查询留给 Checker。
 
+## 第六轮定向复验返工
+
+在原有提交历史之上做最小修复，未重写历史、未联网、未使用真实凭据、未执行真实 `agy`、未启动日常版或候选应用，本轮未新增或修改用户可见文案：
+
+1. **agy 分流域与警告过滤**：`lib/report.py` 的 `_run_process_capture` 与 `_run_agy_usage` 不再拼接 `stdout + stderr` 判断鉴权，而是分别检查两个流，并按行过滤警告内容（`warning`/`warn` 行及 `optional plugin` 等插件警告）。有效额度 JSON 与无关 stderr 警告无论警告先到还是后到，自动刷新与明确验证都保留 25%/45% 结果，不进入暂停，TTL 内不重复查询。
+2. **认证与权限反馈边界**：明确登录提示仍立即终止进程组并写入持久 `未登录` 暂停；真实 `HTTP 401`/`HTTP 403 Forbidden` 仍清值并持久暂停，只有真实重新验证成功才恢复。空输出 exit 1、单纯 `permission denied` / `403 permission denied` 与仅含无关 warning 的失败走既有 `没有返回额度` 失败等待与反馈，不报登录已过期、不进入认证暂停。Swift `OnboardingGuide.isAgyAuthFailure` 同样忽略警告行；单纯权限拒绝保留原错误反馈，不映射为未登录/登录已过期；警告行之外的明确登录提示仍映射为未登录。
+3. **合成替身测试与前后证据**：新增 `AgyStreamClassificationTest`（真实子进程隔离替身，覆盖空输出 exit 1、403 权限拒绝、明确登录提示+警告仍及时阻断、多种无关 warning、有效 JSON+无关 stderr 先/后到达的自动刷新与明确验证、401/403 清值持久暂停与重验恢复）与 `AgyWorkerProtocolTest.test_worker_ignores_unrelated_stderr_warning_and_keeps_valid_result`（真实 worker NDJSON 子进程）。修复前该组测试失败 9 项（`optional plugin: login required` 被合并流命中导致 `{'ok': False, 'error': '未登录'}` 与持久暂停，worker 输出无 25%/45%）；修复后全部通过。`native/OnboardingGuideSelfTest.swift` 补充权限拒绝、无关警告与混合明确提示映射断言。
+
+说明：此次离线反例与合成替身验证不等于已确定真机根因；真实 `agy` 是否输出该警告及其实际流/退出码仍待真机确认。
+
 ## 已执行检查与未验证项
 
 已执行（本地离线）：
@@ -140,6 +150,7 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 
 未验证（受约束禁止联网实测/真实凭据/系统操作）：
 
+- 离线反例与合成替身不能证明真机根因；真实 `agy` 的警告文本、输出流顺序、退出码及 401/403 实际表现仍待真机确认。
 - 真实 `agy usage --json` 上游字段结构未在目标环境实测；当前只复用已观察的桶字段，结构不符会失败并等待重试，不猜字段。
 - 真实网络端点、真实 Keychain、真实系统锁屏/睡眠/断网事件与 App GUI 启动流程未做真机联调。
 - Swift 的 `NWPathMonitor` 断网事件与真实菜单交互只做了离屏编译、SessionGate 自测与 worker 自测，未启动应用操作真实系统。
