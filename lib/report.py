@@ -1262,6 +1262,57 @@ def run_verify(kind, raw, ctx=None, permit=None):
                 pass
 
 
+def _verify_guard_slot(kind, cid):
+    return "%s:%s" % (kind, cid)
+
+
+def _read_candidate_guard(state, kind, cid):
+    if not isinstance(state, dict) or not cid:
+        return {}
+    guards = state.get("verifyGuards")
+    entry = guards.get(_verify_guard_slot(kind, cid)) if isinstance(guards, dict) else None
+    if not isinstance(entry, dict):
+        return {}
+    try:
+        return json.loads(json.dumps(entry))
+    except (TypeError, ValueError):
+        return {}
+
+
+def _store_candidate_guard(state, kind, cid, entry):
+    if not isinstance(state, dict) or not cid:
+        return
+    guards = state.get("verifyGuards")
+    if entry:
+        if not isinstance(guards, dict):
+            guards = state["verifyGuards"] = {}
+        guards[_verify_guard_slot(kind, cid)] = entry
+        if len(guards) > 32:
+            for key in list(guards.keys())[:-32]:
+                guards.pop(key, None)
+    elif isinstance(guards, dict):
+        guards.pop(_verify_guard_slot(kind, cid), None)
+        if not guards:
+            state.pop("verifyGuards", None)
+
+
+def _candidate_guard_error(state, kind, cid, now, ttl):
+    entry = _read_candidate_guard(state, kind, cid)
+    if not entry:
+        return None
+    sub = {"guardrails": {kind: entry}}
+    circuit = _read_circuit(sub, kind)
+    if circuit is not None:
+        return circuit["error"]
+    backoff = _read_backoff(sub, kind)
+    if _backoff_active(backoff, now):
+        return backoff["error"]
+    failure = _read_failure(sub, kind)
+    if _failure_active(failure, now, ttl):
+        return failure["error"]
+    return None
+
+
 def _verify_guarded(kind, secret, ctx=None, permit=None):
     global _runtime_allowed
     cfg = ctx.get_config() if ctx is not None else load_config()
@@ -1278,7 +1329,6 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
         prior_guard = {}
     if manual_throttled(prior_guard, now) or manual_throttled(state, now):
         return {"ok": False, "error": "操作过于频繁，请 10 秒后再试", "throttled": True}
-    sub = {"guardrails": {kind: json.loads(json.dumps(prior_guard))}}
     cid = cred_id(secret) if secret is not None else None
     current_cid = None
     if kind in ("cursor", "deepseek", "claude", "commandcode"):
@@ -1290,6 +1340,15 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
             raw_cached = state.get(kind)
             if isinstance(raw_cached, dict) and isinstance(raw_cached.get("credId"), str) and raw_cached.get("credId"):
                 current_cid = raw_cached.get("credId")
+    same_identity = True if kind == "agy" else (
+        cid is not None and current_cid is not None and cid == current_cid)
+    candidate_slot = bool(kind != "agy" and not same_identity and cid)
+    if candidate_slot:
+        blocked = _candidate_guard_error(state, kind, cid, now, ttl)
+        if blocked:
+            return {"ok": False, "error": blocked}
+    base_guard = _read_candidate_guard(state, kind, cid) if candidate_slot else prior_guard
+    sub = {"guardrails": {kind: json.loads(json.dumps(base_guard))}}
     if kind == "agy":
         fetcher = fetch_agy
     elif kind == "cursor":
@@ -1313,13 +1372,17 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
     cancelled = data is None and err is None
     if cancelled:
         # 撤权/退出/被 10 秒内已有请求拦截：本次没有发起网络请求，恢复原 guard 状态。
-        _store_verified_guard(state, kind, prior_guard)
+        if candidate_slot:
+            _store_candidate_guard(state, kind, cid, base_guard or None)
+        else:
+            _store_verified_guard(state, kind, prior_guard)
         return {"ok": False, "error": "已暂停"}
     attempted = _finite_number(new_guard.get("manualTs")) == now
-    same_identity = True if kind == "agy" else (
-        cid is not None and current_cid is not None and cid == current_cid)
     if data is not None and err is None and not drop and not (isinstance(data, dict) and data.get("error")):
-        _store_verified_guard(state, kind, new_guard)
+        if candidate_slot:
+            _store_candidate_guard(state, kind, cid, None)
+        else:
+            _store_verified_guard(state, kind, new_guard)
         state[kind] = data
         last_errors = state.get("lastErrors")
         if isinstance(last_errors, dict):
@@ -1335,7 +1398,16 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
         save_state(state)
         return {"ok": True, "summary": _verify_summary(kind, secret, data)}
     # 明确验证失败：429/网络失败等待等新保护必须落盘；同身份 401/403 必须清缓存并持久暂停。
-    # 试填与旧身份不同的新凭据失败时只保留全局冷却时间戳，不改动旧身份的缓存、暂停与退避。
+    # 试填与旧身份不同的新凭据失败时，把候选凭据自己的等待写入独立槽位；
+    # 旧身份的缓存、暂停与退避保持原样，只记录全局冷却时间戳。
+    if candidate_slot:
+        candidate_guard = json.loads(json.dumps(new_guard)) if isinstance(new_guard, dict) and new_guard else {}
+        _store_candidate_guard(state, kind, cid, candidate_guard)
+        if attempted:
+            state["manualTs"] = now
+        save_state(state)
+        message = err or (data.get("error") if isinstance(data, dict) else None) or "验证失败"
+        return {"ok": False, "error": str(message)}
     if same_identity:
         committed = json.loads(json.dumps(new_guard)) if isinstance(new_guard, dict) else {}
     else:
@@ -1673,8 +1745,9 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
         error = paused
     if waiting_failure and not error:
         error = waiting_failure["error"]
+    throttle = manual_throttled(guard, now) or ((manual or recover) and manual_throttled(state, now))
     if limited or waiting_failure or (paused and not recover) or not allowed() or _stopping or (
-            manual_throttled(guard, now) if manual or recover else not due):
+            throttle if manual or recover else not due):
         return cached, error, bool(error and cached), False
 
     prev_attempt = guard.get("attempt")

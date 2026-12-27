@@ -1067,6 +1067,120 @@ class VerifyChainTest(Phase1Base):
         self.assertEqual(circuit["status"], 401)
         self.assertNotIn("deepseek", state)
 
+    def test_verify_candidate_failures_wait_independently_and_persist(self):
+        # 首次配置：没有旧身份，429 必须写入候选凭据自己的持久等待。
+        self.reset_state({"deepseek": {"enabled": True}})
+        self.secrets.pop("deepseek-api-key", None)
+        self.http_fail["deepseek"] = report.HttpStatusError(429, "请求受限，稍后自动重试")
+        self.set_now(0)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        state = report.load_state()
+        self.assertNotIn("deepseek", state)
+        self.assertNotIn("deepseek", state.get("guardrails", {}))
+        slot = state["verifyGuards"]["deepseek:%s" % report.cred_id("sk-ds-first")]
+        self.assertEqual(slot["backoff"]["count"], 1)
+        self.assertEqual(slot["backoff"]["until"], self.now + 900)
+
+        # 全局 10 秒冷却内更换候选凭据不发请求（不提前创建候选等待）。
+        self.restart_ctx()
+        self.set_now(5)
+        res = self.verify("deepseek", "sk-ds-other")
+        self.assertTrue(res.get("throttled"))
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+        # 10 秒后：全局冷却已过，但 429 等待仍拦截，不发请求。
+        self.set_now(11)
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertFalse(res["ok"])
+        self.assertIn("受限", res["error"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+        # 重启（新 WorkerContext）后仍不能重发。
+        self.restart_ctx()
+        self.set_now(30)
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+
+        # 等待过期后同一候选可以再次验证；成功时只清自己的候选等待。
+        self.http_fail.pop("deepseek")
+        self.set_now(900)
+        res = self.verify("deepseek", "sk-ds-first")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 2)
+        state = report.load_state()
+        self.assertNotIn("verifyGuards", state)
+        self.assertEqual(state["deepseek"]["credId"], report.cred_id("sk-ds-first"))
+
+        # 更换凭据失败：旧身份已有同身份 429 等待时，新候选仍独立尝试并落盘自己的等待，
+        # 旧身份的缓存、等待与暂停完全不动。
+        self.reset_state({"deepseek": {"enabled": True}})
+        self.secrets["deepseek-api-key"] = "sk-ds-old"
+        self.kc_fp[0] = ("test.keychain-db", 1, 120, 620)
+        self.ctx.invalidate_keychain()
+        self.http_fail = {}
+        self.set_now(1000)
+        self.refresh()
+        self.http_fail["deepseek"] = report.HttpStatusError(429, "请求受限，稍后自动重试")
+        self.set_now(1300)
+        self.refresh()
+        old_state = report.load_state()
+        old_backoff = old_state["guardrails"]["deepseek"]["backoff"]
+        self.assertEqual(old_backoff["count"], 1)
+        before = self.snapshot_counts()
+        self.set_now(1320)
+        self.http_fail["deepseek"] = RuntimeError("网络不可达（offline）")
+        res = self.verify("deepseek", "sk-ds-replacement")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["deepseek"]["backoff"], old_backoff)
+        self.assertEqual(state.get("deepseek"), old_state.get("deepseek"))
+        slot = state["verifyGuards"]["deepseek:%s" % report.cred_id("sk-ds-replacement")]
+        self.assertEqual(slot["failure"]["count"], 1)
+        self.assertNotIn("backoff", slot)
+        # 候选自己的网络失败等待跨重启持久，10 秒后也不重发。
+        self.restart_ctx()
+        self.http_fail.pop("deepseek")
+        self.set_now(1350)
+        res = self.verify("deepseek", "sk-ds-replacement")
+        self.assertFalse(res["ok"])
+        self.assertTrue("离线" in res["error"] or "offline" in res["error"], res)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        # 旧身份 429 等待仍保持；新候选换不同身份（已过全局冷却）仍受自己的失败等待约束。
+        self.assertIn("backoff", report.load_state()["guardrails"]["deepseek"])
+
+    def test_verify_candidate_401_403_wait_stays_off_old_identity(self):
+        self.set_now(0)
+        self.refresh()
+        old_state = report.load_state()
+        old_cid = old_state["deepseek"]["credId"]
+        self.http_fail["deepseek"] = report.HttpStatusError(403, "HTTP 403")
+        self.set_now(300)
+        before = self.snapshot_counts()
+        res = self.verify("deepseek", "sk-ds-forbidden")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["deepseek"], old_state["deepseek"])
+        self.assertNotIn("deepseek", state.get("guardrails", {}))
+        slot = state["verifyGuards"]["deepseek:%s" % report.cred_id("sk-ds-forbidden")]
+        self.assertEqual(slot["circuit"]["status"], 403)
+        self.assertEqual(slot["circuit"]["credId"], report.cred_id("sk-ds-forbidden"))
+        # 同一候选 10 秒后仍被持久暂停拦截，不发请求。
+        self.set_now(311)
+        res = self.verify("deepseek", "sk-ds-forbidden")
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        # 旧身份有效缓存与身份保护不变。
+        cached = report.cached_payload(self.ctx, now=self.now)
+        self.assertIn("88.60", json.dumps(cached, ensure_ascii=False))
+        self.assertEqual(cached["credentials"]["deepseek"]["status"], "configured")
+        self.assertEqual(old_cid, report.cred_id("sk-ds-test"))
+
     def test_verify_success_reuses_result_and_refresh_only_fills_due(self):
         self.set_now(0)
         self.refresh()
@@ -1117,6 +1231,48 @@ class VerifyChainTest(Phase1Base):
         self.refresh(manual=True)
         self.assertEqual(self.snapshot_counts(), before)
         self.assertEqual(self.count_delta(before, self.snapshot_counts())["deepseek"], 0)
+
+    def test_codex_recover_after_other_source_manual_respects_global_cooldown(self):
+        self.reset_state({"deepseek": {"enabled": True}, "codex": {"enabled": False}})
+        self.set_now(0)
+        self.refresh()
+        self.set_now(1)
+        before = self.snapshot_counts()
+        self.refresh(manual=True)
+        self.assertEqual(self.count_delta(before, self.snapshot_counts())["deepseek"], 1)
+        self.assertEqual(report.load_state().get("manualTs"), self.now)
+        # Other source manual refresh 1s ago: Codex recheck must be blocked by global 10s cooldown.
+        before = self.snapshot_counts()
+        self.set_now(2)
+        self.refresh(recover=True)
+        self.assertEqual(self.snapshot_counts()["codex"], before["codex"])
+        self.assertEqual(report.load_state().get("manualTs"), float(BASE_NOW + 1))
+
+        # 10s after that manual attempt, Codex recheck is allowed once and consumes global cooldown.
+        self.set_now(11)
+        before = self.snapshot_counts()
+        self.refresh(recover=True)
+        self.assertEqual(self.snapshot_counts()["codex"], before["codex"] + 1)
+        self.assertEqual(report.load_state().get("manualTs"), self.now)
+        # DeepSeek manual refresh 1s after Codex recheck is blocked by global cooldown.
+        before = self.snapshot_counts()
+        self.set_now(12)
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts(), before)
+
+        # Same rule when another source was just verified explicitly.
+        self.reset_state({"deepseek": {"enabled": True}, "codex": {"enabled": False}})
+        self.set_now(100)
+        res = self.verify("deepseek", "sk-ds-test")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(report.load_state().get("manualTs"), self.now)
+        before = self.snapshot_counts()
+        self.set_now(101)
+        self.refresh(recover=True)
+        self.assertEqual(self.snapshot_counts()["codex"], before["codex"])
+        self.set_now(111)
+        self.refresh(recover=True)
+        self.assertEqual(self.snapshot_counts()["codex"], before["codex"] + 1)
 
 
 class CursorEndpointTest(Phase1Base):
