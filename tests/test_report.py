@@ -101,6 +101,8 @@ def run_all():
     _check_menu_agy_and_worker()
     import test_codex
     test_codex.run()
+    import test_refresh_phase1
+    test_refresh_phase1.run()
 
     sys.stdout.write("report self-test ok (guardrails-fsm=%d states)\n" % fsm_states)
     return 0

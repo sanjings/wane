@@ -2,6 +2,7 @@
 
 import Cocoa
 import Darwin
+import Network
 
 // MARK: - 脚本定位与常量
 
@@ -24,6 +25,8 @@ private func locateScriptPath() -> String {
 private let scriptPath = locateScriptPath()
 private let refreshSeconds: TimeInterval = 60
 private let releaseCheckInterval: TimeInterval = 6 * 60 * 60
+/// 刷新与验证统一外层预算：覆盖 agy 内层能力探测 5 秒 + 查询 30 秒及余量。
+private let refreshVerifyBudget: TimeInterval = 45
 
 // MARK: - 常驻 Python Worker 客户端（消灭每 60s 的进程启停与脚本重解析开销）
 
@@ -61,12 +64,14 @@ private final class ReportWorker {
     }
 
     private var lastTimedOut = false
+    private var lastRequestSent = false
 
     /// 发送一行 JSON 并等待单行响应；超时或 shutdown() 时立即返回 nil。
     func request(_ jsonLine: Data, timeout: TimeInterval = 45) -> Data? {
         requestLock.lock()
         defer { requestLock.unlock() }
         lastTimedOut = false
+        lastRequestSent = false
         return performLocked(jsonLine, timeout: timeout)
     }
 
@@ -76,11 +81,29 @@ private final class ReportWorker {
         return lastTimedOut
     }
 
+    /// 上一次请求帧是否已经写出（写出后遇到 EOF/坏包/超时都不得重发）。
+    var didSendLastRequest: Bool {
+        requestLock.lock()
+        defer { requestLock.unlock() }
+        return lastRequestSent
+    }
+
     /// 非阻塞抢锁版本：若主刷新正在占用 worker，立即返回 nil 由调用方回退，避免队头阻塞。
     func tryRequest(_ jsonLine: Data, timeout: TimeInterval = 8) -> Data? {
         guard requestLock.try() else { return nil }
         defer { requestLock.unlock() }
+        lastTimedOut = false
+        lastRequestSent = false
         return performLocked(jsonLine, timeout: timeout)
+    }
+
+    /// 非阻塞请求并明确区分“worker 正忙”，供设置验证优先走常驻 worker 上下文。
+    func tryRequestUnlessBusy(_ jsonLine: Data, timeout: TimeInterval = 8) -> (data: Data?, busy: Bool) {
+        guard requestLock.try() else { return (nil, true) }
+        defer { requestLock.unlock() }
+        lastTimedOut = false
+        lastRequestSent = false
+        return (performLocked(jsonLine, timeout: timeout), false)
     }
 
     /// 立即中断正在进行的读写并终止子进程，不等待 requestLock。
@@ -109,40 +132,29 @@ private final class ReportWorker {
         var frame = jsonLine
         if frame.last != 0x0A { frame.append(0x0A) }
 
-        for attempt in 0..<2 {
-            if attempt > 0, var request = try? JSONSerialization.jsonObject(with: jsonLine) as? [String: Any],
-               request["cmd"] as? String == "refresh" {
-                request.removeValue(forKey: "codexPermit")
-                request.removeValue(forKey: "recoverCodex")
-                guard let retry = try? JSONSerialization.data(withJSONObject: request) else { return nil }
-                frame = retry
-                frame.append(10)
-            }
-            guard !isTerminated else { return nil }
-            guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
-                return nil
-            }
-            guard writeAll(fd: inH.fileDescriptor, data: frame) else {
-                stopIOLocked()
-                continue
-            }
-            switch readLineLocked(fd: outH.fileDescriptor, deadline: deadline) {
-            case .line(let data):
-                return data
-            case .eof:
-                stopIOLocked()
-                if attempt == 0 && !isTerminated && Date() < deadline { continue }
-                return nil
-            case .timeout:
-                lastTimedOut = true
-                stopIOLocked()
-                return nil
-            case .cancelled:
-                stopIOLocked()
-                return nil
-            }
+        guard !isTerminated else { return nil }
+        guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
+            return nil
         }
-        return nil
+        lastRequestSent = true
+        guard writeAll(fd: inH.fileDescriptor, data: frame) else {
+            stopIOLocked()
+            return nil
+        }
+        switch readLineLocked(fd: outH.fileDescriptor, deadline: deadline) {
+        case .line(let data):
+            return data
+        case .eof:
+            stopIOLocked()
+            return nil
+        case .timeout:
+            lastTimedOut = true
+            stopIOLocked()
+            return nil
+        case .cancelled:
+            stopIOLocked()
+            return nil
+        }
     }
 
     private func ensureRunningLocked() -> Bool {
@@ -296,6 +308,233 @@ private struct Payload: Decodable {
     }
 }
 
+private func cachedPayloadForMenuBackground(worker: ReportWorker, scriptPath: String) -> Payload? {
+    let cmd = Data(#"{"cmd":"cached"}"#.utf8)
+    if let data = worker.tryRequest(cmd, timeout: 2),
+       let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+        return decoded
+    }
+    guard let out = ProcessRunner.run(executable: scriptPath, arguments: ["--json", "--cached"], timeout: 5),
+          out.status == 0 else { return nil }
+    return try? JSONDecoder().decode(Payload.self, from: out.data)
+}
+
+private func loadCachedPayloadForMenu(worker: ReportWorker, scriptPath: String,
+                                      completionQueue: DispatchQueue = .main,
+                                      completion: @escaping (Payload?) -> Void) {
+    DispatchQueue.global(qos: .utility).async {
+        let cached = cachedPayloadForMenuBackground(worker: worker, scriptPath: scriptPath)
+        completionQueue.async { completion(cached) }
+    }
+}
+
+private struct PendingRefreshState {
+    private(set) var pending = false
+    private(set) var manual = false
+    private(set) var check = false
+
+    mutating func request(manual: Bool, recover: Bool) {
+        pending = true
+        self.manual = self.manual || manual
+        check = check || recover
+    }
+
+    mutating func take() -> (manual: Bool, recover: Bool)? {
+        guard pending else { return nil }
+        let next = (manual, check)
+        pending = false
+        manual = false
+        check = false
+        return next
+    }
+}
+
+private final class RefreshRunner {
+    private let worker: ReportWorker
+    private let script: String
+    private let requestTimeout: TimeInterval
+    private let cacheTimeout: TimeInterval
+    private let fetchProcessLock = NSLock()
+    private var activeFetchProcess: ProcessRunner.Handle?
+    private var isTerminating = false
+
+    init(worker: ReportWorker, scriptPath: String, requestTimeout: TimeInterval = refreshVerifyBudget, cacheTimeout: TimeInterval = 8) {
+        self.worker = worker
+        self.script = scriptPath
+        self.requestTimeout = requestTimeout
+        self.cacheTimeout = cacheTimeout
+    }
+
+    var isIdle: Bool {
+        fetchProcessLock.lock()
+        defer { fetchProcessLock.unlock() }
+        return activeFetchProcess == nil
+    }
+
+    func run(manual: Bool, path: String, recover: Bool) -> Payload? {
+        guard let cmd = try? JSONSerialization.data(withJSONObject: [
+            "cmd": "refresh", "manual": manual, "codexPermit": path, "recoverCodex": recover
+        ]) else { return nil }
+        let response = worker.request(cmd, timeout: requestTimeout)
+        if let data = response, let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+            return decoded
+        }
+        if worker.isTerminated { return nil }
+        if worker.didSendLastRequest || worker.didTimeOut {
+            // 请求已经写出：EOF、坏包、超时或快源失败后的慢源挂起都只读缓存，绝不重发刷新。
+            return cachedOnly()
+        }
+        return runSingleShot(manual: manual, path: path)
+    }
+
+    private func cachedOnly() -> Payload? {
+        if worker.isTerminated { return nil }
+        if !worker.didTimeOut {
+            let cmd = Data(#"{"cmd":"cached"}"#.utf8)
+            if let data = worker.request(cmd, timeout: cacheTimeout),
+               let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+                return decoded
+            }
+        }
+        guard let out = ProcessRunner.run(executable: script, arguments: ["--json", "--cached"], timeout: cacheTimeout),
+              out.status == 0 else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: out.data)
+    }
+
+    private func runSingleShot(manual: Bool, path: String) -> Payload? {
+        if !path.isEmpty, !FileManager.default.fileExists(atPath: path) { return nil }
+        var args = ["--json"]
+        if manual { args.append("--manual") }
+        if !path.isEmpty { args.append(contentsOf: ["--permit", path]) }
+
+        fetchProcessLock.lock()
+        if isTerminating {
+            fetchProcessLock.unlock()
+            return nil
+        }
+        guard let handle = ProcessRunner.launch(executable: script, arguments: args) else {
+            fetchProcessLock.unlock()
+            return nil
+        }
+        activeFetchProcess = handle
+        fetchProcessLock.unlock()
+        defer {
+            fetchProcessLock.lock()
+            if activeFetchProcess === handle { activeFetchProcess = nil }
+            fetchProcessLock.unlock()
+        }
+        guard let output = handle.wait(timeout: nil) else { return nil }
+        fetchProcessLock.lock()
+        let terminatedDuringRun = isTerminating
+        fetchProcessLock.unlock()
+        guard !terminatedDuringRun, output.status == 0 else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: output.data)
+    }
+
+    /// 普通路径与退出路径统一先异步撤销；返回活动句柄，由退出路径按共享截止时间等待清理。
+    @discardableResult
+    func terminate() -> ProcessRunner.Handle? {
+        fetchProcessLock.lock()
+        isTerminating = true
+        let proc = activeFetchProcess
+        activeFetchProcess = nil
+        fetchProcessLock.unlock()
+        proc?.cancel()
+        return proc
+    }
+}
+
+/// 两类验证（凭据校验与 Antigravity 真实校验）共用的许可与进程组生命周期。
+private final class VerificationSession {
+    let permitURL: URL
+    private let lock = NSLock()
+    private var handle: ProcessRunner.Handle?
+    private var cancelled = false
+    private var finished = false
+
+    init() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        permitURL = url
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: permitURL)
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// 后台进程启动后登记；若撤销已发生则立即回收该进程组。
+    func register(_ handle: ProcessRunner.Handle) -> Bool {
+        lock.lock()
+        if cancelled || finished {
+            lock.unlock()
+            return false
+        }
+        self.handle = handle
+        lock.unlock()
+        return true
+    }
+
+    /// 登记后台验证进程；注册失败（已撤销/已结束）时撤销并等待回收整个进程组。
+    func adopt(_ handle: ProcessRunner.Handle) -> Bool {
+        if register(handle) { return true }
+        handle.cancel()
+        _ = handle.wait(timeout: 2)
+        return false
+    }
+
+    /// 锁屏/睡眠/离线/退出时统一撤销：先删除许可，再异步启动整个子进程组清理。
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let active = handle
+        lock.unlock()
+        try? FileManager.default.removeItem(at: permitURL)
+        active?.cancel()
+    }
+
+    func currentHandle() -> ProcessRunner.Handle? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handle
+    }
+
+    /// 退出清理：许可已由 revoke 撤销，按共享单调截止时间等待已取消的活动进程组回收。
+    @discardableResult
+    func waitForCleanup(until deadline: TimeInterval) -> Bool {
+        guard let active = currentHandle() else { return true }
+        active.cancel()
+        return active.waitForCleanup(until: deadline)
+    }
+
+    /// 等待结束后清理许可文件，并返回是否在途中被撤销。
+    func finish() -> Bool {
+        lock.lock()
+        finished = true
+        let wasCancelled = cancelled
+        lock.unlock()
+        try? FileManager.default.removeItem(at: permitURL)
+        return wasCancelled
+    }
+}
+
+/// 主线程采纳结果前统一复查：finish 之后被撤销、恢复后再回调时也不写入结果。
+private func verificationResultAllowed(_ session: VerificationSession, wasCancelled: Bool, gate: SessionGate) -> Bool {
+    !wasCancelled && !session.isCancelled && gate.allowed
+}
+
+/// 只有从未把验证帧发给 worker 时才允许回退单次进程；已写出遇到 EOF/超时不得重发。
+private func verificationFallbackAllowed(session: VerificationSession, worker: ReportWorker) -> Bool {
+    !session.isCancelled && !worker.didSendLastRequest && !worker.isTerminated
+}
+
 // MARK: - 颜色、字体与菜单行自绘视图
 
 private var isDarkAppearance: Bool {
@@ -391,7 +630,8 @@ private struct SessionGate {
     var onConsole = false
     var locked = false
     var asleep = false
-    var allowed: Bool { onConsole && !locked && !asleep }
+    var online = true
+    var allowed: Bool { onConsole && !locked && !asleep && online }
 
     mutating func observe(_ session: [String: Any]?) {
         onConsole = (session?[kCGSessionOnConsoleKey as String] as? Bool) == true
@@ -407,14 +647,17 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var releaseTimer: Timer?
     private var payload: Payload?
+    private var agyCheckResult: OnboardingGuide.AgyCheckResult?
     private var isFetching = false
-    private let fetchProcessLock = NSLock()
-    private var activeFetchProcess: Process?
-    private var isTerminating = false
+    private lazy var refreshRunner = RefreshRunner(worker: worker, scriptPath: scriptPath)
     private var gate = SessionGate()
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "dev.sanjings.wane.network")
     private var permit: URL?
-    private var pendingRefresh = false
-    private var pendingCheck = false
+    private var verifySessions: [VerificationSession] = []
+    private var pendingRefreshState = PendingRefreshState()
+    private var isMenuOpening = false
+    private var openMenu: NSMenu?
     private var updateNotice: ReleaseNotice?
     private var isCheckingRelease = false
     private var isInstallingUpdate = false
@@ -446,7 +689,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionResigned), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
 
-        checkSession()
+        gate.online = false
+        loadCachedPayload { [weak self] in
+            guard let self else { return }
+            self.startNetworkMonitoring()
+            self.checkSession()
+        }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(appearanceChanged),
             name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
@@ -467,14 +715,53 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let payload { apply(payload) }
     }
 
-    private func revoke() {
+    private func revokeRefreshPermit() {
         if let permit { try? FileManager.default.removeItem(at: permit) }
         permit = nil
+    }
+
+    private func revoke() {
+        revokeRefreshPermit()
+        for session in verifySessions { session.cancel() }
+    }
+
+    private func startNetworkMonitoring() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.gate.online != online else { return }
+                self.gate.online = online
+                if online { self.checkSession() } else { self.revoke() }
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
     }
 
     private func checkSession() {
         gate.observe(CGSessionCopyCurrentDictionary() as? [String: Any])
         if gate.allowed { refresh() } else { revoke() }
+    }
+
+    /// 启动/打开菜单时在后台读取按窗口与身份裁剪后的本地缓存，绝不阻塞主线程。
+    private func applyCachedPayload(_ cached: Payload?) {
+        if let cached {
+            payload = cached
+            apply(cached)
+        } else if payload != nil {
+            // 缓存双失败时不保留旧 payload，避免复用旧数字或旧身份的值。
+            payload = nil
+            setContent(.error("额度 !"))
+            rebuildOpenMenu()
+        }
+    }
+
+    private func loadCachedPayload(completion: (() -> Void)? = nil) {
+        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
+            guard let self else { return }
+            self.applyCachedPayload(cached)
+            completion?()
+        }
     }
 
     @objc private func screenLocked() { gate.locked = true; revoke() }
@@ -493,10 +780,15 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     @objc private func manualRefresh() { refresh(manual: true) }
 
     private func refresh(manual: Bool, recover: Bool = false) {
-        guard gate.allowed else { SettingsWindowController.updateCodex(payload?.codexStatus); return }
+        guard gate.allowed else {
+            SettingsWindowController.updateCodex(payload?.codexStatus)
+            // 离线/暂停期间不发网络请求，但仍按当前时间与身份重新裁剪本地缓存，
+            // 让菜单栏和已展开菜单按窗口到期隐藏旧值。
+            loadCachedPayload()
+            return
+        }
         guard !isFetching else {
-            pendingRefresh = true
-            pendingCheck = pendingCheck || recover
+            pendingRefreshState.request(manual: manual, recover: recover)
             return
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -505,78 +797,44 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         isFetching = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let result = self.runScript(manual: manual, path: path, recover: recover)
+            let result = self.refreshRunner.run(manual: manual, path: path, recover: recover)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.revoke()
+                self.revokeRefreshPermit()
                 self.isFetching = false
-                if !self.pendingCheck { SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus) }
+                if !self.pendingRefreshState.check {
+                    SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus)
+                }
                 defer {
-                    if self.pendingRefresh {
-                        let check = self.pendingCheck
-                        self.pendingRefresh = false
-                        self.pendingCheck = false
-                        self.refresh(manual: false, recover: check)
+                    if let next = self.pendingRefreshState.take() {
+                        self.refresh(manual: next.manual, recover: next.recover)
                     }
                 }
                 if let result {
                     self.payload = result
                     self.apply(result)
                 } else {
+                    self.payload = nil
                     self.setContent(.error("额度 !"))
+                    self.rebuildOpenMenu()
                 }
             }
         }
     }
 
-    private func runScript(manual: Bool, path: String, recover: Bool) -> Payload? {
-        guard let cmd = try? JSONSerialization.data(withJSONObject: [
-            "cmd": "refresh", "manual": manual, "codexPermit": path, "recoverCodex": recover
-        ]) else { return nil }
-        if let data = worker.request(cmd, timeout: 45),
-           let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
-            return decoded
-        }
-        if worker.isTerminated || worker.didTimeOut { return nil }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: scriptPath)
-        process.arguments = manual ? ["--json", "--manual"] : ["--json"]
-        process.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
-
-        fetchProcessLock.lock()
-        if isTerminating {
-            fetchProcessLock.unlock()
-            return nil
-        }
-        do { try process.run() } catch {
-            fetchProcessLock.unlock()
-            return nil
-        }
-        activeFetchProcess = process
-        fetchProcessLock.unlock()
-        defer {
-            fetchProcessLock.lock()
-            if activeFetchProcess === process { activeFetchProcess = nil }
-            fetchProcessLock.unlock()
-        }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        return try? JSONDecoder().decode(Payload.self, from: data)
-    }
-
     func applicationWillTerminate(_ notification: Notification) {
+        // 先统一异步撤销全部句柄，再按同一个单调截止时间等待，不按句柄重复累加预算。
+        let deadline = ProcessRunner.monotonicDeadline(after: 3.0)
         revoke()
-        fetchProcessLock.lock()
-        isTerminating = true
-        let proc = activeFetchProcess
-        activeFetchProcess = nil
-        fetchProcessLock.unlock()
+        pathMonitor.cancel()
+        let refreshHandle = refreshRunner.terminate()
+        var handles: [ProcessRunner.Handle] = []
+        if let refreshHandle { handles.append(refreshHandle) }
+        for session in verifySessions {
+            if let handle = session.currentHandle() { handles.append(handle) }
+        }
+        _ = ProcessRunner.waitForCleanup(of: handles, until: deadline)
         worker.shutdown()
-        if let proc, proc.isRunning { proc.terminate() }
     }
 
     // MARK: 版本检查与更新
@@ -707,7 +965,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     private func addSettingsItem(to menu: NSMenu) {
-        if menu.items.isEmpty || !menu.items.last!.isSeparatorItem { menu.addItem(.separator()) }
+        if !menu.items.isEmpty && !menu.items.last!.isSeparatorItem { menu.addItem(.separator()) }
         let usage = NSMenuItem(title: "用量面板", action: nil, keyEquivalent: "")
         let pages = NSMenu()
         pages.autoenablesItems = false
@@ -758,16 +1016,23 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 credentialStatus: { [weak self] kind, svc in self?.credentialStatus(for: kind, service: svc) ?? .missing },
                 onConfigureCredential: { [weak self] kind, svc, done in
                     guard let self else { done(false); return }
-                    done(self.configureCredential(Self.spec(for: kind), service: svc))
+                    self.configureCredential(Self.spec(for: kind), service: svc, completion: done)
                 },
                 codexStatus: self?.payload?.codexStatus,
                 recheck: { [weak self] in self?.refresh(manual: false, recover: true) },
                 environmentStatus: { [weak self] source in
                     switch source {
                     case .codex: return self?.payload?.codexStatus == "正常" ? .configured : .missing
-                    case .agy: return OnboardingGuide.Environment.configured(source) ? .configured : .missing
+                    case .agy:
+                        return OnboardingGuide.agyEnvironmentStatus(
+                            installed: OnboardingGuide.Environment.configured(source),
+                            result: self?.agyCheckResult)
                     default: return .missing
                     }
+                },
+                onVerifyAgy: { [weak self] done in
+                    guard let self else { done(.failed("")); return }
+                    self.verifyAgy(completion: done)
                 },
                 onQuit: { NSApp.terminate(nil) },
                 isInstallingUpdate: { [weak self] in self?.isInstallingUpdate ?? false },
@@ -783,6 +1048,24 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             enabled: payload.notificationsEnabled,
             scriptPath: scriptPath,
             planner: { [weak self] data in self?.worker.tryRequest(data, timeout: 8) })
+        rebuildOpenMenu()
+    }
+
+    private func configureMenu(_ menu: NSMenu, payload: Payload?) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        if let payload {
+            Self.populateMenu(menu, payload: payload, target: self)
+        }
+        addReleaseNotice(to: menu)
+        addSettingsItem(to: menu)
+    }
+
+    /// 菜单已展开期间，刷新或离线窗口到期后同步更新其内容。
+    private func rebuildOpenMenu() {
+        guard let menu = openMenu else { return }
+        configureMenu(menu, payload: payload)
+        menu.update()
     }
 
     private func setContent(_ content: QuotaBarContent) {
@@ -792,18 +1075,32 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleClick() {
-        guard let payload else { refresh(); return }
-        let menu = Self.buildMenu(payload, target: self)
-        addReleaseNotice(to: menu)
-        addSettingsItem(to: menu)
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        guard !isMenuOpening else { return }
+        isMenuOpening = true
+        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
+            guard let self else { return }
+            self.applyCachedPayload(cached)
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            self.configureMenu(menu, payload: self.payload)
+            self.statusItem.menu = menu
+            self.openMenu = menu
+            if self.gate.allowed { self.refresh() }
+            self.statusItem.button?.performClick(nil)
+            self.openMenu = nil
+            self.statusItem.menu = nil
+            self.isMenuOpening = false
+        }
     }
 
     private static func buildMenu(_ payload: Payload, target: QuotaBarApp) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        populateMenu(menu, payload: payload, target: target)
+        return menu
+    }
+
+    private static func populateMenu(_ menu: NSMenu, payload: Payload, target: QuotaBarApp) {
         let defaultColor = NSColor(white: isDarkAppearance ? 0.96 : 0.04, alpha: 1)
 
         for entry in payload.menu {
@@ -862,7 +1159,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             if entry.kind == "sub" { item.indentationLevel = 1 }
             menu.addItem(item)
         }
-        return menu
     }
 
     private static func releaseStatus(_ outcome: ReleaseCheckOutcome) -> String {
@@ -915,14 +1211,16 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func configureCursorToken() { _ = configureCredential(Self.spec(for: .cursor), service: Self.spec(for: .cursor).service) }
+    @objc private func configureCursorToken() {
+        configureCredential(Self.spec(for: .cursor), service: Self.spec(for: .cursor).service) { _ in }
+    }
     @objc private func configureDeepSeekKey(_ sender: NSMenuItem) {
         let s = Self.spec(for: .deepseek)
-        _ = configureCredential(s, service: (sender.representedObject as? String) ?? s.service)
+        configureCredential(s, service: (sender.representedObject as? String) ?? s.service) { _ in }
     }
     @objc private func configureClaudeKey(_ sender: NSMenuItem) {
         let s = Self.spec(for: .claude)
-        _ = configureCredential(s, service: (sender.representedObject as? String) ?? s.service)
+        configureCredential(s, service: (sender.representedObject as? String) ?? s.service) { _ in }
     }
 
     private func credentialStatus(for kind: SettingsFormLayout.CredentialKind, service: String) -> SettingsFormLayout.CredentialStatus {
@@ -934,8 +1232,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             ? .configured : .missing
     }
 
-    @discardableResult
-    private func configureCredential(_ spec: CredentialSpec, service: String) -> Bool {
+    private func configureCredential(_ spec: CredentialSpec, service: String,
+                                     completion: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = spec.title
         alert.informativeText = spec.hint
@@ -952,29 +1250,80 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         container.addSubview(pasteBtn)
         alert.accessoryView = container
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            completion(false)
+            return
+        }
 
         let secret = Self.normalizeToken(field.stringValue)
         guard !secret.isEmpty else {
             showMessage("没有输入内容", "请粘贴\(spec.noun)后重试。", style: .warning)
-            return false
+            completion(false)
+            return
         }
-        guard let result = verify(secret, spec: spec) else {
-            showMessage("\(spec.noun)校验失败", "脚本返回了无法解析的结果", style: .warning)
-            return false
+        guard gate.allowed else {
+            showMessage("\(spec.noun)校验失败", "已暂停：锁屏、睡眠或离线期间不验证", style: .warning)
+            completion(false)
+            return
         }
-        guard result.ok else {
-            showMessage("\(spec.noun)校验失败", result.error ?? "未知错误", style: .warning)
-            return false
+        let session: VerificationSession
+        do {
+            session = try VerificationSession()
+        } catch {
+            showMessage("\(spec.noun)校验失败", "无法创建验证许可", style: .warning)
+            completion(false)
+            return
         }
-        if let writeErr = writeToKeychain(secret, service: service) {
-            showMessage("写入 Keychain 失败", writeErr, style: .critical)
-            return false
+        verifySessions.append(session)
+        let script = scriptPath
+        let args = [spec.verifyFlag, "--permit", session.permitURL.path]
+        let input = Data(secret.utf8)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let handle: ProcessRunner.Handle? = session.isCancelled
+                ? nil
+                : ProcessRunner.launch(executable: script, arguments: args, stdin: input)
+            var registered = false
+            if let handle {
+                registered = session.adopt(handle)
+            }
+            let output = registered
+                ? handle?.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+                : nil
+            let wasCancelled = session.finish()
+            var result: VerifyResult?
+            if registered, !wasCancelled, let output, output.status == 0 {
+                result = try? JSONDecoder().decode(VerifyResult.self, from: output.data)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.verifySessions.removeAll { $0 === session }
+                // 途中锁屏/睡眠/离线/退出，或 finish 后撤权又恢复再回调：丢弃迟到结果，不写入 Keychain。
+                guard verificationResultAllowed(session, wasCancelled: wasCancelled, gate: self.gate) else {
+                    completion(false)
+                    return
+                }
+                guard let result else {
+                    self.showMessage("\(spec.noun)校验失败", "脚本返回了无法解析的结果", style: .warning)
+                    completion(false)
+                    return
+                }
+                guard result.ok else {
+                    self.showMessage("\(spec.noun)校验失败", result.error ?? "未知错误", style: .warning)
+                    completion(false)
+                    return
+                }
+                if let writeErr = self.writeToKeychain(secret, service: service) {
+                    self.showMessage("写入 Keychain 失败", writeErr, style: .critical)
+                    completion(false)
+                    return
+                }
+                if spec.kind == .commandcode { self.enableCommandCodeDetail() }
+                self.showMessage("配置成功", result.summary ?? "已保存。")
+                completion(true)
+                // 验证成功已写入同身份有效缓存，随后自动刷新只补到期项。
+                self.refresh()
+            }
         }
-        if spec.kind == .commandcode { enableCommandCodeDetail() }
-        showMessage("配置成功", result.summary ?? "已保存。")
-        refresh(manual: true)
-        return true
     }
 
     private func enableCommandCodeDetail() {
@@ -994,12 +1343,75 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         if let text = NSPasteboard.general.string(forType: .string) { tokenField?.stringValue = text }
     }
 
-    /// 设置页交互式校验独立于后台刷新 worker，避免与 30s 慢刷新争用同一串行通道冻住 UI。
-    private func verify(_ secret: String, spec: CredentialSpec) -> VerifyResult? {
-        guard let out = ProcessRunner.run(executable: scriptPath, arguments: [spec.verifyFlag], stdin: Data(secret.utf8), timeout: 20) else {
-            return nil
+    /// Antigravity 的真实重新验证：必须实际跑通 usage 查询，仅发现本机装有 agy 不算成功。
+    /// 优先走常驻 worker 同上下文验证，随后自动刷新复用本次结果；worker 不可用时再走单次进程。
+    private func verifyAgy(completion: @escaping (OnboardingGuide.AgyCheckResult) -> Void) {
+        guard gate.allowed else {
+            completion(.paused("已暂停：锁屏、睡眠或离线期间不验证"))
+            return
         }
-        return try? JSONDecoder().decode(VerifyResult.self, from: out.data)
+        let session: VerificationSession
+        do {
+            session = try VerificationSession()
+        } catch {
+            completion(.failed("脚本返回了无法解析的结果"))
+            return
+        }
+        guard let request = try? JSONSerialization.data(withJSONObject: [
+            "cmd": "verify", "kind": "agy", "secret": "", "permit": session.permitURL.path
+        ]) else {
+            completion(.failed("脚本返回了无法解析的结果"))
+            return
+        }
+        verifySessions.append(session)
+        let worker = self.worker
+        let script = scriptPath
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let outcome = worker.tryRequestUnlessBusy(request, timeout: refreshVerifyBudget)
+            var parsed: VerifyResult?
+            var busy = false
+            if outcome.busy {
+                busy = true
+            } else if let data = outcome.data {
+                parsed = try? JSONDecoder().decode(VerifyResult.self, from: data)
+            } else if verificationFallbackAllowed(session: session, worker: worker) {
+                let handle: ProcessRunner.Handle? = session.isCancelled
+                    ? nil
+                    : ProcessRunner.launch(executable: script, arguments: ["--verify-agy", "--permit", session.permitURL.path])
+                if let handle, session.adopt(handle) {
+                    let output = handle.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+                    if let output, output.status == 0 {
+                        parsed = try? JSONDecoder().decode(VerifyResult.self, from: output.data)
+                    }
+                }
+            }
+            let wasCancelled = session.finish()
+            var result: OnboardingGuide.AgyCheckResult = .failed("脚本返回了无法解析的结果")
+            if wasCancelled {
+                result = .paused("已暂停：锁屏、睡眠或离线期间不验证")
+            } else if busy {
+                result = OnboardingGuide.agyCheckResult(ok: false, error: "正在刷新，请稍后重试")
+            } else if let parsed {
+                result = OnboardingGuide.agyCheckResult(ok: parsed.ok, error: parsed.error)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.verifySessions.removeAll { $0 === session }
+                // 途中撤权、finish 后撤权恢复再回调：丢弃迟到结果，不更新验证状态。
+                guard verificationResultAllowed(session, wasCancelled: wasCancelled, gate: self.gate) else {
+                    completion(.paused("已暂停：锁屏、睡眠或离线期间不验证"))
+                    return
+                }
+                switch result {
+                case .success, .notLoggedIn, .notInstalled, .failed:
+                    self.agyCheckResult = result
+                case .paused, .rateLimited:
+                    break
+                }
+                completion(result)
+                if result.isSuccess { self.refresh() }
+            }
+        }
     }
 
     /// 与 Python normalize_token / normalize_claude_session 严格一致（修复 CE2：去引号 & 反向匹配 sessionKey=）。
@@ -1054,6 +1466,73 @@ extension QuotaBarApp {
 }
 #endif
 
+#if WORKER_SELFTEST
+fileprivate extension QuotaBarApp {
+    static func selfTestDecodePayload(_ json: String) -> Payload? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(Payload.self, from: data)
+    }
+
+    func selfTestSetup() {
+        _ = NSApplication.shared
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.addSubview(barView)
+    }
+
+    var selfTestPayloadValue: Payload? { payload }
+    var selfTestBarContent: QuotaBarContent { barView.content }
+
+    func selfTestOpenMenu(with payload: Payload) -> NSMenu {
+        self.payload = payload
+        let menu = NSMenu()
+        configureMenu(menu, payload: payload)
+        statusItem.menu = menu
+        openMenu = menu
+        return menu
+    }
+
+    func selfTestOpenMenuValue() -> NSMenu? { openMenu }
+    func selfTestApplyCached(_ cached: Payload?) { applyCachedPayload(cached) }
+
+    static func selfTestMenuTexts(_ menu: NSMenu) -> String {
+        menu.items.map { item in
+            let attributed = item.attributedTitle?.string ?? ""
+            return attributed.isEmpty ? item.title : attributed
+        }.joined(separator: "\n")
+    }
+
+    func selfTestShutdown() { worker.shutdown() }
+
+    func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String,
+                                  extraVerify: [(String, String)] = []) {
+        refreshRunner = RefreshRunner(worker: ReportWorker(scriptPath: missingWorker),
+                                      scriptPath: script, requestTimeout: 1, cacheTimeout: 1)
+        permit = permitURL
+        let activeRunner = refreshRunner
+        DispatchQueue.global().async {
+            _ = activeRunner.run(manual: false, path: permitURL.path, recover: false)
+        }
+        for (verifyScript, verifyPidFile) in extraVerify {
+            guard let handle = ProcessRunner.launch(executable: verifyScript, arguments: [verifyPidFile]),
+                  let session = try? VerificationSession(), session.register(handle) else {
+                preconditionFailure("exit cleanup verify fixture failed to launch")
+            }
+            verifySessions.append(session)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline && !FileManager.default.fileExists(atPath: pidFile) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        for (_, verifyPidFile) in extraVerify {
+            let verifyDeadline = Date().addingTimeInterval(3)
+            while Date() < verifyDeadline && !FileManager.default.fileExists(atPath: verifyPidFile) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+    }
+}
+#endif
+
 // MARK: - 入口
 
 #if PREVIEW
@@ -1061,6 +1540,28 @@ PreviewMain.run()
 #elseif WORKER_SELFTEST
 // 离屏自测 ReportWorker：中断退出、读超时、SIGPIPE 防崩溃、tryRequest 非阻塞。
 signal(SIGPIPE, SIG_IGN)
+if ProcessInfo.processInfo.environment["WANE_EXIT_CLEANUP_HOST"] == "1" {
+    let env = ProcessInfo.processInfo.environment
+    let script = env["WANE_EXIT_CLEANUP_SCRIPT"] ?? ""
+    let missingWorker = env["WANE_EXIT_CLEANUP_WORKER"] ?? ""
+    let permit = env["WANE_EXIT_CLEANUP_PERMIT"] ?? ""
+    let pidFile = env["WANE_EXIT_CLEANUP_PIDFILE"] ?? ""
+    let extraScript = env["WANE_EXIT_CLEANUP_VERIFY_SCRIPT"] ?? ""
+    let extraPids = [env["WANE_EXIT_CLEANUP_VERIFY_PID1"] ?? "", env["WANE_EXIT_CLEANUP_VERIFY_PID2"] ?? ""]
+        .filter { !$0.isEmpty }
+    var extraVerify: [(String, String)] = []
+    if !extraScript.isEmpty {
+        for extraPid in extraPids { extraVerify.append((extraScript, extraPid)) }
+    }
+    _ = NSApplication.shared
+    let hostApp = QuotaBarApp()
+    hostApp.selfTestStartExitCleanup(script: script, missingWorker: missingWorker,
+                                     permitURL: URL(fileURLWithPath: permit), pidFile: pidFile,
+                                     extraVerify: extraVerify)
+    // 调用宿主真实退出入口：先统一异步撤销全部句柄，再按共享单调截止时间等待，随后进程真正退出。
+    hostApp.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    exit(0)
+}
 do {
     let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
     let dir = URL(fileURLWithPath: base).appendingPathComponent("wane-worker-test-\(UUID().uuidString)")
@@ -1092,23 +1593,30 @@ do {
     precondition(gate.allowed)
     gate.asleep = true
     precondition(!gate.allowed)
+    gate.asleep = false
+    gate.online = false
+    precondition(!gate.allowed)
+    gate.online = true
+    precondition(gate.allowed)
     precondition(MenuDetailLayout.meterOrigin(percentRight: nil) + MenuDetailLayout.defaultMeterPoints
         + MenuRowMetrics.leadingInset + MenuRowMetrics.trailingInset == 340)
 
-    let retryScript = try writeScript("retry.sh", """
+    let eofLog = dir.appendingPathComponent("eof-calls.log").path
+    let eofScript = try writeScript("eof.sh", """
     #!/bin/sh
     read line
-    case "$line" in
-        *codexPermit*) exit 1 ;;
-        *) echo "$line" ;;
-    esac
+    echo "$line" >> "\(eofLog)"
+    exit 1
     """)
-    let retryWorker = ReportWorker(scriptPath: retryScript)
+    let eofWorker = ReportWorker(scriptPath: eofScript)
     let request = Data(#"{"cmd":"refresh","codexPermit":"test","recoverCodex":true}"#.utf8)
-    let response = retryWorker.request(request, timeout: 3)
-    precondition(response != nil && String(decoding: response!, as: UTF8.self).contains("refresh"))
-    precondition(!String(decoding: response!, as: UTF8.self).contains("recoverCodex"))
-    retryWorker.shutdown()
+    let eofResponse = eofWorker.request(request, timeout: 3)
+    precondition(eofResponse == nil, "EOF must not resend")
+    precondition(eofWorker.didSendLastRequest, "EOF request should be marked sent")
+    let eofCalls = ((try? String(contentsOfFile: eofLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    precondition(eofCalls == 1, "EOF resent request: \(eofCalls)")
+    eofWorker.shutdown()
 
     // 1. 31s 慢请求期间 shutdown() 必须 <1s 打断阻塞读；同时 tryRequest 非阻塞立即返回 nil。
     let slow = try writeScript("slow.sh", "#!/bin/sh\nread line\n/bin/sleep 31\necho '{\"ok\":true}'\n")
@@ -1150,7 +1658,707 @@ do {
     precondition(r3 == nil, "crashing worker should return nil without SIGPIPE death")
     w3.shutdown()
 
-    print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs)", shutElapsed, reqElapsed, tryElapsed, e2))
+    func waitUntilGone(_ pid: Int32, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+
+    func waitForFile(_ path: String, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: path) { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    // 4. PendingRefreshState 忙时合并多次请求但保留手动意图，并且只补一次。
+    var pending = PendingRefreshState()
+    if pending.take() != nil { preconditionFailure("empty pending state should return nil") }
+    pending.request(manual: false, recover: false)
+    pending.request(manual: true, recover: false)
+    pending.request(manual: true, recover: true)
+    if let next = pending.take() {
+        precondition(next.manual && next.recover, "pending manual/recover intent lost")
+    } else {
+        preconditionFailure("pending refresh missing")
+    }
+    if pending.take() != nil { preconditionFailure("pending refresh must be consumed once") }
+
+    // 5. 坏包后只读缓存，不重发 refresh 帧。
+    let malformedLog = dir.appendingPathComponent("malformed.log").path
+    let malformedScript = try writeScript("malformed.sh", """
+    #!/bin/sh
+    while read line; do
+      echo "$line" >> "\(malformedLog)"
+      case "$line" in
+        *'"cmd":"cached"'*) printf '%s\\n' '{"stale":false,"columns":[{"label":"WorkerCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+        *) printf '%s\\n' 'not-json' ;;
+      esac
+    done
+    """)
+    let malformedSingleLog = dir.appendingPathComponent("malformed-single.log").path
+    let malformedSingle = try writeScript("malformed-single.sh", """
+    #!/bin/sh
+    echo "$*" >> "\(malformedSingleLog)"
+    printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleRefresh","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    let malformedWorker = ReportWorker(scriptPath: malformedScript)
+    let malformedRunner = RefreshRunner(worker: malformedWorker, scriptPath: malformedSingle,
+                                        requestTimeout: 3, cacheTimeout: 2)
+    let malformedResult = malformedRunner.run(manual: false, path: "", recover: false)
+    precondition(malformedResult?.columns.first?.label == "WorkerCached",
+                 "bad packet should fall back to cached worker payload")
+    let malformedLines = ((try? String(contentsOfFile: malformedLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    precondition(malformedLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
+                 "refresh frame resent after bad packet: \(malformedLines)")
+    precondition(malformedLines.filter { $0.contains("\"cmd\":\"cached\"") }.count == 1,
+                 "cached frame missing: \(malformedLines)")
+    malformedWorker.shutdown()
+
+    // 6. EOF 后只读单次缓存，不重发 refresh。
+    let eofRunnerLog = dir.appendingPathComponent("eof-runner.log").path
+    let eofRunnerScript = try writeScript("eof-runner.sh", """
+    #!/bin/sh
+    read line
+    echo "$line" >> "\(eofRunnerLog)"
+    exit 1
+    """)
+    let eofSingleLog = dir.appendingPathComponent("eof-single.log").path
+    let eofSingleScript = try writeScript("eof-single.sh", """
+    #!/bin/sh
+    echo "$*" >> "\(eofSingleLog)"
+    case "$*" in
+      *--cached*) printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+      *) printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleRefresh","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+    esac
+    """)
+    let eofRunWorker = ReportWorker(scriptPath: eofRunnerScript)
+    let eofRunner = RefreshRunner(worker: eofRunWorker, scriptPath: eofSingleScript,
+                                  requestTimeout: 3, cacheTimeout: 2)
+    let eofRunResult = eofRunner.run(manual: false, path: "", recover: false)
+    precondition(eofRunResult?.columns.first?.label == "SingleCached",
+                 "EOF runner should return cached payload only")
+    let eofRunnerLines = ((try? String(contentsOfFile: eofRunnerLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    precondition(eofRunnerLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
+                 "EOF resend refresh: \(eofRunnerLines)")
+    let eofSingleArgs = ((try? String(contentsOfFile: eofSingleLog, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    precondition(eofSingleArgs.contains("--cached") && !eofSingleArgs.contains("--manual"),
+                 "EOF fallback did not request cache-only: \(eofSingleArgs)")
+    eofRunWorker.shutdown()
+
+    // 7. 快源 429 后慢源挂起超时：不重发 refresh，仅读缓存并清理 worker 进程。
+    let hangLog = dir.appendingPathComponent("hang.log").path
+    let hangFast = dir.appendingPathComponent("hang-429").path
+    let hangPid = dir.appendingPathComponent("hang.pid").path
+    let hangScript = try writeScript("hang.sh", """
+    #!/bin/sh
+    echo $$ > "\(hangPid)"
+    read line
+    echo "$line" >> "\(hangLog)"
+    echo "429" > "\(hangFast)"
+    exec /bin/sleep 2
+    """)
+    let hangSingle = try writeScript("hang-single.sh", """
+    #!/bin/sh
+    printf '%s\\n' '{"stale":false,"columns":[{"label":"CachedAfterTimeout","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    let hangWorker = ReportWorker(scriptPath: hangScript)
+    let hangRunner = RefreshRunner(worker: hangWorker, scriptPath: hangSingle,
+                                   requestTimeout: 0.8, cacheTimeout: 2)
+    let hangResult = hangRunner.run(manual: false, path: "", recover: false)
+    precondition(hangResult?.columns.first?.label == "CachedAfterTimeout")
+    precondition(FileManager.default.fileExists(atPath: hangFast))
+    let hangLines = ((try? String(contentsOfFile: hangLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    precondition(hangLines == 1, "slow-source timeout resent refresh: \(hangLines)")
+    precondition(hangRunner.isIdle)
+    if let pidText = try? String(contentsOfFile: hangPid, encoding: .utf8),
+       let pid = Int32(pidText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        precondition(waitUntilGone(pid, timeout: 2), "hung worker pid \(pid) survived cleanup")
+    } else {
+        preconditionFailure("hung worker pid file missing")
+    }
+    hangWorker.shutdown()
+
+    // 8. runScript 完整回退路径：worker 无法启动时走单次脚本，并清理进程状态。
+    let missingWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-worker.sh").path)
+    let fallbackLog = dir.appendingPathComponent("fallback.log").path
+    let fallbackPid = dir.appendingPathComponent("fallback.pid").path
+    let fallbackScript = try writeScript("fallback.sh", """
+    #!/bin/sh
+    echo $$ > "\(fallbackPid)"
+    echo "$*" >> "\(fallbackLog)"
+    printf '%s\\n' '{"stale":false,"columns":[{"label":"FallbackSingle","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    let fallbackRunner = RefreshRunner(worker: missingWorker, scriptPath: fallbackScript,
+                                       requestTimeout: 1, cacheTimeout: 1)
+    let fallbackPermit = dir.appendingPathComponent("fallback.permit").path
+    precondition(FileManager.default.createFile(atPath: fallbackPermit, contents: nil))
+    let fallbackResult = fallbackRunner.run(manual: true, path: fallbackPermit, recover: false)
+    precondition(fallbackResult?.columns.first?.label == "FallbackSingle")
+    precondition(fallbackRunner.isIdle, "fallback left active process state")
+    let fallbackArgs = ((try? String(contentsOfFile: fallbackLog, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    precondition(fallbackArgs.contains("--json") && fallbackArgs.contains("--manual")
+                 && fallbackArgs.contains("--permit") && fallbackArgs.contains(fallbackPermit),
+                 "single-shot fallback args wrong: \(fallbackArgs)")
+    let missingPermitResult = fallbackRunner.run(manual: false, path: dir.appendingPathComponent("missing.permit").path, recover: false)
+    precondition(missingPermitResult == nil, "single-shot must recheck permit before spawning")
+    let fallbackArgsAfter = ((try? String(contentsOfFile: fallbackLog, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    precondition(fallbackArgsAfter == fallbackArgs, "missing permit still spawned single-shot")
+    if let pidText = try? String(contentsOfFile: fallbackPid, encoding: .utf8),
+       let pid = Int32(pidText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        precondition(waitUntilGone(pid, timeout: 1), "single-shot process \(pid) not cleaned up")
+    }
+    missingWorker.shutdown()
+
+    // 9. 单次脚本运行中终止：不遗留进程和 active 状态。
+    let stopPid = dir.appendingPathComponent("stop.pid").path
+    let stopScript = try writeScript("stop.sh", """
+    #!/bin/sh
+    echo $$ > "\(stopPid)"
+    exec /bin/sleep 5
+    """)
+    let stopWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-stop-worker.sh").path)
+    let stopRunner = RefreshRunner(worker: stopWorker, scriptPath: stopScript,
+                                   requestTimeout: 1, cacheTimeout: 1)
+    let stopSem = DispatchSemaphore(value: 0)
+    var stopResult: Payload? = nil
+    DispatchQueue.global().async {
+        stopResult = stopRunner.run(manual: false, path: "", recover: false)
+        stopSem.signal()
+    }
+    precondition(waitForFile(stopPid, timeout: 2), "single-shot did not start")
+    let stopPidValue = Int32(((try? String(contentsOfFile: stopPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    stopRunner.terminate()
+    _ = stopSem.wait(timeout: .now() + 3)
+    precondition(stopResult == nil, "terminated single-shot should return nil")
+    precondition(stopRunner.isIdle, "terminated runner kept active process state")
+    if stopPidValue > 0 {
+        precondition(waitUntilGone(stopPidValue, timeout: 2), "single-shot pid \(stopPidValue) survived terminate")
+    }
+    stopWorker.shutdown()
+
+    // 10. 异步缓存读取不阻塞调用线程；worker 忙时回退单次缓存读。
+    let cacheScript = try writeScript("cache.sh", """
+    #!/bin/sh
+    if [ "$1" = "--worker" ]; then
+      while read line; do
+        case "$line" in
+          *'"cmd":"slow"'*) exec /bin/sleep 1 ;;
+          *'"cmd":"cached"'*) printf '%s\\n' '{"stale":false,"columns":[{"label":"WorkerCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+        esac
+      done
+    else
+      printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    fi
+    """)
+    let cacheWorker = ReportWorker(scriptPath: cacheScript)
+    let busyDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = cacheWorker.request(Data(#"{"cmd":"slow"}"#.utf8), timeout: 5)
+        busyDone.signal()
+    }
+    Thread.sleep(forTimeInterval: 0.15)
+    let completionQueue = DispatchQueue(label: "wane.cache.selftest")
+    let cacheDone = DispatchSemaphore(value: 0)
+    var cachePayload: Payload? = nil
+    let loadStart = Date()
+    loadCachedPayloadForMenu(worker: cacheWorker, scriptPath: cacheScript,
+                             completionQueue: completionQueue) { payload in
+        cachePayload = payload
+        cacheDone.signal()
+    }
+    let callElapsed = Date().timeIntervalSince(loadStart)
+    precondition(callElapsed < 0.1, "cache load blocked caller: \(callElapsed)s")
+    let waited = cacheDone.wait(timeout: .now() + 2)
+    let cacheElapsed = Date().timeIntervalSince(loadStart)
+    precondition(waited == .success, "cache completion timed out")
+    precondition(cachePayload?.columns.first?.label == "SingleCached",
+                 "busy worker menu cache should fall back to cache-only single-shot")
+    precondition(cacheElapsed < 0.8, "busy menu cache waited for slow worker: \(cacheElapsed)s")
+    cacheWorker.shutdown()
+    _ = busyDone.wait(timeout: .now() + 3)
+
+    // 11. Swift 外层超时先触发：回收整个进程组（含忽略 SIGTERM 的子孙进程）。
+    precondition(refreshVerifyBudget >= 5 + 30 + 5, "verify outer budget must cover agy probe+usage")
+    let groupChildPid = dir.appendingPathComponent("group-child.pid").path
+    let groupScript = try writeScript("group-parent.sh", """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\(groupChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    /bin/sleep 30
+    """)
+    let outerStart = Date()
+    let outerResult = ProcessRunner.run(executable: groupScript, arguments: [], timeout: 0.8)
+    let outerElapsed = Date().timeIntervalSince(outerStart)
+    precondition(outerResult == nil, "outer timeout should return nil")
+    precondition(outerElapsed < 2.5, "outer timeout took too long: \(outerElapsed)s")
+    precondition(waitForFile(groupChildPid, timeout: 1), "descendant pid file missing")
+    let groupChildValue = Int32(((try? String(contentsOfFile: groupChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(groupChildValue > 0)
+    precondition(waitUntilGone(groupChildValue, timeout: 2),
+                 "descendant pid \(groupChildValue) survived outer timeout")
+
+    // 12. 父进程先退出时，同组子孙进程也会被清理。
+    let exitChildPid = dir.appendingPathComponent("exit-child.pid").path
+    let exitGroupScript = try writeScript("group-exit-parent.sh", """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\(exitChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    while [ ! -s "\(exitChildPid)" ]; do /bin/sleep 0.01; done
+    echo parent-done
+    exit 0
+    """)
+    let exitRun = ProcessRunner.run(executable: exitGroupScript, arguments: [], timeout: 5)
+    precondition(exitRun?.status == 0, "parent exit should preserve status")
+    precondition(String(data: exitRun?.data ?? Data(), encoding: .utf8)?.contains("parent-done") == true)
+    let exitChildValue = Int32(((try? String(contentsOfFile: exitChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(exitChildValue > 0)
+    precondition(waitUntilGone(exitChildValue, timeout: 2),
+                 "descendant pid \(exitChildValue) survived parent exit")
+
+    // 13. 验证取消（外部撤销许可）回收整个进程组，并丢弃迟到结果。
+    let verifyChildPid = dir.appendingPathComponent("verify-child.pid").path
+    let verifyScript = try writeScript("verify-group.sh", """
+    #!/bin/sh
+    /bin/sh -c 'echo $$ > "\(verifyChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    /bin/sleep 30
+    """)
+    let session = try VerificationSession()
+    precondition(FileManager.default.fileExists(atPath: session.permitURL.path))
+    guard let verifyHandle = ProcessRunner.launch(executable: verifyScript, arguments: []) else {
+        preconditionFailure("verification handle launch failed")
+    }
+    precondition(session.register(verifyHandle), "verification session rejected fresh handle")
+    let verifySem = DispatchSemaphore(value: 0)
+    var verifyOutput: ProcessRunner.Output? = nil
+    DispatchQueue.global().async {
+        verifyOutput = verifyHandle.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
+        verifySem.signal()
+    }
+    precondition(waitForFile(verifyChildPid, timeout: 2), "verification child did not start")
+    let verifyChildValue = Int32(((try? String(contentsOfFile: verifyChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    session.cancel()
+    let verifyWasCancelled = session.finish()
+    _ = verifySem.wait(timeout: .now() + 3)
+    precondition(verifyWasCancelled, "verification session did not mark cancellation")
+    precondition(verifyOutput == nil, "cancelled verification kept late output")
+    precondition(!FileManager.default.fileExists(atPath: session.permitURL.path),
+                 "cancelled verification kept permit file")
+    precondition(waitUntilGone(verifyChildValue, timeout: 2),
+                 "verification descendant pid \(verifyChildValue) survived cancel")
+
+    // 13b. Swift Handle → Python 信号处理 + 线程池 → 独立进程组忽略 TERM 替身：
+    // 取消等待后 400ms，子孙 PID 必须已不存在。
+    let pyChildPid = dir.appendingPathComponent("py-cancel-child.pid").path
+    let pyGroupScript = try writeScript("py-cancel-worker.py", #"""
+    import os, signal, subprocess, sys, threading, time
+    from concurrent.futures import ThreadPoolExecutor
+    child_pid_path = sys.argv[1]
+    stopping = False
+    lock = threading.Lock()
+    def handle(signum, frame):
+        global stopping
+        with lock:
+            stopping = True
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, handle)
+    signal.signal(signal.SIGINT, handle)
+    def child_task():
+        script = 'trap "" TERM; echo $$ > "%s"; while :; do /bin/sleep 1; done' % child_pid_path
+        p = subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            while p.poll() is None:
+                with lock:
+                    stop = stopping
+                if stop:
+                    break
+                time.sleep(0.1)
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 0.2
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(p.pid, 0)
+                    time.sleep(0.01)
+                except OSError:
+                    break
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(child_task)
+        while True:
+            with lock:
+                if stopping:
+                    break
+            time.sleep(0.1)
+    """#)
+    guard let pyHandle = ProcessRunner.launch(executable: "/usr/bin/python3", arguments: [pyGroupScript, pyChildPid]) else {
+        preconditionFailure("python cancel fixture failed to launch")
+    }
+    let pyWaitSem = DispatchSemaphore(value: 0)
+    var pyWaitOutput: ProcessRunner.Output? = nil
+    DispatchQueue.global().async {
+        pyWaitOutput = pyHandle.wait(timeout: 10)
+        pyWaitSem.signal()
+    }
+    precondition(waitForFile(pyChildPid, timeout: 3), "python cancel fixture child did not start")
+    let pyChildValue = Int32(((try? String(contentsOfFile: pyChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(pyChildValue > 0, "python cancel fixture pid missing")
+    let pyCancelStart = Date()
+    pyHandle.cancel()
+    let pyCancelElapsed = Date().timeIntervalSince(pyCancelStart)
+    precondition(pyCancelElapsed < 0.1, "normal cancel must stay async: \(pyCancelElapsed)s")
+    precondition(pyWaitSem.wait(timeout: .now() + 3) == .success, "cancelled python wait did not return")
+    precondition(pyWaitOutput == nil, "cancelled python wait kept output")
+    Thread.sleep(forTimeInterval: 0.4)
+    let pyChildAlive = !(kill(pyChildValue, 0) != 0 && errno == ESRCH)
+    if pyChildAlive { _ = Darwin.kill(pyChildValue, SIGKILL) }
+    precondition(!pyChildAlive, "python descendant pid \(pyChildValue) survived cancel wait + 400ms")
+
+    // 13c. 验证会话已撤销时注册失败仍执行 cancel+wait 回收整个进程组。
+    let rejectPid = dir.appendingPathComponent("verify-reject.pid").path
+    let rejectScript = try writeScript("verify-reject.sh", """
+    #!/bin/sh
+    echo $$ > "\(rejectPid)"
+    exec /bin/sleep 30
+    """)
+    let rejectSession = try VerificationSession()
+    guard let rejectHandle = ProcessRunner.launch(executable: rejectScript, arguments: []) else {
+        preconditionFailure("reject fixture failed to launch")
+    }
+    precondition(waitForFile(rejectPid, timeout: 2), "reject fixture did not start")
+    let rejectPidValue = Int32(((try? String(contentsOfFile: rejectPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(rejectPidValue > 0, "reject fixture pid missing")
+    rejectSession.cancel()
+    precondition(!rejectSession.adopt(rejectHandle), "cancelled verification session adopted handle")
+    precondition(waitUntilGone(rejectPidValue, timeout: 2),
+                 "rejected verification handle pid \(rejectPidValue) survived cancel+wait")
+
+    // 13d. 故意超预算：清理在后台异步进行，cancelAndWait 只按单调截止时间有界返回。
+    let overBudgetPid = dir.appendingPathComponent("over-budget.pid").path
+    let overBudgetScript = try writeScript("over-budget.sh", """
+    #!/bin/sh
+    echo $$ > "\(overBudgetPid)"
+    trap "" TERM
+    while :; do /bin/sleep 1; done
+    """)
+    guard let overBudgetHandle = ProcessRunner.launch(executable: overBudgetScript, arguments: []) else {
+        preconditionFailure("over-budget fixture failed to launch")
+    }
+    precondition(waitForFile(overBudgetPid, timeout: 2), "over-budget fixture did not start")
+    let overBudgetPidValue = Int32(((try? String(contentsOfFile: overBudgetPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    precondition(overBudgetPidValue > 0, "over-budget fixture pid missing")
+    let overBudgetStart = Date()
+    let overBudgetDone = overBudgetHandle.cancelAndWait(timeout: 0.1)
+    let overBudgetElapsed = Date().timeIntervalSince(overBudgetStart)
+    precondition(!overBudgetDone, "over-budget cleanup unexpectedly completed within 0.1s")
+    precondition(overBudgetElapsed < 0.3,
+                 "cancelAndWait blocked caller past budget: \(overBudgetElapsed)s")
+    precondition(overBudgetHandle.waitForCleanup(timeout: 3), "over-budget cleanup did not finish")
+    precondition(waitUntilGone(overBudgetPidValue, timeout: 2),
+                 "over-budget pid \(overBudgetPidValue) survived async cleanup")
+    print(String(format: "exit-cleanup over-budget timeout=0.100s elapsed=%.3fs done_within_budget=NO final_gone=YES",
+                 overBudgetElapsed))
+
+    // 13e. 多句柄共享同一单调截止时间，不按句柄重复累加预算。
+    let multiScript = try writeScript("multi-budget.sh", """
+    #!/bin/sh
+    echo $$ > "$1"
+    trap "" TERM
+    while :; do /bin/sleep 1; done
+    """)
+    var multiHandles: [ProcessRunner.Handle] = []
+    var multiPids: [Int32] = []
+    for idx in 0..<3 {
+        let multiPidPath = dir.appendingPathComponent("multi-\(idx).pid").path
+        guard let multiHandle = ProcessRunner.launch(executable: multiScript, arguments: [multiPidPath]) else {
+            preconditionFailure("multi-handle fixture failed to launch")
+        }
+        precondition(waitForFile(multiPidPath, timeout: 2), "multi-handle fixture did not start")
+        let multiPid = Int32(((try? String(contentsOfFile: multiPidPath, encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        precondition(multiPid > 0, "multi-handle fixture pid missing")
+        multiHandles.append(multiHandle)
+        multiPids.append(multiPid)
+    }
+    let sharedDeadline = ProcessRunner.monotonicDeadline(after: 0.2)
+    for handle in multiHandles { handle.cancel() }
+    let multiStart = Date()
+    let multiAllDone = ProcessRunner.waitForCleanup(of: multiHandles, until: sharedDeadline)
+    let multiElapsed = Date().timeIntervalSince(multiStart)
+    precondition(!multiAllDone, "multi-handle cleanup unexpectedly completed within 0.2s")
+    precondition(multiElapsed < 0.45,
+                 "multi-handle wait repeated per-handle budget: \(multiElapsed)s for \(multiHandles.count) handles")
+    for handle in multiHandles {
+        precondition(handle.waitForCleanup(timeout: 3), "multi-handle async cleanup did not finish")
+    }
+    for multiPid in multiPids {
+        precondition(waitUntilGone(multiPid, timeout: 2),
+                     "multi-handle pid \(multiPid) survived async cleanup")
+    }
+    print(String(format: "exit-cleanup multi-handle count=%d budget=0.200s elapsed=%.3fs shared_bounded=YES all_gone=YES",
+                 multiHandles.count, multiElapsed))
+
+    // 14. 单次刷新取消时清理父进程与忽略 SIGTERM 的子孙进程。
+    let runnerParentPid = dir.appendingPathComponent("runner-parent.pid").path
+    let runnerChildPid = dir.appendingPathComponent("runner-child.pid").path
+    let runnerGroupScript = try writeScript("runner-group.sh", """
+    #!/bin/sh
+    echo $$ > "\(runnerParentPid)"
+    /bin/sh -c 'echo $$ > "\(runnerChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+    wait
+    """)
+    let runnerGroupWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-group-worker.sh").path)
+    let runnerGroup = RefreshRunner(worker: runnerGroupWorker, scriptPath: runnerGroupScript,
+                                    requestTimeout: 1, cacheTimeout: 1)
+    let runnerSem = DispatchSemaphore(value: 0)
+    var runnerGroupResult: Payload? = nil
+    DispatchQueue.global().async {
+        runnerGroupResult = runnerGroup.run(manual: false, path: "", recover: false)
+        runnerSem.signal()
+    }
+    precondition(waitForFile(runnerParentPid, timeout: 2), "runner group parent did not start")
+    precondition(waitForFile(runnerChildPid, timeout: 2), "runner group child did not start")
+    let runnerParentValue = Int32(((try? String(contentsOfFile: runnerParentPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    let runnerChildValue = Int32(((try? String(contentsOfFile: runnerChildPid, encoding: .utf8)) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    runnerGroup.terminate()
+    _ = runnerSem.wait(timeout: .now() + 3)
+    precondition(runnerGroupResult == nil, "cancelled single-shot should return nil")
+    precondition(runnerGroup.isIdle, "cancelled single-shot kept active state")
+    if runnerParentValue > 0 {
+        precondition(waitUntilGone(runnerParentValue, timeout: 2),
+                     "single-shot parent pid \(runnerParentValue) survived terminate")
+    }
+    if runnerChildValue > 0 {
+        precondition(waitUntilGone(runnerChildValue, timeout: 2),
+                     "single-shot descendant pid \(runnerChildValue) survived terminate")
+    }
+    runnerGroupWorker.shutdown()
+
+    // 15. 离线/隐藏数字：缓存双失败不复用旧 payload；已展开菜单重建后保留设置入口。
+    let oldMenuPayload = QuotaBarApp.selfTestDecodePayload(
+        #"{"stale":false,"columns":[{"label":"DeepSeek","value":"¥88.60"},{"label":"Cursor","value":"12%"}],"menu":[{"kind":"item","title":"DeepSeek ¥88.60"},{"kind":"item","title":"Cursor 12%"}],"alerts":[],"notificationsEnabled":false}"#)!
+    let prunedMenuPayload = QuotaBarApp.selfTestDecodePayload(
+        #"{"stale":false,"columns":[{"label":"DeepSeek","value":"¥12.00"}],"menu":[{"kind":"item","title":"DeepSeek ¥12.00"}],"alerts":[],"notificationsEnabled":false}"#)!
+    let menuApp = QuotaBarApp()
+    menuApp.selfTestSetup()
+    let openMenu = menuApp.selfTestOpenMenu(with: oldMenuPayload)
+    let beforeMenuText = QuotaBarApp.selfTestMenuTexts(openMenu)
+    precondition(beforeMenuText.contains("Cursor 12%") && beforeMenuText.contains("设置 Settings"),
+                 "initial open menu missing values or settings entry: \(beforeMenuText)")
+    menuApp.selfTestApplyCached(prunedMenuPayload)
+    let prunedMenuText = QuotaBarApp.selfTestMenuTexts(openMenu)
+    precondition(prunedMenuText.contains("DeepSeek ¥12.00"), "open menu not refreshed after window expiry")
+    precondition(!prunedMenuText.contains("Cursor 12%"), "expired value remained in open menu")
+    precondition(prunedMenuText.contains("设置 Settings"), "settings entry lost after window expiry")
+    menuApp.selfTestApplyCached(nil)
+    precondition(menuApp.selfTestPayloadValue == nil, "cache dual failure reused old payload")
+    if case .error = menuApp.selfTestBarContent {
+        // expected hidden-number error state
+    } else {
+        preconditionFailure("cache dual failure did not hide numbers")
+    }
+    let hiddenMenu = menuApp.selfTestOpenMenuValue() ?? openMenu
+    let hiddenMenuText = QuotaBarApp.selfTestMenuTexts(hiddenMenu)
+    precondition(hiddenMenuText.contains("设置 Settings"), "settings entry missing after hiding numbers")
+    precondition(!hiddenMenuText.contains("DeepSeek ¥12.00") && !hiddenMenuText.contains("Cursor 12%"),
+                 "old values reused after cache dual failure: \(hiddenMenuText)")
+    menuApp.selfTestShutdown()
+
+    // 16. finish 后撤权、恢复、再回调时，迟到验证结果仍不得采纳。
+    let lateSession = try VerificationSession()
+    let lateWasCancelled = lateSession.finish()
+    lateSession.cancel()
+    var recoveredGate = SessionGate()
+    recoveredGate.observe(["kCGSSessionOnConsoleKey": true])
+    recoveredGate.online = true
+    precondition(!lateWasCancelled && recoveredGate.allowed)
+    precondition(!verificationResultAllowed(lateSession, wasCancelled: lateWasCancelled, gate: recoveredGate),
+                 "finished-then-revoked verification result must not be adopted after recovery")
+
+    // 17. 设置 agy 验证优先走常驻 worker；随后刷新复用同一 worker 进程上下文。
+    let agyWorkerLog = dir.appendingPathComponent("agy-verify-worker.log").path
+    let agyWorkerScript = try writeScript("agy-verify-worker.sh", """
+    #!/bin/sh
+    while read line; do
+      echo "$$ $line" >> "\(agyWorkerLog)"
+      case "$line" in
+        *'"cmd":"verify"'*) printf '%s\\n' '{"ok":true,"summary":"Gemini 5h 25.0%"}' ;;
+        *'"cmd":"refresh"'*) printf '%s\\n' '{"stale":false,"columns":[{"label":"Antigravity","value":"25%"}],"menu":[],"alerts":[],"notificationsEnabled":false}' ;;
+        *) printf '%s\\n' '{"ok":false,"error":"unknown"}' ;;
+      esac
+    done
+    """)
+    let agyWorker = ReportWorker(scriptPath: agyWorkerScript)
+    let agySession = try VerificationSession()
+    let agyVerifyRequest = try JSONSerialization.data(withJSONObject: [
+        "cmd": "verify", "kind": "agy", "secret": "", "permit": agySession.permitURL.path
+    ])
+    let agyVerifyOutcome = agyWorker.tryRequestUnlessBusy(agyVerifyRequest, timeout: 3)
+    precondition(!agyVerifyOutcome.busy && agyVerifyOutcome.data != nil,
+                 "agy verify did not use resident worker")
+    let agyRefreshRequest = Data(#"{"cmd":"refresh","manual":false,"codexPermit":"","recoverCodex":false}"#.utf8)
+    let agyRefreshOutcome = agyWorker.tryRequestUnlessBusy(agyRefreshRequest, timeout: 3)
+    precondition(!agyRefreshOutcome.busy && agyRefreshOutcome.data != nil,
+                 "agy refresh did not reuse resident worker")
+    precondition(!agySession.finish(), "fresh agy session should not be cancelled")
+    let agyWorkerLines = ((try? String(contentsOfFile: agyWorkerLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    precondition(agyWorkerLines.count == 2, "agy verify/refresh command count wrong: \(agyWorkerLines)")
+    let agyVerifyFields = agyWorkerLines[0].split(separator: " ", maxSplits: 1).map(String.init)
+    let agyRefreshFields = agyWorkerLines[1].split(separator: " ", maxSplits: 1).map(String.init)
+    precondition(agyVerifyFields.count == 2 && agyRefreshFields.count == 2
+                 && agyVerifyFields[0] == agyRefreshFields[0],
+                 "agy verify and refresh did not share resident worker context: \(agyWorkerLines)")
+    let agyVerifyJSON = try JSONSerialization.jsonObject(with: Data(agyVerifyFields[1].utf8)) as? [String: Any]
+    let agyRefreshJSON = try JSONSerialization.jsonObject(with: Data(agyRefreshFields[1].utf8)) as? [String: Any]
+    precondition(agyVerifyJSON?["cmd"] as? String == "verify"
+                 && agyVerifyJSON?["kind"] as? String == "agy"
+                 && agyVerifyJSON?["permit"] as? String == agySession.permitURL.path,
+                 "agy verify request payload wrong: \(agyVerifyFields)")
+    precondition(agyRefreshJSON?["cmd"] as? String == "refresh",
+                 "agy refresh request payload wrong: \(agyRefreshFields)")
+    agyWorker.shutdown()
+
+    // 17b. 已发送到 worker 的验证帧遇 EOF/退出时不得回退单次进程重发。
+    let eofVerifyLog = dir.appendingPathComponent("verify-eof.log").path
+    let eofVerifyScript = try writeScript("verify-eof.sh", """
+    #!/bin/sh
+    read line
+    echo "$line" >> "\(eofVerifyLog)"
+    exit 1
+    """)
+    let eofVerifyWorker = ReportWorker(scriptPath: eofVerifyScript)
+    let eofVerifySession = try VerificationSession()
+    let eofVerifyRequest = try JSONSerialization.data(withJSONObject: [
+        "cmd": "verify", "kind": "agy", "secret": "", "permit": eofVerifySession.permitURL.path
+    ])
+    let eofVerifyOutcome = eofVerifyWorker.tryRequestUnlessBusy(eofVerifyRequest, timeout: 3)
+    precondition(!eofVerifyOutcome.busy && eofVerifyOutcome.data == nil, "EOF verify should return no data")
+    precondition(eofVerifyWorker.didSendLastRequest, "EOF verify request should be marked sent")
+    precondition(!verificationFallbackAllowed(session: eofVerifySession, worker: eofVerifyWorker),
+                 "EOF-sent verify must not fall back to single-shot")
+    let eofVerifyLines = ((try? String(contentsOfFile: eofVerifyLog, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    precondition(eofVerifyLines == 1, "EOF verify resent: \(eofVerifyLines)")
+    eofVerifyWorker.shutdown()
+
+    // 17c. worker 未能启动（验证帧未写出）时才允许回退单次进程。
+    let unsentWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-verify-worker.sh").path)
+    let unsentSession = try VerificationSession()
+    let unsentOutcome = unsentWorker.tryRequestUnlessBusy(eofVerifyRequest, timeout: 1)
+    precondition(!unsentOutcome.busy && unsentOutcome.data == nil)
+    precondition(!unsentWorker.didSendLastRequest)
+    precondition(verificationFallbackAllowed(session: unsentSession, worker: unsentWorker),
+                 "unsent verify should be allowed to fall back")
+    unsentWorker.shutdown()
+
+    // 18. 宿主真正退出前先统一异步撤销全部句柄并按共享单调截止时间等待；
+    // 外部观察者带超时检查刷新父子 PID 与额外验证句柄均已回收。
+    for hostRun in 1...2 {
+        let runTag = "exit-host-\(hostRun)"
+        let hostParentPid = dir.appendingPathComponent("\(runTag)-parent.pid").path
+        let hostChildPid = dir.appendingPathComponent("\(runTag)-child.pid").path
+        let hostScript = try writeScript("\(runTag)-group.sh", """
+        #!/bin/sh
+        echo $$ > "\(hostParentPid)"
+        /bin/sh -c 'echo $$ > "\(hostChildPid)"; trap "" TERM; while :; do /bin/sleep 1; done' &
+        wait
+        """)
+        let hostVerifyPid1 = dir.appendingPathComponent("\(runTag)-verify1.pid").path
+        let hostVerifyPid2 = dir.appendingPathComponent("\(runTag)-verify2.pid").path
+        let hostVerifyScript = try writeScript("\(runTag)-verify.sh", """
+        #!/bin/sh
+        echo $$ > "$1"
+        trap "" TERM
+        while :; do /bin/sleep 1; done
+        """)
+        let hostPermit = dir.appendingPathComponent("\(runTag).permit").path
+        precondition(FileManager.default.createFile(atPath: hostPermit, contents: nil))
+        let hostProcess = Process()
+        hostProcess.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).standardizedFileURL
+        var hostEnv = ProcessInfo.processInfo.environment
+        hostEnv["WANE_EXIT_CLEANUP_HOST"] = "1"
+        hostEnv["WANE_EXIT_CLEANUP_SCRIPT"] = hostScript
+        hostEnv["WANE_EXIT_CLEANUP_WORKER"] = dir.appendingPathComponent("missing-exit-worker.sh").path
+        hostEnv["WANE_EXIT_CLEANUP_PERMIT"] = hostPermit
+        hostEnv["WANE_EXIT_CLEANUP_PIDFILE"] = hostParentPid
+        hostEnv["WANE_EXIT_CLEANUP_VERIFY_SCRIPT"] = hostVerifyScript
+        hostEnv["WANE_EXIT_CLEANUP_VERIFY_PID1"] = hostVerifyPid1
+        hostEnv["WANE_EXIT_CLEANUP_VERIFY_PID2"] = hostVerifyPid2
+        hostProcess.environment = hostEnv
+        let hostExitSem = DispatchSemaphore(value: 0)
+        hostProcess.terminationHandler = { _ in hostExitSem.signal() }
+        let hostStart = Date()
+        try hostProcess.run()
+        let hostWait = hostExitSem.wait(timeout: .now() + 5.0)
+        if hostWait != .success {
+            hostProcess.terminationHandler = nil
+            hostProcess.terminate()
+            Thread.sleep(forTimeInterval: 0.2)
+            if hostProcess.isRunning { _ = Darwin.kill(hostProcess.processIdentifier, SIGKILL) }
+            preconditionFailure("\(runTag) host exit exceeded external observer timeout")
+        }
+        let hostElapsed = Date().timeIntervalSince(hostStart)
+        precondition(hostProcess.terminationStatus == 0,
+                     "host exit status \(hostProcess.terminationStatus)")
+        precondition(!FileManager.default.fileExists(atPath: hostPermit),
+                     "host exit kept refresh permit")
+        func readPid(_ path: String) -> Int32 {
+            Int32(((try? String(contentsOfFile: path, encoding: .utf8)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        }
+        let hostParentValue = readPid(hostParentPid)
+        let hostChildValue = readPid(hostChildPid)
+        let hostVerifyValue1 = readPid(hostVerifyPid1)
+        let hostVerifyValue2 = readPid(hostVerifyPid2)
+        precondition(hostParentValue > 0, "\(runTag) parent pid missing")
+        precondition(hostChildValue > 0, "\(runTag) child pid missing")
+        precondition(hostVerifyValue1 > 0, "\(runTag) verify pid 1 missing")
+        precondition(hostVerifyValue2 > 0, "\(runTag) verify pid 2 missing")
+        // 测试宿主此时已真正退出，由外部观察者带超时检查全部父子 PID。
+        precondition(waitUntilGone(hostParentValue, timeout: 2),
+                     "\(runTag) parent pid \(hostParentValue) survived host exit")
+        precondition(waitUntilGone(hostChildValue, timeout: 2),
+                     "\(runTag) child pid \(hostChildValue) survived host exit")
+        precondition(waitUntilGone(hostVerifyValue1, timeout: 2),
+                     "\(runTag) verify pid \(hostVerifyValue1) survived host exit")
+        precondition(waitUntilGone(hostVerifyValue2, timeout: 2),
+                     "\(runTag) verify pid \(hostVerifyValue2) survived host exit")
+        print(String(format: "exit-cleanup host-run=%d host_exit=%.3fs parent_gone=YES child_gone=YES verify_gone=YES",
+                     hostRun, hostElapsed))
+    }
+
+    print(String(format: "worker self-test ok (shutdown=%.3fs, interrupt=%.3fs, try=%.4fs, timeout=%.3fs, cache_load=%.3fs)",
+                 shutElapsed, reqElapsed, tryElapsed, e2, cacheElapsed))
 } catch {
     fputs("worker self-test failed: \(error)\n", stderr)
     exit(1)

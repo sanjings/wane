@@ -171,7 +171,7 @@ pkill -f "Wane.app/Contents/MacOS/wane"
 | Grok Bot 一周额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus` | 与 Cursor 同一条 Keychain token，不另配 | 旧套餐上的独立一周额度。有已用百分比时，菜单栏在 Models / Others 后再加一格。下拉里放在「重置倒计时」之后，自带「重置时间 · 倒计时」。没有额度或请求失败时省略，不影响 Cursor 双池 |
 | DeepSeek 余额 | `api.deepseek.com/user/balance`（官方公开接口） | macOS Keychain 中的 API Key | |
 | Claude 订阅用量 | `claude.ai/api/organizations`，再 `claude.ai/api/organizations/{uuid}/usage` | macOS Keychain 中的 `sessionKey`（默认 service `claude-session-key`） | 用量页用的未公开接口。已用百分比，不是 API 余额。见下文「配置 Claude 密钥」 |
-| Antigravity 额度 | 本机官方 `agy --print /usage --output-format json` | 无需另配。登录态留在官方 Antigravity | 每 5 分钟一次。不读 OAuth，不自己请求 Google。见下文「Antigravity 额度」 |
+| Antigravity 额度 | 本机官方 `agy usage --json`（仅在明确旧版不支持时回退 `agy --print /usage --output-format json`） | 无需另配。登录态留在官方 Antigravity | 每 5 分钟一次。不读 OAuth，不自己请求 Google。见下文「Antigravity 额度」 |
 | Command Code 额度 | `https://api.commandcode.ai` 的 `GET /v1/billing/credits` 与 `GET /v1/billing/subscriptions`（`Authorization: Bearer <key>`，固定 `User-Agent: Wane/0.4.1`） | macOS Keychain 中的 API Key（默认 service `commandcode-api-key`），需在设置或引导里配置一次；不读取 CLI 登录文件 | 5 小时 / 周滚动窗口 + 月度额度或余额；月度 Form A 在订阅 active 且 `currentPeriodEnd` 为有效未来时间时显示月结时间与倒计时，Form B 只显示一行余额且不显示日期；只读这两个 GET，不调用 `/v1/usage/summary`，无需 `orgId`/`whoami`。核心路径、字段、认证头与错误体已用授权 Key 只读核对通过，需自定义 User-Agent（urllib 默认 UA 会被 Cloudflare 403）；取消状态不影响月结时间显示。套餐月度上限表来自官方 CLI v1.96.2，需随官方套餐调整维护（见下文「Command Code 额度与配置」） |
 
 **关于 Cursor 凭证的边界（重要）**：额度用的 token **不从 Cursor 内部存储读取，也不解密**。
@@ -236,7 +236,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `commandcode.menu` / `commandcode.detail` | `false` | 菜单栏、详情是否显示 Command Code。默认都关；首次配置验证通过后详情自动打开，菜单栏保持默认关闭，可在设置里手动改回 |
 | `commandcode.enabled` | `false` | 同上。没有 `menu` 和 `detail` 时两处都跟着它；关闭或没有 Key 时不发任何网络请求 |
 | `commandcode.keychainService` | `commandcode-api-key` | Keychain 条目的服务名 |
-| `display.cacheSeconds.fetch` | `300` | 网络类数据源的缓存秒数（最低 60 秒，低于 60 秒会被自动钳制） |
+| `display.cacheSeconds.fetch` | 无（新建按分组默认） | 显式设置全局抓取周期；历史显式值（包括 300 秒）保留；未设置时 Codex、Antigravity（agy）、DeepSeek、Command Code 默认 300 秒，Cursor 与 Grok Bot 共用 600 秒，Claude 保持原周期 300 秒；Codex 自动夹在 300–600 秒；任何来源最低 60 秒 |
 | `codex.cliPath` | 自动查找 | 可指定官方 codex 可执行文件的绝对路径。显式路径无效时停止查找 |
 | `display.showBars` | `true` | 下拉菜单中是否显示进度条 |
 | `display.barWidth` | `8` | 进度条格数 |
@@ -246,17 +246,17 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `notifications.enabled` | `true` | 为 true 时，ChatGPT 与 Claude 的 5 小时和周额度、Claude 下拉里的模型周额度和额外用量、Cursor 的合计、两个模型池和 Grok Bot、Antigravity 各额度桶的已用百分比、DeepSeek 余额、Command Code 的 5 小时和周额度达到上面的阈值（或 Command Code 官方标记为超限）时，各发一条本机系统通知。Command Code 月度额度/余额不发通知，也不做趋势预测；月度 Form A 的月结时间仅作展示。同一阈值在同一重置周期只发一次；掉下去又在 30 分钟内回来不重复发。把阈值调低后，下一轮刷新按新阈值再判断。`false` 则不发。通知失败不影响菜单栏取数。Claude 不另设开关或阈值 |
 | `update.auto` | `false` | 为 true 时，菜单里的新版本可以下载、校验，确认后替换当前 Release 目录。默认关闭，只打开 Release 页面 |
 
-**刷新节奏**：App 每 60 秒调用一次取数脚本；网络类（Cursor 双池与 Grok Bot、DeepSeek、Claude、Antigravity、Command Code）由 300 秒
-缓存挡住不重复发请求。Command Code 关闭或没有 Key 时零网络请求。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档缓存。Antigravity 到点才运行一次官方 `agy --print /usage`，超时 30 秒。ChatGPT 按上次尝试计时，自动查询间隔限制在 300 至 600 秒。
+**刷新节奏**：App 每 60 秒调用一次取数脚本；启动和打开菜单先展示有效的同身份本地缓存，只向已到期的数据源发起查询。一字不差的旧值不会在窗口重置后继续显示：过期窗口按窗口分别隐藏。默认周期为 Codex、Antigravity（agy）、DeepSeek、Command Code 每 300 秒，Cursor / Grok Bot 共用 600 秒，Claude 保持原周期 300 秒（显式 `display.cacheSeconds.fetch` 优先保留，Codex 取值夹在 300–600 秒）。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档周期。Antigravity 到点才运行官方命令（优先 `agy usage --json`，仅在明确旧版不支持时回退 `agy --print /usage --output-format json`），超时 30 秒。ChatGPT 按上次尝试计时，网络失败时保留有效快照并按周期延长重试间隔。Command Code 关闭或没有 Key 时零网络请求。
 
-**手动刷新**：点「手动刷新」时无视普通缓存 TTL，立即重取已启用的数据源。为避免误触引发风控，网络类数据源有 10 秒防连点：10 秒内再次手动刷新只显示已有结果、不重复发请求。
+**手动刷新**：点「手动刷新」时只跳过普通缓存 TTL，立即重取已启用的数据源；401/403 暂停、429 退避和网络失败等待等更严保护仍然生效。为避免误触引发风控，网络类数据源有 10 秒防连点：10 秒内再次手动刷新只显示已有结果、不重复发请求。
 
-**防风控机制**：为避免在凭据失效、风控拦截或限流期间高频重打未公开接口，程序内置四项保护：
+**防风控机制**：为避免在凭据失效、风控拦截或限流期间高频重打未公开接口，程序内置五项保护：
 
-- **401 / 403 同凭据熔断**：Claude、Cursor、DeepSeek、Command Code 返回 HTTP 401 或 403（含 Cloudflare / 风控 403）时，会在 `cache/state.json` 记录熔断状态与当前凭据的 SHA-256 指纹（不保存凭据原文）。熔断期间后台定时刷新会跳过该数据源的远程请求并维持原有错误提示；更换凭据，或点击「手动刷新」/ 通过配置弹窗重新验证后解除并重新请求。
-- **429 指数退避**：网络数据源返回 HTTP 429 时进入冷却期，按 15 分钟 → 30 分钟 → 60 分钟（封顶）指数退避；若响应带有合法 `Retry-After`（秒数或 HTTP 日期），取较大值并同样以 60 分钟封顶。冷却期内跳过远程请求并继续用缓存降级展示，成功取数后重置退避计数；除 ChatGPT 外，「手动刷新」可绕过退避尝试一次。
+- **401 / 403 同凭据熔断**：Claude、Cursor、DeepSeek、Command Code 返回 HTTP 401 或 403（含 Cloudflare / 风控 403）时，会在 `cache/state.json` 记录熔断状态与当前凭据的 SHA-256 指纹（不保存凭据原文）。熔断期间自动刷新和手动刷新都跳过该数据源的远程请求并维持原有错误提示；更换凭据，或通过配置弹窗明确验证成功后解除并重新请求。
+- **429 指数退避**：网络数据源和 Antigravity 返回 HTTP 429 时进入冷却期，按 15 分钟 → 30 分钟 → 60 分钟（封顶）指数退避；若响应带有合法 `Retry-After`（秒数或 HTTP 日期），取较大值并同样以 60 分钟封顶。退避写入状态，跨重启、手动刷新或重新验证都不可绕过；成功取数后重置退避计数。
 - **手动刷新 10 秒防连点**：网络类数据源在 10 秒内连续手动刷新时只返回已有结果，不重复发请求，ChatGPT 同样受限。
-- **抓取缓存最低 60 秒**：`display.cacheSeconds.fetch` 默认 300 秒，无论在 `config.json` 还是设置面板中都强制不低于 60 秒，设置面板低于 60 秒时会显式提示并钳制为 60 秒。
+- **网络失败延长重试**：失败时保留当前凭据身份下的有效值，并按来源周期翻倍延长下一次自动重试间隔（封顶 6 小时）；手动刷新同样不绕过正在等待的失败间隔。
+- **抓取缓存最低 60 秒**：显式 `display.cacheSeconds.fetch` 或设置面板中的值无论在 `config.json` 还是设置面板中都强制不低于 60 秒；新建或缺省使用分组默认周期。
 
 ### Command Code 额度与配置
 
@@ -344,9 +344,9 @@ urllib 默认 `Python-urllib/...` User-Agent 会被 Cloudflare 返回 HTTP 403�
 
 ### Antigravity 额度
 
-本机需要已登录的官方 Antigravity CLI（命令名是 `agy`）。官方安装包放在 `~/.local/bin`，Homebrew 放在 `/opt/homebrew/bin` 或 `/usr/local/bin`。菜单栏作为登录项启动时，PATH 里没有这些目录，程序会按这个顺序自己找。菜单栏每 5 分钟执行一次 `agy --print /usage --output-format json`。登录和向 Google 的请求都发生在这个官方命令里，本程序不读 OAuth，也不自己发请求。`/usage` 不返回套餐名。
+本机需要已登录的官方 Antigravity CLI（命令名是 `agy`）。官方安装包放在 `~/.local/bin`，Homebrew 放在 `/opt/homebrew/bin` 或 `/usr/local/bin`。菜单栏作为登录项启动时，PATH 里没有这些目录，程序会按这个顺序自己找。菜单栏默认每 5 分钟优先执行官方 `agy usage --json`；仅当本地帮助明确表明是旧版不支持该子命令时，才回退原官方命令 `agy --print /usage --output-format json`。失败后不在同一次刷新里改跑第二条命令，直到下一次到期重试。登录和向 Google 的请求都发生在这个官方命令里，本程序不读 OAuth，也不自己发请求。`/usage` 不返回套餐名。
 
-菜单栏是 Gemini 5 小时和 Gemini 7 天的已用百分比，颜色看这两格里较高的一格。详情里再列出 Argon 每周额度，以及 Claude 和 GPT 共用的 5 小时、7 天。不认识的额度桶不显示。没登录时这个命令会打出登录链接并干等，程序看到后马上结束它，链接不留下，这一列显示未登录。没装官方命令，或 30 秒内没有返回时，这一列显示不可用，其余照常。没装时下一分钟再查；其余失败等 5 分钟再试，所以登录后最多 5 分钟才会出数。默认两处都关，在设置里分开勾选「菜单栏」和「详情」。
+菜单栏是 Gemini 5 小时和 Gemini 7 天的已用百分比，颜色看这两格里较高的一格。详情里再列出 Argon 每周额度，以及 Claude 和 GPT 共用的 5 小时、7 天。不认识的额度桶不显示。没登录时这个命令会打出登录链接并干等，程序看到后马上结束它，链接不留下，这一列显示未登录。没装官方命令，或 30 秒内没有返回时，这一列显示不可用，其余照常。没装时下一分钟再查；其余失败按周期延长重试，所以登录后最多等下一次到期才会出数。默认两处都关，在设置里分开勾选「菜单栏」和「详情」。
 
 ### 配置 DeepSeek 密钥
 
@@ -683,7 +683,7 @@ APP_VERSION=0.4.4 bash native/package.sh
 Cursor 的额度接口（月度双池，以及 Grok Bot 周额度 `GetSandUsageStatus`）为**未公开的逆向接口**，可能随上游版本变更而失效；
 ChatGPT 的额度数据依赖 Codex CLI 的 app-server 协议，同样可能随版本变更；
 Claude 的订阅用量来自 claude.ai 用量页的未公开接口（`/api/organizations/{uuid}/usage`），同样可能变更。它不是 Admin API，也不是预付费余额；
-DeepSeek 余额接口为官方公开接口。Antigravity 额度来自本机官方 `agy --print /usage`，每 5 分钟一次。Command Code 接口路径、字段、认证头与错误体已用授权 Key 只读核对通过（需固定自定义 User-Agent 避免 urllib 默认 UA 被 Cloudflare 403，无需 `orgId`/`whoami`），取消状态不影响月结时间显示，真实 Keychain / 真机 UI / 通知待真机验证；套餐月度上限表来自官方 CLI v1.96.2，需随官方调整维护。程序已对字段做容错处理，取不到时降级显示而非崩溃。
+DeepSeek 余额接口为官方公开接口。Antigravity 额度来自本机官方 `agy usage --json`（明确旧版不支持时回退 `agy --print /usage`），默认每 5 分钟一次。Command Code 接口路径、字段、认证头与错误体已用授权 Key 只读核对通过（需固定自定义 User-Agent 避免 urllib 默认 UA 被 Cloudflare 403，无需 `orgId`/`whoami`），取消状态不影响月结时间显示，真实 Keychain / 真机 UI / 通知待真机验证；套餐月度上限表来自官方 CLI v1.96.2，需随官方调整维护。程序已对字段做容错处理，取不到时降级显示而非崩溃。
 
 ---
 

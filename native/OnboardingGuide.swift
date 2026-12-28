@@ -62,6 +62,15 @@ enum OnboardingGuide {
             }
         }
 
+        /// 填入后怎么验证的小标题。
+        var verifyHeading: String {
+            switch self {
+            case .codex: return "检查登录状态"
+            case .agy: return "验证额度"
+            case .claude, .cursor, .deepseek, .commandcode: return "填入后立即验证"
+            }
+        }
+
         /// 填入后怎么立即验证。
         var verify: String {
             switch self {
@@ -70,7 +79,7 @@ enum OnboardingGuide {
             case .claude:
                 return "填入后点「配置并立即验证」：先向 claude.ai 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有密钥。"
             case .agy:
-                return "点「立即验证」检查本机能否找到 agy；未登录时对应列保持不可用，其余数据源照常。"
+                return "点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。"
             case .cursor:
                 return "填入后点「配置并立即验证」：先向 Cursor 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有 token。"
             case .deepseek:
@@ -258,6 +267,99 @@ enum OnboardingGuide {
 }
 
 extension OnboardingGuide {
+    /// Antigravity 真实校验结果：区分未安装、暂停、限流、未登录，并复用既有准确反馈。
+    enum AgyCheckResult: Equatable {
+        case success
+        case notInstalled
+        case paused(String)
+        case rateLimited(String)
+        case notLoggedIn
+        case failed(String)
+
+        var isSuccess: Bool {
+            if case .success = self { return true }
+            return false
+        }
+
+        var notice: String? {
+            switch self {
+            case .success: return nil
+            case .notInstalled:
+                return "还没找到 agy 命令：请先安装并登录官方 Antigravity CLI，再验证，或跳过此步。"
+            case .paused(let reason):
+                return reason.isEmpty ? "已暂停：锁屏、睡眠或离线期间不验证" : reason
+            case .rateLimited(let reason):
+                return reason.isEmpty ? "请求受限，稍后自动重试" : reason
+            case .notLoggedIn:
+                return "未登录"
+            case .failed(let reason):
+                return reason.isEmpty ? "验证失败" : reason
+            }
+        }
+    }
+
+    private static let agyWarningPattern =
+        #"(?i)\boptional[-_\s]+plugin\b|\bplugin\b[^\n]{0,80}\b(?:optional|notice|skipp?ed|disabled|ignored|deprecated)\b|\boptional\b[^\n]{0,80}\bplugin\b"#
+
+    static func isAgyAuthFailure(_ message: String) -> Bool {
+        for line in message.split(separator: "\n", omittingEmptySubsequences: false) {
+            let raw = String(line)
+            if raw.range(of: agyWarningPattern, options: .regularExpression) != nil { continue }
+            let low = raw.lowercased()
+            if low.contains("未登录") || low.contains("登录已过期") || low.contains("登录失效")
+                || low.contains("重新登录") || low.contains("请登录")
+                || low.contains("authentication") || low.contains("unauthorized")
+                || low.contains("not logged in") || low.contains("login required")
+                || low.contains("please log in") || low.contains("please login")
+                || low.contains("please sign in")
+                || low.contains("invalid token") || low.contains("invalid session")
+                || low.contains("invalid credential")
+                || low.contains("http 401") || low.contains("http 403") || low.contains("403 forbidden")
+                || low.contains("401 unauthorized") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func agyCheckResult(ok: Bool, error: String?) -> AgyCheckResult {
+        if ok { return .success }
+        let message = (error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if message.contains("已暂停") || message.contains("锁屏") || message.contains("睡眠") || message.contains("正在刷新") {
+            return .paused(message.isEmpty ? "已暂停：锁屏、睡眠或离线期间不验证" : message)
+        }
+        if message.contains("受限") || message.contains("限流") || message.contains("429") || message.contains("频繁") {
+            return .rateLimited(message.isEmpty ? "请求受限，稍后自动重试" : message)
+        }
+        if message.contains("未安装") || message.contains("找不到") {
+            return .notInstalled
+        }
+        if isAgyAuthFailure(message) {
+            return .notLoggedIn
+        }
+        return .failed(message.isEmpty ? "验证失败" : message)
+    }
+
+    /// 仅鉴权失败依据才显示登录过期；普通超时、解析失败保留准确失败反馈，状态不误报过期。
+    static func agyEnvironmentStatus(installed: Bool, result: AgyCheckResult?) -> SettingsFormLayout.CredentialStatus {
+        if result == .success { return .configured }
+        guard installed else { return .missing }
+        if case .notLoggedIn? = result { return .invalid }
+        return .missing
+    }
+
+    /// 引导同屏展示状态和提示：状态标签与失败原因同时返回，互不覆盖。
+    struct AgyGuideFeedback: Equatable {
+        let status: SettingsFormLayout.CredentialStatus
+        let statusText: String
+        let notice: String?
+    }
+
+    static func agyGuideFeedback(installed: Bool, result: AgyCheckResult?) -> AgyGuideFeedback {
+        let status = agyEnvironmentStatus(installed: installed, result: result)
+        return AgyGuideFeedback(status: status, statusText: "当前状态：\(status.badgeText)", notice: result?.notice)
+    }
+
     static func codexDescription(_ status: String) -> String {
         switch status {
         case "正常": return "就绪"
