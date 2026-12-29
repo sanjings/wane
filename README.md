@@ -493,9 +493,9 @@ open "$PROJ/native/Wane.app"
 
 请按上文「配置 Claude（官方 statusLine）」启用 statusLine 串接。
 
-**显示 `Claude 不可用 · 登录已过期`**
+**显示 `Claude 不可用`**
 
-登录已过期，或已经退出 claude.ai。重新从 Cookie 里复制 `sessionKey`。保存前会先验证，通过后覆盖原来那条。
+请重新启用 statusLine 串接或检查 Claude Code 是否已登录。
 
 **显示 `Command Code · 未配置密钥` 或 `Command Code 不可用`**
 
