@@ -712,7 +712,7 @@ class WorkflowStructureTest(unittest.TestCase):
 
     def test_ci_workflow_excludes_tag_push_and_runs_tests(self):
         text = self.read(".github/workflows/ci.yml")
-        self.assertIn('branches:\n      - "**"', text)
+        self.assertIn('  push:\n    branches:\n      - main', text)
         self.assertIn("lib/release_workflow_test.py", text)
 
     def test_workflows_parse_when_pyyaml_available(self):
