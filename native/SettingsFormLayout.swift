@@ -277,6 +277,7 @@ enum SettingsFormLayout {
         case lowBalance
         case showBars
         case barWidth
+        case refreshPreset
         case autoUpdate
         case updateHelp
         case checkUpdate
@@ -305,7 +306,7 @@ enum SettingsFormLayout {
         Section(title: "通知", advanced: false, rows: [.notifications, .notificationHelp]),
         Section(title: "阈值", advanced: false, rows: [.warn, .danger, .lowBalance]),
         Section(title: "更新", advanced: false, rows: [.autoUpdate, .updateHelp, .checkUpdate, .updateStatus]),
-        Section(title: "显示", advanced: false, rows: [.showBars, .barWidth]),
+        Section(title: "显示", advanced: false, rows: [.refreshPreset, .showBars, .barWidth]),
         Section(
             title: "高级",
             advanced: true,
@@ -348,6 +349,7 @@ enum SettingsFormLayout {
         case .claudeService: return "Claude 钥匙串服务名"
         case .commandcodeService: return "Command Code 钥匙串服务名"
         case .cacheFetch: return "网络缓存（秒）"
+        case .refreshPreset: return "刷新频率"
         case .configPath: return "配置文件"
         case .source, .credential, .commandcodeHelp, .credentialHelp, .notifications, .notificationHelp, .showBars,
              .autoUpdate, .updateHelp, .checkUpdate, .updateStatus, .advancedHint:

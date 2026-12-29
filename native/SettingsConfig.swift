@@ -102,6 +102,27 @@ enum ConfigStore {
         }
     }
 
+    struct RefreshPreset: RawRepresentable, Equatable, Hashable, ExpressibleByStringLiteral, CaseIterable {
+        var rawValue: String
+        static let auto = RefreshPreset(rawValue: "auto")
+        static let eco = RefreshPreset(rawValue: "eco")
+        static let manual = RefreshPreset(rawValue: "manual")
+        static var allCases: [RefreshPreset] { [.auto, .eco, .manual] }
+
+        init(rawValue: String) {
+            let v = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if v == "eco" || v == "manual" { self.rawValue = v }
+            else { self.rawValue = "auto" }
+        }
+
+        init(stringLiteral value: String) { self.init(rawValue: value) }
+
+        static func parse(_ raw: Any?) -> RefreshPreset {
+            if let s = raw as? String { return RefreshPreset(rawValue: s) }
+            return .auto
+        }
+    }
+
     struct Form {
         var places: [SettingsFormLayout.SourceID: SourcePlaces]
         var keychainService: String
@@ -118,6 +139,7 @@ enum ConfigStore {
         var autoUpdate: Bool
         var notificationsEnabled: Bool
         var sourceOrder: [SettingsFormLayout.SourceID]
+        var refreshPreset: RefreshPreset = .auto
 
         func places(for source: SettingsFormLayout.SourceID) -> SourcePlaces {
             places[source] ?? SourcePlaces(menu: Self.defaultOn(source), detail: Self.defaultOn(source))
@@ -179,9 +201,11 @@ enum ConfigStore {
                 danger: ConfigStore.readNumber(thresholds?["danger"], default: 80),
                 autoUpdate: ConfigStore.readBool((root["update"] as? NSDictionary)?["auto"], default: false),
                 notificationsEnabled: ConfigStore.readBool((root["notifications"] as? NSDictionary)?["enabled"], default: true),
-                sourceOrder: SettingsFormLayout.normalizeSourceOrder((display?["sourceOrder"] as? [Any])?.compactMap { $0 as? String }))
+                sourceOrder: SettingsFormLayout.normalizeSourceOrder((display?["sourceOrder"] as? [Any])?.compactMap { $0 as? String }),
+                refreshPreset: ConfigStore.RefreshPreset.parse((root["refreshPreset"] as? String) ?? (display?["refreshPreset"] as? String)),
+        )
         }
-
+	
         func write(into root: NSMutableDictionary) {
             for s in SettingsFormLayout.SourceID.allCases {
                 let sec = ConfigStore.child(s.rawValue, in: root)
@@ -219,6 +243,7 @@ enum ConfigStore {
             thresholds["danger"] = danger
             ConfigStore.child("update", in: root)["auto"] = autoUpdate
             ConfigStore.child("notifications", in: root)["enabled"] = notificationsEnabled
+            root["refreshPreset"] = refreshPreset.rawValue
         }
     }
 }
