@@ -36,7 +36,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private lazy var detect = NSButton(title: "重新检测", target: self, action: #selector(checkCodex))
     private var claudeStatusLineState = SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
     private var claudeStatusLineBusy = false
-    private var claudeModePopup: NSPopUpButton?
+    // (removed claudeModePopup: only statusLine channel remains)
     private var claudeStatusLineBox: NSStackView?
     private var claudeStatusLineButton: NSButton?
     private var claudeStatusLineReenableButton: NSButton?
@@ -438,30 +438,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // MARK: Claude 数据来源（statusLine / sessionKey）
 
     private func selectedClaudeMode() -> ConfigStore.ClaudeMode {
-        claudeModePopup?.indexOfSelectedItem == 0 ? .statusline : .sessionKey
+        .statusline
     }
 
     private func makeClaudeModeControls(initialMode: ConfigStore.ClaudeMode) -> NSView {
         claudeStatusLineState = claudeStatusLineStatus()
-
-        let modeLabel = NSTextField(labelWithString: SettingsFormLayout.claudeModeLabel)
-        modeLabel.font = .systemFont(ofSize: 12)
-        modeLabel.textColor = .secondaryLabelColor
-
-        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        popup.controlSize = .small
-        popup.font = .systemFont(ofSize: 12)
-        popup.addItems(withTitles: [
-            SettingsFormLayout.claudeModeStatusLineTitle,
-            SettingsFormLayout.claudeModeSessionKeyTitle,
-        ])
-        popup.selectItem(at: initialMode == .statusline ? 0 : 1)
-        popup.target = self
-        popup.action = #selector(claudeModeChanged(_:))
-        popup.identifier = NSUserInterfaceItemIdentifier("claude.mode")
-        claudeModePopup = popup
-
-        let modeRow = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [modeLabel, popup])
 
         let toggleBtn = NSButton(
             title: claudeStatusLineState.buttonTitle,
@@ -501,7 +482,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         box.edgeInsets = NSEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
         claudeStatusLineBox = box
 
-        let wrapper = makeStack(.vertical, spacing: 6, alignment: .leading, views: [modeRow, box])
+        let wrapper = makeStack(.vertical, spacing: 6, alignment: .leading, views: [box])
         wrapper.edgeInsets = NSEdgeInsets(top: 2, left: 20, bottom: 2, right: 0)
         renderClaudeStatusLine()
         return wrapper
@@ -527,23 +508,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         resizeDocument()
     }
 
-    @objc private func claudeModeChanged(_ sender: NSPopUpButton) {
-        if selectedClaudeMode() == .statusline {
-            claudeStatusLineState = claudeStatusLineStatus()
-        }
-        renderClaudeStatusLine()
-    }
-
-    private func persistClaudeMode(_ mode: ConfigStore.ClaudeMode) {
-        do {
-            let root = try ConfigStore.load(from: configPath)
-            let cl = ConfigStore.child("claude", in: root)
-            cl["mode"] = mode.rawValue
-            try ConfigStore.save(root, to: configPath)
-        } catch {
-            // 配置保存失败时不阻断 statusLine 开关反馈
-        }
-    }
+    // claudeModeChanged / persistClaudeMode removed: only statusLine channel remains.
 
     @objc private func toggleClaudeStatusLineClicked() {
         guard !claudeStatusLineBusy else { return }
@@ -584,8 +549,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             } else {
                 self.claudeStatusLineState = newState
                 if enable && newState.enabled {
-                    self.claudeModePopup?.selectItem(at: 0)
-                    self.persistClaudeMode(.statusline)
                     self.onSaved()
                 } else if !enable && !newState.enabled {
                     self.onSaved()
@@ -855,8 +818,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 self.claudeStatusLineBusy = false
                 self.claudeStatusLineState = newState
                 if newState.enabled {
-                    self.claudeModePopup?.selectItem(at: 0)
-                    self.persistClaudeMode(.statusline)
                     self.onSaved()
                     self.renderClaudeStatusLine()
                     if self.guideSession?.current == .claude {

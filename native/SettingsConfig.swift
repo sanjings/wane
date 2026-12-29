@@ -91,14 +91,10 @@ enum ConfigStore {
     }
 
     enum ClaudeMode: String, Equatable {
-        case sessionKey
         case statusline
 
         static func parse(_ raw: Any?) -> ClaudeMode {
-            if let s = raw as? String, s == ClaudeMode.statusline.rawValue {
-                return .statusline
-            }
-            return .sessionKey
+            return .statusline
         }
     }
 
@@ -127,7 +123,7 @@ enum ConfigStore {
         var places: [SettingsFormLayout.SourceID: SourcePlaces]
         var keychainService: String
         var claudeKeychainService: String
-        var claudeMode: ClaudeMode = .sessionKey
+        var claudeMode: ClaudeMode = .statusline
         var commandcodeKeychainService: String
         var lowBalanceThreshold: NSNumber
         var showBars: Bool

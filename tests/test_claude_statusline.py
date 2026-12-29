@@ -373,8 +373,8 @@ class ClaudeStatusLineTest(unittest.TestCase):
             "claude": {"enabled": True, "menu": True, "detail": True, "mode": "statusline"},
         })
         self.assertEqual(report.claude_mode(cfg), "statusline")
-        # 存量未设 mode 默认 sessionKey
-        self.assertEqual(report.claude_mode(report.normalize_config({"claude": {"enabled": True}})), "sessionKey")
+        # 存量未设 mode 默认 statusline（旧 sessionKey 渠道已下线）
+        self.assertEqual(report.claude_mode(report.normalize_config({"claude": {"enabled": True}})), "statusline")
 
         with mock.patch.object(report, "CACHE_DIR", self.cache_dir), \
              mock.patch.object(report, "STATE_PATH", os.path.join(self.cache_dir, "state.json")), \

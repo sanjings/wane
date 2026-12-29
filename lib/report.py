@@ -88,7 +88,7 @@ DEFAULT_CONFIG = {
     "cursor": {"enabled": True},
     "deepseek": {"enabled": True, "keychainService": "deepseek-api-key", "lowBalanceThreshold": 20.0},
     "codex": {"enabled": True},
-    "claude": {"enabled": True, "mode": CLAUDE_MODE_SESSION_KEY, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
+    "claude": {"enabled": True, "mode": CLAUDE_MODE_STATUSLINE, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
     "agy": {"enabled": False},
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
     "display": {"cacheSeconds": {}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
@@ -347,7 +347,7 @@ def normalize_config(user_cfg):
         ds["keychainService"] = "deepseek-api-key"
     cl = cfg["claude"] if isinstance(cfg.get("claude"), dict) else dict(DEFAULT_CONFIG["claude"])
     cfg["claude"] = cl
-    cl["mode"] = CLAUDE_MODE_STATUSLINE if cl.get("mode") == CLAUDE_MODE_STATUSLINE else CLAUDE_MODE_SESSION_KEY
+    cl["mode"] = CLAUDE_MODE_STATUSLINE
     cfg["refreshPreset"] = preset
     return cfg
 
@@ -552,10 +552,7 @@ def claude_service_name(cfg):
 
 
 def claude_mode(cfg):
-    section = cfg.get("claude") if isinstance(cfg, dict) else None
-    if isinstance(section, dict) and section.get("mode") == CLAUDE_MODE_STATUSLINE:
-        return CLAUDE_MODE_STATUSLINE
-    return CLAUDE_MODE_SESSION_KEY
+    return CLAUDE_MODE_STATUSLINE
 
 
 def load_claude_statusline_data(now=None):
