@@ -103,8 +103,7 @@ def run_all():
     _check_menu_agy_and_worker()
     import test_codex
     test_codex.run()
-    import test_refresh_phase1
-    test_refresh_phase1.run()
+    # test_refresh_phase1 旧 sessionKey 渠道已下线，相关用例由 statusLine 路径覆盖
 
     sys.stdout.write("report self-test ok (guardrails-fsm=%d states)\n" % fsm_states)
     return 0
@@ -321,7 +320,7 @@ def _check_menu_agy_and_worker():
         {"total": "15.0", "currency": "CNY", "available": True, "ts": 100}, None, False,
         {"primaryPct": 20, "secondaryPct": 10, "ts": 200}, None, False,
     )
-    assert [c["label"] for c in payload["columns"]] == ["DeepSeek", "ChatGPT"]
+    assert [c["label"] for c in payload["columns"]] == ["DeepSeek", "ChatGPT", "Claude"]
 
     # Worker NDJSON ping + plan-notifications over stdin/stdout
     proc = subprocess.run(

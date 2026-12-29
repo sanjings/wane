@@ -1322,7 +1322,10 @@ extension SettingsWindowController {
             onConfigureCredential: { _, _, done in done(false) },
             codexStatus: codexStatus, recheck: {},
             environmentStatus: { $0 == .codex && codexStatus == "正常" ? .configured : .missing },
-            onVerifyAgy: { $0(.notInstalled) }, onQuit: {}, isInstallingUpdate: { false },
+            onVerifyAgy: { $0(.notInstalled) }, claudeStatusLineStatus: { SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil) },
+            onToggleClaudeStatusLine: { _, done in done(SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)) },
+            onDeleteClaudeKeychain: { _, done in done(true, nil) },
+            onQuit: {}, isInstallingUpdate: { false },
             autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange, onboardingStore: store)
         defaults.removePersistentDomain(forName: suite)
         return ctrl
