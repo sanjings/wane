@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -335,6 +337,9 @@ def _check_menu_agy_and_worker():
     # WorkerContext Keychain cache thread safety & pre-pool fingerprint snapshot
     _check_worker_keychain_concurrency()
 
+    # Unified 5h window display (Plan A): ChatGPT / Antigravity / Command Code
+    _check_five_hour_window_unified()
+
 
 def _check_worker_keychain_concurrency():
     from concurrent.futures import ThreadPoolExecutor
@@ -368,6 +373,218 @@ def _check_worker_keychain_concurrency():
             list(pool.map(worker, range(8)))
     finally:
         report._keychain_db_fingerprint = orig_fp
+
+
+def _check_five_hour_window_unified():
+    """Verify Plan A across ChatGPT, Antigravity, and Command Code for:
+    1. Live idle 0% (no future resetsAt) -> 0.0% without reset row.
+    2. Expired cache (now >= resetsAt) -> never forge 0.0%, use -- placeholder.
+    3. Single-window missing -> fixed dual slots with -- in menubar & panel.
+    """
+    now = time.time()
+    future_7d = int(now + 86400)
+    future_5h = int(now + 3600)
+    past = int(now - 60)
+
+    cfg = report.normalize_config({
+        "cursor": {"enabled": False},
+        "deepseek": {"enabled": False},
+        "claude": {"enabled": False},
+        "codex": {"enabled": True, "menu": True, "detail": True},
+        "agy": {"enabled": True, "menu": True, "detail": True},
+        "commandcode": {"enabled": True, "menu": True, "detail": True},
+    })
+
+    def col_map(payload):
+        return {c["label"]: c["value"] for c in payload["columns"]}
+
+    def menu_lines(payload):
+        lines = []
+        for entry in payload["menu"]:
+            if entry.get("kind") == "sep":
+                continue
+            if entry.get("segments"):
+                lines.append("".join(s.get("text", "") for s in entry["segments"]))
+            elif entry.get("title"):
+                lines.append(entry["title"])
+        return lines
+
+    def section_lines(payload, heading):
+        lines = menu_lines(payload)
+        start = lines.index(heading)
+        out = []
+        for line in lines[start + 1:]:
+            if line in ("ChatGPT", "Antigravity", "Command Code") or line.startswith("上次更新") or line == "暂无数据":
+                break
+            out.append(line)
+        return out
+
+    # --- 1. Live idle 0% (upstream returns used=0 without future reset) ---
+    codex_idle = report.codex_snapshot({
+        "rateLimits": {
+            "limitId": "codex",
+            "primary": {"windowDurationMins": 300, "usedPercent": 0, "resetsAt": 0},
+            "secondary": {"windowDurationMins": 10080, "usedPercent": 22.0, "resetsAt": future_7d},
+        }
+    }, now)
+    assert codex_idle["primaryPct"] == 0.0 and "primaryResetsAt" not in codex_idle
+    # Non-zero with missing/past reset must still be rejected
+    codex_bad_past = report.codex_snapshot({
+        "rateLimits": {
+            "limitId": "codex",
+            "primary": {"windowDurationMins": 300, "usedPercent": 15.0, "resetsAt": past},
+            "secondary": {"windowDurationMins": 10080, "usedPercent": 22.0, "resetsAt": future_7d},
+        }
+    }, now)
+    assert "primaryPct" not in codex_bad_past
+
+    iso_future_7d = datetime.fromtimestamp(future_7d, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    iso_past = datetime.fromtimestamp(past, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    agy_idle = report.parse_agy_usage(json.dumps({
+        "status": "SUCCESS",
+        "command": {"data": {"groups": [{"buckets": [
+            {"id": "gemini-5h", "remaining_fraction": 1.0, "reset_time": iso_past},
+            {"id": "gemini-weekly", "remaining_fraction": 0.646, "reset_time": iso_future_7d},
+            {"id": "3p-5h", "remaining_fraction": 1.0},
+            {"id": "3p-weekly", "remaining_fraction": 0.253, "reset_time": iso_future_7d},
+        ]}]}},
+    }), now=now)
+    agy_by_id = {b["id"]: b for b in agy_idle["buckets"]}
+    assert agy_by_id["gemini-5h"]["usedPct"] == 0.0 and agy_by_id["gemini-5h"]["resetsAt"] == 0
+    assert agy_by_id["3p-5h"]["usedPct"] == 0.0 and agy_by_id["3p-5h"]["resetsAt"] == 0
+
+    cc_idle = report.parse_commandcode(
+        {
+            "windowLimits": {
+                "fiveHour": {"used": 0, "cap": 100, "resetAt": 0},
+                "weekly": {"used": 27.7, "cap": 100, "resetAt": future_7d * 1000},
+            },
+            "credits": {"monthlyCredits": 55.6, "purchasedCredits": 0, "freeCredits": 0},
+        },
+        {"data": [{"status": "active", "planId": "individual-pro", "currentPeriodEnd": future_7d * 1000}]},
+        now=now,
+    )
+
+    p_idle = report.build_payload(
+        cfg, None, None, False, None, None, False,
+        codex_idle, None, False,
+        agy=agy_idle, commandcode=cc_idle,
+    )
+    cols_idle = col_map(p_idle)
+    assert cols_idle["ChatGPT"] == "0%\u200a/\u200a22%", cols_idle
+    assert cols_idle["Antigravity"] == "0%\u200a/\u200a35%", cols_idle
+    assert cols_idle["CommandCode"] == "0%\u200a/\u200a28%", cols_idle
+
+    codex_sec = section_lines(p_idle, "ChatGPT")
+    assert "\t5小时额度\t0.0%" in codex_sec and "\t周额度\t22.0%" in codex_sec, codex_sec
+    assert sum(1 for l in codex_sec if "重置时间" in l) == 1, codex_sec  # only weekly has reset row
+
+    agy_sec = section_lines(p_idle, "Antigravity")
+    assert "\tGemini 5h\t0.0%" in agy_sec and "\tGemini 7d\t35.4%" in agy_sec, agy_sec
+    assert "\tClaude 5h\t0.0%" in agy_sec and "\tClaude 7d\t74.7%" in agy_sec, agy_sec
+    assert sum(1 for l in agy_sec if "重置时间" in l) == 2, agy_sec  # only 7d rows have reset row
+
+    cc_sec = section_lines(p_idle, "Command Code")
+    assert "\t5小时额度\t0.0%" in cc_sec and "\t周额度\t27.7%" in cc_sec, cc_sec
+    assert sum(1 for l in cc_sec if "重置时间" in l) == 1, cc_sec  # only weekly has reset row
+
+    # --- 2. Expired cache (now >= resetsAt) -> never forge 0.0%, show -- ---
+    codex_exp = {
+        "source": "app-server-v1", "ts": past - 100,
+        "primaryPct": 0.0, "primaryResetsAt": past,
+        "secondaryPct": 22.0, "secondaryResetsAt": future_7d,
+    }
+    agy_exp = {
+        "ts": past - 100,
+        "buckets": [
+            {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 0.0, "resetsAt": past},
+            {"id": "gemini-weekly", "label": "Gemini 7d", "usedPct": 35.4, "resetsAt": future_7d},
+            {"id": "3p-5h", "label": "Claude 5h", "usedPct": 12.0, "resetsAt": past},
+            {"id": "3p-weekly", "label": "Claude 7d", "usedPct": 74.7, "resetsAt": future_7d},
+        ],
+    }
+    cc_exp = {
+        "ts": past - 100,
+        "fiveHour": {"pct": 0.0, "used": 0.0, "cap": 100.0, "resetsAt": past, "exceeded": False},
+        "weekly": {"pct": 27.7, "used": 27.7, "cap": 100.0, "resetsAt": future_7d, "exceeded": False},
+        "monthly": {"kind": "percent", "pct": 44.4, "exceeded": False, "resetsAt": future_7d},
+        "error": None,
+    }
+    # Direct active-window check: cached 0% with expired resetsAt must NOT return 0.0%
+    assert report.commandcode_active_window(cc_exp["fiveHour"], now) is None
+    assert "primaryPct" not in report.codex_visible(codex_exp, now)
+    assert [b["id"] for b in report.apply_agy_reset(agy_exp, now)["buckets"]] == ["gemini-weekly", "3p-weekly"]
+
+    p_exp = report.build_payload(
+        cfg, None, None, False, None, None, False,
+        codex_exp, None, False,
+        agy=agy_exp, commandcode=cc_exp,
+    )
+    cols_exp = col_map(p_exp)
+    assert cols_exp["ChatGPT"] == "--\u200a/\u200a22%", cols_exp
+    assert cols_exp["Antigravity"] == "--\u200a/\u200a35%", cols_exp
+    assert cols_exp["CommandCode"] == "--\u200a/\u200a28%", cols_exp
+
+    codex_exp_sec = section_lines(p_exp, "ChatGPT")
+    assert "\t5小时额度  --" in codex_exp_sec and "\t周额度\t22.0%" in codex_exp_sec, codex_exp_sec
+    assert not any("0.0%" in l for l in codex_exp_sec), codex_exp_sec
+
+    agy_exp_sec = section_lines(p_exp, "Antigravity")
+    assert "\tGemini 5h  --" in agy_exp_sec and "\tGemini 7d\t35.4%" in agy_exp_sec, agy_exp_sec
+    assert "\tClaude 5h  --" in agy_exp_sec and "\tClaude 7d\t74.7%" in agy_exp_sec, agy_exp_sec
+    assert not any("0.0%" in l for l in agy_exp_sec), agy_exp_sec
+
+    cc_exp_sec = section_lines(p_exp, "Command Code")
+    assert "\t5小时额度  --" in cc_exp_sec and "\t周额度\t27.7%" in cc_exp_sec, cc_exp_sec
+    assert not any("0.0%" in l for l in cc_exp_sec), cc_exp_sec
+
+    # --- 3. Single-window missing (weekly missing, 5h present; and Gemini-only without Claude group) ---
+    codex_only_5h = {
+        "source": "app-server-v1", "ts": now,
+        "primaryPct": 12.0, "primaryResetsAt": future_5h,
+    }
+    agy_only_gemini_5h = {
+        "ts": now,
+        "buckets": [
+            {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 12.0, "resetsAt": future_5h},
+        ],
+    }
+    cc_only_5h = {
+        "ts": now,
+        "fiveHour": {"pct": 12.0, "used": 12.0, "cap": 100.0, "resetsAt": future_5h, "exceeded": False},
+        "monthly": None,
+        "error": None,
+    }
+    p_miss = report.build_payload(
+        cfg, None, None, False, None, None, False,
+        codex_only_5h, None, False,
+        agy=agy_only_gemini_5h, commandcode=cc_only_5h,
+    )
+    cols_miss = col_map(p_miss)
+    assert cols_miss["ChatGPT"] == "12%\u200a/\u200a--", cols_miss
+    assert cols_miss["Antigravity"] == "12%\u200a/\u200a--", cols_miss
+    assert cols_miss["CommandCode"] == "12%\u200a/\u200a--", cols_miss
+
+    assert "\t周额度  --" in section_lines(p_miss, "ChatGPT")
+    agy_miss_sec = section_lines(p_miss, "Antigravity")
+    assert "\tGemini 5h\t12.0%" in agy_miss_sec and "\tGemini 7d  --" in agy_miss_sec, agy_miss_sec
+    # Claude pair absent entirely -> must not fabricate Claude placeholder rows
+    assert not any("Claude" in l for l in agy_miss_sec), agy_miss_sec
+    assert "\t周额度  --" in section_lines(p_miss, "Command Code")
+
+    # Command Code with monthly only (no 5h/weekly windows) -> must not fabricate 5h/weekly -- rows
+    cc_monthly_only = {
+        "ts": now,
+        "monthly": {"kind": "percent", "pct": 44.4, "exceeded": False, "resetsAt": future_7d},
+        "error": None,
+    }
+    p_cc_m = report.build_payload(
+        cfg, None, None, False, None, None, False,
+        None, None, False,
+        commandcode=cc_monthly_only,
+    )
+    cc_m_sec = section_lines(p_cc_m, "Command Code")
+    assert "\t月度额度\t44.4%" in cc_m_sec and not any("--" in l for l in cc_m_sec), cc_m_sec
 
 
 if __name__ == "__main__":
