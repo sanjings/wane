@@ -31,6 +31,23 @@ extension SettingsFormLayout {
         }
         precondition(codexGuidance("暂时离线").contains("检查网络"))
         precondition(codexGuidance("正在检测…") == "正在检测…")
+        let slOff = ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
+        let slOn = ClaudeStatusLineState(enabled: true, externalModified: false, error: nil)
+        let slExt = ClaudeStatusLineState(enabled: false, externalModified: true, error: nil)
+        precondition(slOff.primaryAction == .enable && slOff.buttonTitle == "启用并串接" && !slOff.showsReenableAfterExternal && slOff.noticeText.isEmpty)
+        precondition(slOn.primaryAction == .disable && slOn.buttonTitle == "关闭并还原" && !slOn.showsReenableAfterExternal && slOn.noticeText.isEmpty)
+        precondition(slExt.primaryAction == .clearExternal && slExt.buttonTitle == "清除失效串接" && slExt.showsReenableAfterExternal && slExt.noticeText == claudeStatusLineExternalModifiedNotice)
+        let uiTexts = [
+            claudeModeLabel, claudeModeStatusLineTitle, claudeModeSessionKeyTitle,
+            claudeStatusLineEnableTitle, claudeStatusLineDisableTitle,
+            claudeStatusLineClearExternalTitle, claudeStatusLineReenableTitle,
+            claudeStatusLineReenableConfirmTitle, claudeStatusLineReenableConfirmBody,
+            claudeStatusLineExternalModifiedNotice, claudeStatusLineHelp,
+            claudeRemoveOldKeyTitle, claudeRemoveOldKeyConfirmTitle, claudeRemoveOldKeyConfirmBody,
+        ].joined(separator: " ")
+        for jargon in ["enabledEpoch", "writtenCommand", "wrapper.py", "statusline-v1"] {
+            precondition(!uiTexts.contains(jargon), "UI 文案不得包含工程术语: \(jargon)")
+        }
         for status in ["未安装 Codex", "未登录 Codex", "登录已过期"] { precondition(canCheckCodex(status)) }
         for status in ["正常", "请求受限，稍后自动重试", "暂时离线", "刷新超时", "正在检测…"] {
             precondition(!canCheckCodex(status))

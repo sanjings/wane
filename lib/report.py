@@ -38,6 +38,8 @@ CLAUDE_ORGS_URL = "https://claude.ai/api/organizations"
 CLAUDE_USAGE_URL = "https://claude.ai/api/organizations/%s/usage"
 CLAUDE_KEYCHAIN_SERVICE = "claude-session-key"
 CLAUDE_SESSION_PREFIX = "sk-ant-sid"
+CLAUDE_MODE_SESSION_KEY = "sessionKey"
+CLAUDE_MODE_STATUSLINE = "statusline"
 COMMANDCODE_BASE_URL = "https://api.commandcode.ai"
 COMMANDCODE_CREDITS_URL = COMMANDCODE_BASE_URL + "/v1/billing/credits"
 COMMANDCODE_SUBSCRIPTIONS_URL = COMMANDCODE_BASE_URL + "/v1/billing/subscriptions"
@@ -86,7 +88,7 @@ DEFAULT_CONFIG = {
     "cursor": {"enabled": True},
     "deepseek": {"enabled": True, "keychainService": "deepseek-api-key", "lowBalanceThreshold": 20.0},
     "codex": {"enabled": True},
-    "claude": {"enabled": True, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
+    "claude": {"enabled": True, "mode": CLAUDE_MODE_SESSION_KEY, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
     "agy": {"enabled": False},
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
     "display": {"cacheSeconds": {}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
@@ -308,6 +310,9 @@ def normalize_config(user_cfg):
     ds["lowBalanceThreshold"] = _num_or_default(ds.get("lowBalanceThreshold"), 20.0, minimum=0.0)
     if not isinstance(ds.get("keychainService"), str) or not ds["keychainService"].strip():
         ds["keychainService"] = "deepseek-api-key"
+    cl = cfg["claude"] if isinstance(cfg.get("claude"), dict) else dict(DEFAULT_CONFIG["claude"])
+    cfg["claude"] = cl
+    cl["mode"] = CLAUDE_MODE_STATUSLINE if cl.get("mode") == CLAUDE_MODE_STATUSLINE else CLAUDE_MODE_SESSION_KEY
     return cfg
 
 
@@ -508,6 +513,22 @@ def _service_name(cfg, key, default):
 
 def claude_service_name(cfg):
     return _service_name(cfg, "claude", CLAUDE_KEYCHAIN_SERVICE)
+
+
+def claude_mode(cfg):
+    section = cfg.get("claude") if isinstance(cfg, dict) else None
+    if isinstance(section, dict) and section.get("mode") == CLAUDE_MODE_STATUSLINE:
+        return CLAUDE_MODE_STATUSLINE
+    return CLAUDE_MODE_SESSION_KEY
+
+
+def load_claude_statusline_data(now=None):
+    try:
+        from . import claude_statusline
+    except ImportError:
+        import claude_statusline
+    paths = claude_statusline.resolve_paths(cache_dir=CACHE_DIR)
+    return claude_statusline.load_validated_snapshot(paths=paths, now=now)
 
 
 def commandcode_service_name(cfg):
@@ -3104,6 +3125,8 @@ def build_credential_states(cfg, cursor=None, cursor_err=None, deepseek=None, de
     )
     out = {}
     for key, svc, err, data in specs:
+        if key == "claude" and claude_mode(cfg) == CLAUDE_MODE_STATUSLINE:
+            continue
         menu, detail = source_places(cfg, key, default=(key != "commandcode"))
         if not (menu or detail):
             continue
@@ -3254,11 +3277,17 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         value = "\u200a/\u200a".join("--" if v is None else "%d%%" % round(v) for v in values)
         add_col("ChatGPT", value if valid else "--", level(max(valid), warn, danger) if valid else "muted")
     if places["claude"][0]:
-        cp = claude_primary_pcts(claude)
-        if cp:
-            add_col("Claude", claude_column_value(cp), level(max(cp), warn, danger))
-        elif claude_err or (claude or {}).get("error"):
-            add_col("Claude", "--", "danger")
+        if claude_mode(cfg) == CLAUDE_MODE_STATUSLINE:
+            values = [_window_pct((claude or {}).get(k)) for k in ("session", "week")]
+            valid = [v for v in values if v is not None]
+            value = "\u200a/\u200a".join("--" if v is None else "%d%%" % int(round(v)) for v in values)
+            add_col("Claude", value if valid else "--", level(max(valid), warn, danger) if valid else "muted")
+        else:
+            cp = claude_primary_pcts(claude)
+            if cp:
+                add_col("Claude", claude_column_value(cp), level(max(cp), warn, danger))
+            elif claude_err or (claude or {}).get("error"):
+                add_col("Claude", "--", "danger")
     if places["agy"][0]:
         if agy and agy.get("buckets"):
             by_id = {b.get("id"): _finite_number(b.get("usedPct")) for b in agy["buckets"]}
@@ -3380,24 +3409,34 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
 
     if places["claude"][1]:
         blk = blocks["claude"]
-        c_rows = []
-        if isinstance(claude, dict) and not claude.get("error"):
-            for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
-                if claude.get(k):
-                    c_rows.append((k, lbl, claude[k]))
-            for m in claude.get("models") or []:
-                if isinstance(m, dict) and m.get("pct") is not None:
-                    c_rows.append((_claude_model_series_key(m), m.get("label") or "模型", m))
-            if claude.get("extra"):
-                c_rows.append(("extra", "额外用量", claude["extra"]))
-        if c_rows:
+        if claude_mode(cfg) == CLAUDE_MODE_STATUSLINE:
             blk.extend([sep, section_title("Claude")])
-            for k, lbl, w in c_rows:
+            for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
+                w = claude.get(k) if isinstance(claude, dict) and not claude.get("error") else None
                 pct = _window_pct(w)
                 if pct is not None:
-                    append_window(blk, "claude", k, _clean_label(lbl, "额度"), pct, w.get("resetsAt") or 0)
-        elif claude_err or (claude or {}).get("error") or isinstance(claude, dict):
-            blk.extend([sep] + empty_rows("Claude 不可用", claude_err or (claude or {}).get("error") or "读取失败", "配置 Claude 密钥", action="configure-claude-key", service=claude_service_name(cfg), source="claude"))
+                    append_window(blk, "claude", k, lbl, pct, w.get("resetsAt") or 0)
+                else:
+                    blk.append(note("\t" + lbl + "  --"))
+        else:
+            c_rows = []
+            if isinstance(claude, dict) and not claude.get("error"):
+                for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
+                    if claude.get(k):
+                        c_rows.append((k, lbl, claude[k]))
+                for m in claude.get("models") or []:
+                    if isinstance(m, dict) and m.get("pct") is not None:
+                        c_rows.append((_claude_model_series_key(m), m.get("label") or "模型", m))
+                if claude.get("extra"):
+                    c_rows.append(("extra", "额外用量", claude["extra"]))
+            if c_rows:
+                blk.extend([sep, section_title("Claude")])
+                for k, lbl, w in c_rows:
+                    pct = _window_pct(w)
+                    if pct is not None:
+                        append_window(blk, "claude", k, _clean_label(lbl, "额度"), pct, w.get("resetsAt") or 0)
+            elif claude_err or (claude or {}).get("error") or isinstance(claude, dict):
+                blk.extend([sep] + empty_rows("Claude 不可用", claude_err or (claude or {}).get("error") or "读取失败", "配置 Claude 密钥", action="configure-claude-key", service=claude_service_name(cfg), source="claude"))
 
     if places["agy"][1]:
         blk = blocks["agy"]
@@ -3681,8 +3720,8 @@ def _run_allowed(permit, ctx):
 
 
 def _read_credentials(cfg, enabled, ctx=None, force=False):
-    net_keys = ("claude", "cursor", "deepseek", "commandcode")
-    secrets, cred_snapshot = {}, {k: None for k in net_keys}
+    net_keys = ("cursor", "deepseek", "commandcode") if claude_mode(cfg) == CLAUDE_MODE_STATUSLINE else ("claude", "cursor", "deepseek", "commandcode")
+    secrets, cred_snapshot = {}, {k: None for k in ("claude", "cursor", "deepseek", "commandcode")}
     active_net = [k for k in net_keys if enabled.get(k)]
     if not active_net:
         return secrets, cred_snapshot
@@ -3751,7 +3790,8 @@ def _refresh(manual, ctx, recover_codex, allowed):
         return v
 
     enabled = {k: any(source_places(cfg, k, default=(k not in ("agy", "commandcode")))) for k in SOURCE_ORDER_DEFAULT}
-    net_keys = ("claude", "cursor", "deepseek", "commandcode")
+    claude_is_sl = claude_mode(cfg) == CLAUDE_MODE_STATUSLINE
+    net_keys = ("cursor", "deepseek", "commandcode") if claude_is_sl else ("claude", "cursor", "deepseek", "commandcode")
     guarded_keys = net_keys + ("agy",)
     if recover_codex:
         enabled["codex"] = True
@@ -3795,6 +3835,10 @@ def _refresh(manual, ctx, recover_codex, allowed):
     sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in guarded_keys}
 
     def run_one(k):
+        if k == "claude" and claude_is_sl:
+            snap = load_claude_statusline_data(now=now)
+            fetched_ok["claude"] = bool(snap)
+            return snap, None, False, False
         if k in net_keys or k == "agy":
             ttl_k = source_fetch_seconds(cfg, k)
             cache_hits[k] = bool(enabled[k] and not skip_net and not manual_net and fresh_map[k] and cached(k) is not None)
@@ -3884,7 +3928,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
 
     for k in SOURCE_ORDER_DEFAULT:
         d, drop = data_map[k], results[k][3]
-        if k == "codex":
+        if k == "codex" or (k == "claude" and claude_is_sl):
             continue
         if drop:
             state.pop(k, None)
@@ -3950,7 +3994,8 @@ def cached_payload(ctx=None, now=None):
     state = load_state()
     now_val = time.time() if now is None else float(now)
     enabled = {k: any(source_places(cfg, k, default=(k not in ("agy", "commandcode")))) for k in SOURCE_ORDER_DEFAULT}
-    net_keys = ("claude", "cursor", "deepseek", "commandcode")
+    claude_is_sl = claude_mode(cfg) == CLAUDE_MODE_STATUSLINE
+    net_keys = ("cursor", "deepseek", "commandcode") if claude_is_sl else ("claude", "cursor", "deepseek", "commandcode")
     secrets, cred_snapshot = _read_credentials(cfg, enabled, ctx, force=False)
     last_errors = state.get("lastErrors") if isinstance(state.get("lastErrors"), dict) else {}
 
@@ -3987,6 +4032,9 @@ def cached_payload(ctx=None, now=None):
                 err_map["codex"] = failure["error"]
                 stale_map["codex"] = bool(codex_snapshot)
         data_map["codex"] = codex_snapshot
+
+    if enabled["claude"] and claude_is_sl:
+        data_map["claude"] = visible_source_data("claude", load_claude_statusline_data(now=now_val), now_val)
 
     for k in net_keys:
         if not enabled[k]:

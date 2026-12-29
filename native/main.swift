@@ -1046,6 +1046,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 environmentStatus: { [weak self] source in
                     switch source {
                     case .codex: return self?.payload?.codexStatus == "正常" ? .configured : .missing
+                    case .claude:
+                        return (self?.claudeStatusLineStatus().enabled == true) ? .configured : .missing
                     case .agy:
                         return OnboardingGuide.agyEnvironmentStatus(
                             installed: OnboardingGuide.Environment.configured(source),
@@ -1056,6 +1058,20 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 onVerifyAgy: { [weak self] done in
                     guard let self else { done(.failed("")); return }
                     self.verifyAgy(completion: done)
+                },
+                claudeStatusLineStatus: { [weak self] in
+                    self?.claudeStatusLineStatus() ?? SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
+                },
+                onToggleClaudeStatusLine: { [weak self] enable, done in
+                    guard let self else {
+                        done(SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: "当前不可用"))
+                        return
+                    }
+                    self.toggleClaudeStatusLine(enable: enable, completion: done)
+                },
+                onDeleteClaudeKeychain: { [weak self] service, done in
+                    guard let self else { done(false, "当前不可用"); return }
+                    self.deleteKeychainSecret(service: service, completion: done)
                 },
                 onQuit: { NSApp.terminate(nil) },
                 isInstallingUpdate: { [weak self] in self?.isInstallingUpdate ?? false },
@@ -1201,6 +1217,62 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     // MARK: 凭据配置
 
     private struct VerifyResult: Decodable { let ok: Bool; let error: String?; let summary: String? }
+    private struct ClaudeStatusLineWire: Decodable {
+        let ok: Bool?
+        let enabled: Bool?
+        let externalModified: Bool?
+        let error: String?
+    }
+
+    private func decodeClaudeStatusLine(_ data: Data?) -> SettingsFormLayout.ClaudeStatusLineState {
+        guard let data, let wire = try? JSONDecoder().decode(ClaudeStatusLineWire.self, from: data) else {
+            return SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: "无法读取 statusLine 状态")
+        }
+        return SettingsFormLayout.ClaudeStatusLineState(
+            enabled: wire.enabled ?? false,
+            externalModified: wire.externalModified ?? false,
+            error: wire.error)
+    }
+
+    private func claudeStatusLineStatus() -> SettingsFormLayout.ClaudeStatusLineState {
+        let out = ProcessRunner.run(executable: scriptPath, arguments: ["--claude-statusline", "status"], timeout: 5)
+        guard let out else {
+            return SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
+        }
+        return decodeClaudeStatusLine(out.data)
+    }
+
+    private func toggleClaudeStatusLine(enable: Bool, completion: @escaping (SettingsFormLayout.ClaudeStatusLineState) -> Void) {
+        let script = scriptPath
+        let action = enable ? "enable" : "disable"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let out = ProcessRunner.run(executable: script, arguments: ["--claude-statusline", action], timeout: 10)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                completion(self.decodeClaudeStatusLine(out?.data))
+            }
+        }
+    }
+
+    private func deleteKeychainSecret(service: String, completion: @escaping (Bool, String?) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let out = ProcessRunner.run(
+                executable: "/usr/bin/security",
+                arguments: ["delete-generic-password", "-s", service],
+                timeout: 5)
+            DispatchQueue.main.async {
+                guard let out else {
+                    completion(false, "移除旧密钥失败")
+                    return
+                }
+                if out.status == 0 {
+                    completion(true, nil)
+                } else {
+                    completion(false, "移除旧密钥失败")
+                }
+            }
+        }
+    }
     private struct CredentialSpec {
         let kind: SettingsFormLayout.CredentialKind
         let title: String; let hint: String; let placeholder: String

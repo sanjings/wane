@@ -10,6 +10,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let onConfigureCredential: (SettingsFormLayout.CredentialKind, String, @escaping (Bool) -> Void) -> Void
     private let environmentStatus: (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus
     private let onVerifyAgy: (@escaping (OnboardingGuide.AgyCheckResult) -> Void) -> Void
+    private let claudeStatusLineStatus: () -> SettingsFormLayout.ClaudeStatusLineState
+    private let onToggleClaudeStatusLine: (Bool, @escaping (SettingsFormLayout.ClaudeStatusLineState) -> Void) -> Void
+    private let onDeleteClaudeKeychain: (String, @escaping (Bool, String?) -> Void) -> Void
     private let onQuit: () -> Void
     private let isInstallingUpdate: () -> Bool
     private let autoStartPresentation: () -> AutoStartPresentation
@@ -31,6 +34,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var codexStatus: String
     private let codexLabel = wrappingLabel("", size: 12, color: .secondaryLabelColor, maxWidth: 270)
     private lazy var detect = NSButton(title: "重新检测", target: self, action: #selector(checkCodex))
+    private var claudeStatusLineState = SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
+    private var claudeStatusLineBusy = false
+    private var claudeModePopup: NSPopUpButton?
+    private var claudeStatusLineBox: NSStackView?
+    private var claudeStatusLineButton: NSButton?
+    private var claudeStatusLineReenableButton: NSButton?
+    private var claudeRemoveOldKeyButton: NSButton?
+    private var claudeStatusLineNotice: NSTextField?
 
     static func updateCodex(_ status: String?) {
         guard let ctrl = shared else { return }
@@ -88,6 +99,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         codexStatus: String?, recheck: @escaping () -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
         onVerifyAgy: @escaping (@escaping (OnboardingGuide.AgyCheckResult) -> Void) -> Void = { $0(.notInstalled) },
+        claudeStatusLineStatus: @escaping () -> SettingsFormLayout.ClaudeStatusLineState = {
+            SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
+        },
+        onToggleClaudeStatusLine: @escaping (Bool, @escaping (SettingsFormLayout.ClaudeStatusLineState) -> Void) -> Void = { _, done in
+            done(SettingsFormLayout.ClaudeStatusLineState(enabled: false, externalModified: false, error: "当前不可用"))
+        },
+        onDeleteClaudeKeychain: @escaping (String, @escaping (Bool, String?) -> Void) -> Void = { _, done in
+            done(false, "当前不可用")
+        },
         onQuit: @escaping () -> Void,
         isInstallingUpdate: @escaping () -> Bool,
         autoStartPresentation: @escaping () -> AutoStartPresentation,
@@ -107,6 +127,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             credentialStatus: credentialStatus, onConfigureCredential: onConfigureCredential,
             codexStatus: codexStatus, recheck: recheck,
             environmentStatus: environmentStatus, onVerifyAgy: onVerifyAgy,
+            claudeStatusLineStatus: claudeStatusLineStatus,
+            onToggleClaudeStatusLine: onToggleClaudeStatusLine,
+            onDeleteClaudeKeychain: onDeleteClaudeKeychain,
             onQuit: onQuit, isInstallingUpdate: isInstallingUpdate,
             autoStartPresentation: autoStartPresentation, onAutoStartChange: onAutoStartChange)
         shared = ctrl
@@ -125,6 +148,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         codexStatus: String?, recheck: @escaping () -> Void,
         environmentStatus: @escaping (OnboardingGuide.Source) -> SettingsFormLayout.CredentialStatus,
         onVerifyAgy: @escaping (@escaping (OnboardingGuide.AgyCheckResult) -> Void) -> Void,
+        claudeStatusLineStatus: @escaping () -> SettingsFormLayout.ClaudeStatusLineState,
+        onToggleClaudeStatusLine: @escaping (Bool, @escaping (SettingsFormLayout.ClaudeStatusLineState) -> Void) -> Void,
+        onDeleteClaudeKeychain: @escaping (String, @escaping (Bool, String?) -> Void) -> Void,
         onQuit: @escaping () -> Void,
         isInstallingUpdate: @escaping () -> Bool,
         autoStartPresentation: @escaping () -> AutoStartPresentation,
@@ -141,6 +167,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.codexStatus = codexStatus ?? (OnboardingGuide.Environment.codexConfigured() ? "已安装，待登录" : "未安装 Codex")
         self.environmentStatus = environmentStatus
         self.onVerifyAgy = onVerifyAgy
+        self.claudeStatusLineStatus = claudeStatusLineStatus
+        self.onToggleClaudeStatusLine = onToggleClaudeStatusLine
+        self.onDeleteClaudeKeychain = onDeleteClaudeKeychain
         self.onQuit = onQuit
         self.isInstallingUpdate = isInstallingUpdate
         self.autoStartPresentation = autoStartPresentation
@@ -206,6 +235,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                             row.addArrangedSubview(top)
                             row.addArrangedSubview(makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [codexLabel, detect]))
                             renderCodex()
+                        } else if s == .claude {
+                            let top = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: row.arrangedSubviews)
+                            row.orientation = .vertical
+                            row.alignment = .leading
+                            row.addArrangedSubview(top)
+                            row.addArrangedSubview(makeClaudeModeControls(initialMode: form.claudeMode))
                         }
                         list.addSourceRow(row)
                     }
@@ -362,7 +397,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         let form = ConfigStore.Form(
             places: places,
-            keychainService: dsSvc, claudeKeychainService: clSvc, commandcodeKeychainService: ccSvc,
+            keychainService: dsSvc, claudeKeychainService: clSvc, claudeMode: selectedClaudeMode(),
+            commandcodeKeychainService: ccSvc,
             lowBalanceThreshold: low, showBars: c.showBars.state == .on, barWidth: width,
             cacheFetch: clampedFetch, warn: warn, danger: danger,
             autoUpdate: c.autoUpdate.state == .on, notificationsEnabled: c.notifications.state == .on,
@@ -387,8 +423,196 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         for k: SettingsFormLayout.CredentialKind in [.deepseek, .claude, .commandcode] {
             credentialRows[k]?.update(status: credentialStatus(k, activeServices[k]!))
         }
+        renderClaudeStatusLine()
         onSaved()
         return (true, fetchClamped)
+    }
+
+    // MARK: Claude 数据来源（statusLine / sessionKey）
+
+    private func selectedClaudeMode() -> ConfigStore.ClaudeMode {
+        claudeModePopup?.indexOfSelectedItem == 0 ? .statusline : .sessionKey
+    }
+
+    private func makeClaudeModeControls(initialMode: ConfigStore.ClaudeMode) -> NSView {
+        claudeStatusLineState = claudeStatusLineStatus()
+
+        let modeLabel = NSTextField(labelWithString: SettingsFormLayout.claudeModeLabel)
+        modeLabel.font = .systemFont(ofSize: 12)
+        modeLabel.textColor = .secondaryLabelColor
+
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: 12)
+        popup.addItems(withTitles: [
+            SettingsFormLayout.claudeModeStatusLineTitle,
+            SettingsFormLayout.claudeModeSessionKeyTitle,
+        ])
+        popup.selectItem(at: initialMode == .statusline ? 0 : 1)
+        popup.target = self
+        popup.action = #selector(claudeModeChanged(_:))
+        popup.identifier = NSUserInterfaceItemIdentifier("claude.mode")
+        claudeModePopup = popup
+
+        let modeRow = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [modeLabel, popup])
+
+        let toggleBtn = NSButton(
+            title: claudeStatusLineState.buttonTitle,
+            target: self,
+            action: #selector(toggleClaudeStatusLineClicked))
+        toggleBtn.bezelStyle = .rounded
+        toggleBtn.controlSize = .small
+        toggleBtn.identifier = NSUserInterfaceItemIdentifier("claude.statusline.toggle")
+        claudeStatusLineButton = toggleBtn
+
+        let reenableBtn = NSButton(
+            title: SettingsFormLayout.claudeStatusLineReenableTitle,
+            target: self,
+            action: #selector(reenableClaudeStatusLineClicked))
+        reenableBtn.bezelStyle = .rounded
+        reenableBtn.controlSize = .small
+        reenableBtn.identifier = NSUserInterfaceItemIdentifier("claude.statusline.reenable")
+        claudeStatusLineReenableButton = reenableBtn
+
+        let removeBtn = NSButton(
+            title: SettingsFormLayout.claudeRemoveOldKeyTitle,
+            target: self,
+            action: #selector(removeOldClaudeKeyClicked))
+        removeBtn.bezelStyle = .rounded
+        removeBtn.controlSize = .small
+        removeBtn.identifier = NSUserInterfaceItemIdentifier("claude.statusline.removeOldKey")
+        claudeRemoveOldKeyButton = removeBtn
+
+        let btnRow = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [toggleBtn, reenableBtn, removeBtn])
+        let help = wrappingLabel(SettingsFormLayout.claudeStatusLineHelp, size: 11, color: .secondaryLabelColor, maxWidth: 360)
+        let notice = wrappingLabel("", size: 11, color: .systemRed, maxWidth: 360)
+        notice.isHidden = true
+        notice.identifier = NSUserInterfaceItemIdentifier("claude.statusline.notice")
+        claudeStatusLineNotice = notice
+
+        let box = makeStack(.vertical, spacing: 4, alignment: .leading, views: [btnRow, help, notice])
+        box.edgeInsets = NSEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        claudeStatusLineBox = box
+
+        let wrapper = makeStack(.vertical, spacing: 6, alignment: .leading, views: [modeRow, box])
+        wrapper.edgeInsets = NSEdgeInsets(top: 2, left: 20, bottom: 2, right: 0)
+        renderClaudeStatusLine()
+        return wrapper
+    }
+
+    private func renderClaudeStatusLine() {
+        let isStatusLine = selectedClaudeMode() == .statusline
+        claudeStatusLineBox?.isHidden = !isStatusLine
+        claudeStatusLineButton?.title = claudeStatusLineState.buttonTitle
+        claudeStatusLineButton?.isEnabled = !claudeStatusLineBusy
+        claudeStatusLineReenableButton?.isHidden = !(isStatusLine && claudeStatusLineState.showsReenableAfterExternal)
+        claudeStatusLineReenableButton?.isEnabled = !claudeStatusLineBusy
+
+        let clSvc = activeServices[.claude] ?? SettingsFormLayout.CredentialKind.claude.defaultService
+        let hasOldKey = credentialStatus(.claude, clSvc) != .missing
+        claudeRemoveOldKeyButton?.isHidden = !(isStatusLine && hasOldKey)
+        claudeRemoveOldKeyButton?.isEnabled = !claudeStatusLineBusy
+
+        let msg = claudeStatusLineState.noticeText
+        claudeStatusLineNotice?.stringValue = msg
+        claudeStatusLineNotice?.isHidden = msg.isEmpty
+        if guideSession?.current == .claude { renderGuide() }
+        resizeDocument()
+    }
+
+    @objc private func claudeModeChanged(_ sender: NSPopUpButton) {
+        if selectedClaudeMode() == .statusline {
+            claudeStatusLineState = claudeStatusLineStatus()
+        }
+        renderClaudeStatusLine()
+    }
+
+    private func persistClaudeMode(_ mode: ConfigStore.ClaudeMode) {
+        do {
+            let root = try ConfigStore.load(from: configPath)
+            let cl = ConfigStore.child("claude", in: root)
+            cl["mode"] = mode.rawValue
+            try ConfigStore.save(root, to: configPath)
+        } catch {
+            // 配置保存失败时不阻断 statusLine 开关反馈
+        }
+    }
+
+    @objc private func toggleClaudeStatusLineClicked() {
+        guard !claudeStatusLineBusy else { return }
+        switch claudeStatusLineState.primaryAction {
+        case .enable:
+            runClaudeStatusLineToggle(enable: true)
+        case .disable:
+            runClaudeStatusLineToggle(enable: false, refreshStatusAfterClear: false)
+        case .clearExternal:
+            // 外部修改时先走 disable 保护路径：保留用户外部配置、清除 Wane 失效状态
+            runClaudeStatusLineToggle(enable: false, refreshStatusAfterClear: true)
+        }
+    }
+
+    @objc private func reenableClaudeStatusLineClicked() {
+        guard !claudeStatusLineBusy, let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = SettingsFormLayout.claudeStatusLineReenableConfirmTitle
+        alert.informativeText = SettingsFormLayout.claudeStatusLineReenableConfirmBody
+        alert.addButton(withTitle: SettingsFormLayout.claudeStatusLineReenableTitle)
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            self.runClaudeStatusLineToggle(enable: true)
+        }
+    }
+
+    private func runClaudeStatusLineToggle(enable: Bool, refreshStatusAfterClear: Bool = false) {
+        claudeStatusLineBusy = true
+        renderClaudeStatusLine()
+        onToggleClaudeStatusLine(enable) { [weak self] newState in
+            guard let self else { return }
+            self.claudeStatusLineBusy = false
+            if refreshStatusAfterClear {
+                self.claudeStatusLineState = self.claudeStatusLineStatus()
+                self.onSaved()
+            } else {
+                self.claudeStatusLineState = newState
+                if enable && newState.enabled {
+                    self.claudeModePopup?.selectItem(at: 0)
+                    self.persistClaudeMode(.statusline)
+                    self.onSaved()
+                } else if !enable && !newState.enabled {
+                    self.onSaved()
+                }
+            }
+            self.renderClaudeStatusLine()
+        }
+    }
+
+    @objc private func removeOldClaudeKeyClicked() {
+        guard !claudeStatusLineBusy, let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = SettingsFormLayout.claudeRemoveOldKeyConfirmTitle
+        alert.informativeText = SettingsFormLayout.claudeRemoveOldKeyConfirmBody
+        alert.addButton(withTitle: SettingsFormLayout.claudeRemoveOldKeyTitle)
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let clSvc = self.activeServices[.claude] ?? SettingsFormLayout.CredentialKind.claude.defaultService
+            self.claudeStatusLineBusy = true
+            self.renderClaudeStatusLine()
+            self.onDeleteClaudeKeychain(clSvc) { [weak self] ok, err in
+                guard let self else { return }
+                self.claudeStatusLineBusy = false
+                if ok {
+                    self.credentialRows[.claude]?.update(status: .missing)
+                    self.claudeStatusLineState.error = nil
+                } else {
+                    self.claudeStatusLineState.error = err ?? "移除旧密钥失败"
+                }
+                self.renderClaudeStatusLine()
+            }
+        }
     }
 
     @objc private func checkClicked() {
@@ -565,9 +789,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             n.identifier = NSUserInterfaceItemIdentifier("onboarding.notice")
             content.addArrangedSubview(n)
         }
-        let primaryTitle = source == .codex ? "重新检测" : source.credentialKind != nil ? (st == .missing ? "配置并立即验证" : "更换并立即验证") : "立即验证"
+        let primaryTitle: String
+        if source == .codex {
+            primaryTitle = "重新检测"
+        } else if source == .claude {
+            primaryTitle = st == .configured ? "已启用，继续" : SettingsFormLayout.claudeStatusLineEnableTitle
+        } else if source.credentialKind != nil {
+            primaryTitle = st == .missing ? "配置并立即验证" : "更换并立即验证"
+        } else {
+            primaryTitle = "立即验证"
+        }
         let primary = NSButton(title: primaryTitle, target: self, action: #selector(guidePrimaryClicked))
-        primary.isEnabled = source != .codex || codexStatus != "正在检测…"
+        primary.isEnabled = (source != .codex || codexStatus != "正在检测…") && (source != .claude || !claudeStatusLineBusy)
         primary.bezelStyle = .rounded; primary.identifier = NSUserInterfaceItemIdentifier("onboarding.primary")
         let skip = NSButton(title: "跳过此步", target: self, action: #selector(guideSkipClicked))
         skip.bezelStyle = .rounded; skip.identifier = NSUserInterfaceItemIdentifier("onboarding.skip")
@@ -601,6 +834,39 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         if source == .codex { checkingGuide = true; checkCodex(); return }
+        if source == .claude {
+            if guideStatus(for: .claude) == .configured {
+                advanceGuide(after: .claude)
+                return
+            }
+            guard !claudeStatusLineBusy else { return }
+            claudeStatusLineBusy = true
+            guideNotice = nil
+            renderGuide()
+            onToggleClaudeStatusLine(true) { [weak self] newState in
+                guard let self else { return }
+                self.claudeStatusLineBusy = false
+                self.claudeStatusLineState = newState
+                if newState.enabled {
+                    self.claudeModePopup?.selectItem(at: 0)
+                    self.persistClaudeMode(.statusline)
+                    self.onSaved()
+                    self.renderClaudeStatusLine()
+                    if self.guideSession?.current == .claude {
+                        self.guideConfirmed.insert(.claude)
+                        self.advanceGuide(after: .claude)
+                    }
+                } else {
+                    self.guideNotice = newState.error ?? "启用失败，可重试或跳过此步。"
+                    self.renderClaudeStatusLine()
+                    if self.guideSession?.current == .claude {
+                        self.renderGuide()
+                        self.resizeDocument()
+                    }
+                }
+            }
+            return
+        }
         if source == .agy {
             onVerifyAgy { [weak self] result in
                 guard let self, self.guideSession?.current == source else { return }

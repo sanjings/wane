@@ -32,7 +32,7 @@ enum OnboardingGuide {
             case .codex:
                 return "在菜单栏显示 ChatGPT（Codex）的 5 小时额度与周额度。"
             case .claude:
-                return "在菜单栏显示 Claude 订阅的 5 小时额度与周额度，详情里还有模型周额度。"
+                return "在菜单栏显示 Claude 订阅的 5 小时额度与周额度。"
             case .agy:
                 return "在菜单栏显示 Antigravity 的 Gemini 5 小时与 7 天额度。"
             case .cursor:
@@ -50,7 +50,7 @@ enum OnboardingGuide {
             case .codex:
                 return "不需要密钥。检测本机是否已安装官方 Codex CLI（codex），安装后使用 ChatGPT 订阅账号登录。"
             case .claude:
-                return "登录 claude.ai 后，从浏览器 Cookie 复制 sessionKey；它是 claude.ai 的会话 Cookie，不是 Claude Code 的 OAuth，也不是 API Key。"
+                return "先在本机安装并登录官方 Claude Code，再启用 statusLine 串接；不读取登录凭据，也不使用浏览器 Cookie。"
             case .agy:
                 return "本机安装并登录官方 Antigravity CLI（命令名 agy）。不需要另配密钥，登录态留在官方工具里。"
             case .cursor:
@@ -66,8 +66,9 @@ enum OnboardingGuide {
         var verifyHeading: String {
             switch self {
             case .codex: return "检查登录状态"
+            case .claude: return "启用串接"
             case .agy: return "验证额度"
-            case .claude, .cursor, .deepseek, .commandcode: return "填入后立即验证"
+            case .cursor, .deepseek, .commandcode: return "填入后立即验证"
             }
         }
 
@@ -77,7 +78,7 @@ enum OnboardingGuide {
             case .codex:
                 return "登录后点「重新检测」查看额度。"
             case .claude:
-                return "填入后点「配置并立即验证」：先向 claude.ai 校验，通过才写入本机钥匙串并刷新；失败不会覆盖已有密钥。"
+                return "点击「启用并串接」后，仅写入 ~/.claude/settings.json 的 statusLine 配置并保留原有输出；关闭时校验并还原。也可先跳过此步。"
             case .agy:
                 return "点击『立即验证』时，Wane 会尝试通过 agy 查询 Antigravity 额度。"
             case .cursor:
@@ -89,14 +90,13 @@ enum OnboardingGuide {
             }
         }
 
-        /// 需要钥匙串凭据的数据源；其余两个靠本机环境。
+        /// 需要钥匙串凭据的数据源；其余靠本机环境或 statusLine 串接。
         var credentialKind: SettingsFormLayout.CredentialKind? {
             switch self {
-            case .claude: return .claude
             case .cursor: return .cursor
             case .deepseek: return .deepseek
             case .commandcode: return .commandcode
-            case .codex, .agy: return nil
+            case .codex, .claude, .agy: return nil
             }
         }
     }

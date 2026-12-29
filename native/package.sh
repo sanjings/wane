@@ -62,6 +62,7 @@ env -u APP_BUNDLE_ID APP_OUTPUT="$DEST/$APP_NAME.app" APP_VERSION="$ZIP_VERSION"
 
 cp "$BASE_DIR/quota.1m.sh" "$DEST/quota.1m.sh"
 cp "$BASE_DIR/lib/report.py" "$DEST/lib/report.py"
+cp "$BASE_DIR/lib/claude_statusline.py" "$DEST/lib/claude_statusline.py"
 cp "$BASE_DIR/lib/notify.py" "$DEST/lib/notify.py"
 cp "$BASE_DIR/lib/release_check.py" "$DEST/lib/release_check.py"
 cp "$BASE_DIR/config.example.json" "$DEST/config.json"

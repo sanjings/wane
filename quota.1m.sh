@@ -68,6 +68,16 @@ case "${1:-}" in
     printf '%s\n' '{"ok": false, "deliver": [], "ledger": {"sent": {}}}'
     exit 0
     ;;
+    --claude-statusline)
+    shift
+    if [ -z "$PYTHON" ]; then
+        printf '%s\n' '{"ok": false, "error": "未找到可用的 python3"}'
+        exit 1
+    fi
+    exec "$PYTHON" "$BASE_DIR/lib/claude_statusline.py" "$@"
+    printf '%s\n' '{"ok": false, "error": "无法启动 statusLine 管理脚本"}'
+    exit 1
+    ;;
 esac
 
 if [ -z "$PYTHON" ]; then

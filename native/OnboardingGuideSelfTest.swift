@@ -58,33 +58,33 @@ extension OnboardingGuide {
                        && Source.commandcode.title == "Command Code",
                    "各数据源标题应保持不变")
         try expect(Source.codex.verifyHeading == "检查登录状态"
+                       && Source.claude.verifyHeading == "启用串接"
                        && Source.agy.verifyHeading == "验证额度"
-                       && Source.claude.verifyHeading == "填入后立即验证"
                        && Source.cursor.verifyHeading == "填入后立即验证"
                        && Source.deepseek.verifyHeading == "填入后立即验证"
                        && Source.commandcode.verifyHeading == "填入后立即验证",
-                   "仅 Antigravity 验证小标题为验证额度，其他数据源小标题保持不变")
-        try expect(Source.codex.credentialKind == nil && Source.agy.credentialKind == nil,
-                   "ChatGPT 与 Antigravity 靠本机环境")
-        try expect(Source.claude.credentialKind == .claude
-                       && Source.cursor.credentialKind == .cursor
+                   "各数据源验证小标题应与模式一致")
+        try expect(Source.codex.credentialKind == nil && Source.claude.credentialKind == nil && Source.agy.credentialKind == nil,
+                   "ChatGPT、Claude（statusLine）与 Antigravity 不引导提取钥匙串凭据")
+        try expect(Source.cursor.credentialKind == .cursor
                        && Source.deepseek.credentialKind == .deepseek
                        && Source.commandcode.credentialKind == .commandcode,
-                   "Claude / Cursor / DeepSeek / Command Code 靠钥匙串凭据")
-        try expect(Source.claude.how.contains("sessionKey") && Source.cursor.how.contains("Bearer")
+                   "Cursor / DeepSeek / Command Code 靠钥匙串凭据")
+        try expect(Source.claude.how.contains("Claude Code") && !Source.claude.how.contains("sessionKey")
+                       && Source.cursor.how.contains("Bearer")
                        && Source.deepseek.how.contains("sk-") && Source.codex.how.contains("Codex CLI")
                        && Source.agy.how.contains("agy")
                        && Source.commandcode.how.contains("commandcode.ai")
                        && Source.commandcode.how.contains("Studio")
                        && Source.commandcode.how.contains("API Keys"),
-                   "每一步都应说明凭据或环境怎么获得")
-        try expect(!Source.claude.verify.isEmpty && Source.claude.verify.contains("立即验证")
+                   "每一步都应说明凭据或环境怎么获得，Claude 引导使用官方 Claude Code 而不引导提取 sessionKey")
+        try expect(!Source.claude.verify.isEmpty && Source.claude.verify.contains("启用并串接")
                        && Source.commandcode.verify.contains("立即验证")
                        && Source.commandcode.why.contains("5 小时")
                        && Source.commandcode.why.contains("周额度")
                        && !Source.commandcode.why.contains("每周")
                        && Source.commandcode.why.contains("月度"),
-                   "凭据步骤应说明填入后立即验证，Command Code 应说明三类额度")
+                   "Claude 引导应说明启用并串接，Command Code 应说明三类额度")
     }
 
     private static func expectAutoShowConditions() throws {

@@ -375,9 +375,22 @@ DeepSeek 的 Key **不会过期**，配置一次长期有效。
 > 提示：DeepSeek 的余额是**账户级**的，同一账号下任意一个 API Key 查到的余额都相同；
 > 建议新建一个专用 Key（如命名 `menubar-quota`），便于将来单独撤销而不影响其他服务。
 
-### 配置 Claude 密钥
+### 配置 Claude（官方 statusLine 串接 / 旧版 sessionKey）
 
-这一列是 **claude.ai 订阅用量**：5 小时窗口和周额度的**已用百分比**。不是 Console 里的 API 预付费余额。Anthropic 没有公开的剩余余额接口；Admin API 的用量和费用报表只给历史消耗，而且个人账号不能用。程序不调用那些接口，也不发会扣费的 Messages 请求。
+这一列显示 **Claude 订阅用量**：5 小时窗口和周额度的**已用百分比**。不是 Console 里的 API 预付费余额。程序不调用 Admin API，也不发会扣费的 Messages 请求，也不读取 `~/.claude/.credentials.json` 或钥匙串里的 Claude Code 登录凭据。
+
+设置 →「数据源 → Claude」支持两种数据来源（配置键 `claude.mode`，存量配置默认保持 `sessionKey` 不强制切换）：
+
+**方式一：Claude Code 官方（statusLine）（推荐，零额外网络请求）**
+
+1. 先在本机安装并登录官方 Claude Code。
+2. 在 Wane 设置 →「数据源 → Claude」中将数据来源切到「Claude Code 官方（statusLine）」，点击「启用并串接」。
+3. Wane 仅在你显式启用后修改 `~/.claude/settings.json`：写入前先以 `0600` 权限备份原配置，保留原有顶层键、文件权限及 `statusLine` 中除 `command` 外的字段（如 `padding`），并原样透传原有 `statusLine` 脚本的输入输出与退出码；原文件为非标准 JSON 时拒写。
+4. 切到此模式后立即停止 `claude.ai` 轮询，仅被动接收 Claude Code 传入的 `rate_limits.five_hour` / `seven_day` 字段（不落盘工作目录、会话记录路径或环境变量）。首次 API 响应前、单窗缺失或窗口过期显示 `--`；上游实时明确返回已用 `0` 时显示 `0.0%`（不带重置时间）。
+5. 点击「关闭并还原」时，先校验当前 `~/.claude/settings.json` 中的配置未被外部修改再无损还原；若检测到外部修改，保留用户当前配置并提示，不自动覆盖。
+6. 若本机钥匙串中仍有旧的 `sessionKey`，Wane 不会自动删除，可在设置中通过次级按钮「移除旧密钥」确认后手动清除。
+
+**方式二：浏览器会话（sessionKey，旧版）**
 
 凭证是浏览器里的 `sessionKey`（以 `sk-ant-sid` 开头），写入 macOS Keychain。它等同 claude.ai 的登录态，不是 `sk-ant-api`，也不是 `sk-ant-admin`。菜单会先向用量接口校验，通过才写入。下面的 `security` 命令不校验。
 
