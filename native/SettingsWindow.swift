@@ -395,6 +395,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         for s in SettingsFormLayout.SourceID.allCases {
             places[s] = ConfigStore.SourcePlaces(menu: c.menuButton(s).state == .on, detail: c.detailButton(s).state == .on)
         }
+        let refreshPreset: ConfigStore.RefreshPreset
+        switch c.refreshPresetPopup.indexOfSelectedItem {
+        case 1: refreshPreset = .eco
+        case 2: refreshPreset = .manual
+        default: refreshPreset = .auto
+        }
         let form = ConfigStore.Form(
             places: places,
             keychainService: dsSvc, claudeKeychainService: clSvc, claudeMode: selectedClaudeMode(),
@@ -402,7 +408,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             lowBalanceThreshold: low, showBars: c.showBars.state == .on, barWidth: width,
             cacheFetch: clampedFetch, warn: warn, danger: danger,
             autoUpdate: c.autoUpdate.state == .on, notificationsEnabled: c.notifications.state == .on,
-            sourceOrder: sourceOrderList?.currentOrder ?? SettingsFormLayout.defaultSourceOrder)
+            sourceOrder: sourceOrderList?.currentOrder ?? SettingsFormLayout.defaultSourceOrder,
+            refreshPreset: refreshPreset)
         do {
             let root = try ConfigStore.load(from: configPath)
             form.write(into: root)
@@ -963,6 +970,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case .claudeService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.claudeService)
         case .commandcodeService: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.commandcodeService)
         case .cacheFetch: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.cacheFetch)
+        case .refreshPreset: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.refreshPresetPopup)
         case .configPath: return pathRow(SettingsFormLayout.fieldLabel(for: row), configPath)
         }
     }
@@ -1035,6 +1043,7 @@ private final class SettingsControls {
     let sourceButtons: [SettingsFormLayout.SourceID: (menu: NSButton, detail: NSButton)]
     let service, claudeService, commandcodeService, lowBalance, barWidth, warn, danger, cacheFetch, updateStatus, status: NSTextField
     let showBars, autoUpdate, notifications, checkButton, applyButton, saveCloseButton, quitButton: NSButton
+    let refreshPresetPopup: NSPopUpButton
 
     init(form: ConfigStore.Form, target: AnyObject, applyAction: Selector, saveCloseAction: Selector, quitAction: Selector, checkAction: Selector) {
         var btns: [SettingsFormLayout.SourceID: (NSButton, NSButton)] = [:]
@@ -1054,6 +1063,17 @@ private final class SettingsControls {
         cacheFetch = editor(ConfigStore.formatNumber(form.cacheFetch))
         cacheFetch.placeholderString = "最低 \(ConfigStore.minimumCacheFetchSeconds) 秒"
         cacheFetch.toolTip = "最低 \(ConfigStore.minimumCacheFetchSeconds) 秒，默认 \(ConfigStore.defaultCacheFetchSeconds) 秒"
+
+        let refreshPresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        refreshPresetPopup.controlSize = .small
+        refreshPresetPopup.font = .systemFont(ofSize: 12)
+        refreshPresetPopup.addItems(withTitles: ["自动（推荐）", "节能", "仅手动"])
+        switch form.refreshPreset.rawValue {
+        case "eco": refreshPresetPopup.selectItem(at: 1)
+        case "manual": refreshPresetPopup.selectItem(at: 2)
+        default: refreshPresetPopup.selectItem(at: 0)
+        }
+        self.refreshPresetPopup = refreshPresetPopup
         autoUpdate = checkbox("允许立即安装新版本", on: form.autoUpdate)
         notifications = checkbox("超过阈值时发出系统通知", on: form.notificationsEnabled)
         checkButton = NSButton(title: "检查更新", target: target, action: checkAction); checkButton.bezelStyle = .rounded

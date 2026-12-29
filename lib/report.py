@@ -197,13 +197,43 @@ def _group_overrides(raw):
     return out
 
 
+VALID_REFRESH_PRESETS = ("auto", "eco", "manual")
+
+
+def normalize_refresh_preset(value):
+    if isinstance(value, str) and value.strip().lower() in VALID_REFRESH_PRESETS:
+        return value.strip().lower()
+    return "auto"
+
+
+def refresh_preset(cfg):
+    """返回配置中生效的全局刷新三档（auto/eco/manual）。"""
+    if not isinstance(cfg, dict):
+        return "auto"
+    value = cfg.get("refreshPreset")
+    if value is None:
+        display = cfg.get("display")
+        if isinstance(display, dict):
+            value = display.get("refreshPreset")
+    return normalize_refresh_preset(value)
+
+
+def preset_base_seconds(preset, key):
+    """全局三档对应的默认周期（秒）；manual 与 auto 共用自动档默认值。"""
+    preset = normalize_refresh_preset(preset)
+    if preset == "eco":
+        return 1200 if key == "cursor" else 600
+    return 600 if key == "cursor" else 300
+
+
 def source_fetch_seconds(cfg, key):
     """返回某个数据源当前生效的抓取周期（秒）。"""
     if key not in SOURCE_DEFAULT_FETCH_SECONDS:
         return FETCH_CACHE_DEFAULT_SECONDS
-    default = SOURCE_DEFAULT_FETCH_SECONDS[key]
+    preset = refresh_preset(cfg) if isinstance(cfg, dict) else "auto"
+    default = preset_base_seconds(preset, key)
     if not isinstance(cfg, dict):
-        return default
+        return float(default) if key != "codex" else min(float(CODEX_CACHE_MAX_SECONDS), max(float(CODEX_CACHE_MIN_SECONDS), float(default)))
     cache = (cfg.get("display") or {}).get("cacheSeconds") if isinstance(cfg.get("display"), dict) else None
     effective = cache.get("effective") if isinstance(cache, dict) else None
     if isinstance(effective, dict):
@@ -252,6 +282,10 @@ def normalize_config(user_cfg):
     raw_user = user_cfg if isinstance(user_cfg, dict) else {}
     raw_display = raw_user.get("display") if isinstance(raw_user.get("display"), dict) else {}
     raw_cache = raw_display.get("cacheSeconds") if isinstance(raw_display.get("cacheSeconds"), dict) else {}
+    preset = normalize_refresh_preset(raw_user.get("refreshPreset"))
+    if preset == "auto":
+        # 兼容 display 下的写法。
+        preset = normalize_refresh_preset(raw_display.get("refreshPreset"))
     already = isinstance(raw_cache.get("effective"), dict) and "_fetchExplicit" in raw_cache
     if already:
         explicit_fetch = raw_cache.get("_fetchExplicit") is True
@@ -263,7 +297,8 @@ def normalize_config(user_cfg):
         explicit_fetch = legacy_fetch is not None
     overrides = _group_overrides(raw_cache)
     effective = {}
-    for key, default in SOURCE_DEFAULT_FETCH_SECONDS.items():
+    for key in SOURCE_DEFAULT_FETCH_SECONDS:
+        default = preset_base_seconds(preset, key)
         if key == "claude":
             # Claude 沿用旧的全局 fetch 或原默认 300 秒，不进入新的分组周期。
             value = legacy_fetch if explicit_fetch else default
@@ -313,6 +348,7 @@ def normalize_config(user_cfg):
     cl = cfg["claude"] if isinstance(cfg.get("claude"), dict) else dict(DEFAULT_CONFIG["claude"])
     cfg["claude"] = cl
     cl["mode"] = CLAUDE_MODE_STATUSLINE if cl.get("mode") == CLAUDE_MODE_STATUSLINE else CLAUDE_MODE_SESSION_KEY
+    cfg["refreshPreset"] = preset
     return cfg
 
 
@@ -3766,6 +3802,8 @@ def _refresh(manual, ctx, recover_codex, allowed):
         if agy_success is not None:
             state["agyLastSuccessAt"] = agy_success
     manual_net, skip_net = network_manual_skip(manual, state, now)
+    if refresh_preset(cfg) == "manual" and not manual:
+        skip_net = True
     if not isinstance(state.get("lastErrors"), dict):
         state["lastErrors"] = {}
     last_errors = state["lastErrors"]

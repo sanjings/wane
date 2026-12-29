@@ -51,5 +51,6 @@
   },
   "notifications": {
     "enabled": true
-  }
+  },
+  "refreshPreset": "auto"
 }
