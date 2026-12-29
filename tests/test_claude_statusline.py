@@ -3,6 +3,8 @@
 """Claude 官方 statusLine 自愿串接离线测试（完全在隔离临时目录中运行，绝不触碰真实 HOME）。"""
 
 import fcntl
+import hashlib
+import io
 import json
 import os
 import stat
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from unittest import mock
 
@@ -422,6 +425,175 @@ class ClaudeStatusLineTest(unittest.TestCase):
             alert_keys = {a["key"] for a in payload_high.get("alerts") or []}
             self.assertIn("claude.session", alert_keys)
             self.assertIn("claude.week", alert_keys)
+
+    def test_merge_window_old_cycle_replay_and_missing_resets_at(self):
+        now = time.time()
+        old_r = int(now) + 3600
+        new_r = old_r + 18000
+
+        # 1. 旧周期高 pct 乱序回放（old_r - new_r > 300）：绝不覆盖新周期低 pct
+        merged = csl.merge_window(
+            {"pct": 5.0, "resetsAt": new_r},
+            {"pct": 92.0, "resetsAt": old_r},
+            now,
+        )
+        self.assertEqual(merged["pct"], 5.0)
+        self.assertEqual(merged["resetsAt"], new_r)
+
+        # 2. 旧无 resetsAt，新有 resetsAt：采纳新窗口（即使新 pct 更低也不永久锁死）
+        merged2 = csl.merge_window(
+            {"pct": 50.0, "resetsAt": None},
+            {"pct": 12.0, "resetsAt": new_r},
+            now,
+        )
+        self.assertEqual(merged2["pct"], 12.0)
+        self.assertEqual(merged2["resetsAt"], new_r)
+
+        # 3. 旧有 resetsAt，新无 resetsAt：不丢弃已有 resetsAt
+        merged3 = csl.merge_window(
+            {"pct": 20.0, "resetsAt": new_r},
+            {"pct": 80.0, "resetsAt": None},
+            now,
+        )
+        self.assertEqual(merged3["pct"], 20.0)
+        self.assertEqual(merged3["resetsAt"], new_r)
+
+        # 端到端通过 wrapper 进程验证一致行为
+        en = csl.enable_statusline(self.paths, python_bin=sys.executable)
+        self.assertTrue(en["ok"])
+        self.assertEqual(
+            self._run_wrapper(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 50.0}}}).encode()).returncode,
+            0,
+        )
+        self.assertEqual(
+            self._run_wrapper(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 12.0, "resets_at": new_r}}}).encode()).returncode,
+            0,
+        )
+        snap = csl.load_validated_snapshot(self.paths, now=now)
+        self.assertEqual(snap["session"]["pct"], 12.0)
+        self.assertEqual(snap["session"]["resetsAt"], new_r)
+
+        # 旧周期高 pct 回放 & 无 resets_at 回放均被忽略
+        self.assertEqual(
+            self._run_wrapper(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 95.0, "resets_at": old_r}}}).encode()).returncode,
+            0,
+        )
+        self.assertEqual(
+            self._run_wrapper(json.dumps({"rate_limits": {"five_hour": {"used_percentage": 88.0}}}).encode()).returncode,
+            0,
+        )
+        snap = csl.load_validated_snapshot(self.paths, now=now)
+        self.assertEqual(snap["session"]["pct"], 12.0)
+        self.assertEqual(snap["session"]["resetsAt"], new_r)
+
+    def test_oversized_stdin_streams_full_payload_without_truncation(self):
+        orig_script = os.path.join(self.tmp.name, "hash_stdin.py")
+        with open(orig_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import hashlib, sys\n"
+                "data = sys.stdin.buffer.read()\n"
+                "sys.stdout.write(f'{len(data)}:{hashlib.sha256(data).hexdigest()}')\n"
+                "sys.stderr.write('BIG_ERR')\n"
+                "sys.exit(9)\n"
+            )
+        os.makedirs(os.path.dirname(self.paths["settings_path"]), exist_ok=True)
+        with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+            json.dump({"statusLine": {"type": "command", "command": "%s %s" % (sys.executable, orig_script)}}, fh)
+
+        en = csl.enable_statusline(self.paths, python_bin=sys.executable)
+        self.assertTrue(en["ok"])
+
+        # 构造 > 1 MiB 载荷（约 1.5 MiB）
+        big_payload = (b'{"padding":"' + (b"x" * (1536 * 1024)) + b'"}')
+        expected_hash = hashlib.sha256(big_payload).hexdigest()
+        proc = self._run_wrapper(big_payload)
+        self.assertEqual(proc.returncode, 9)
+        self.assertEqual(proc.stderr.decode("utf-8"), "BIG_ERR")
+        self.assertEqual(proc.stdout.decode("utf-8"), "%d:%s" % (len(big_payload), expected_hash))
+        # 超长 stdin 跳过快照解析，不写快照
+        self.assertFalse(os.path.exists(self.paths["snapshot_path"]))
+
+    def test_enable_readonly_claude_dir_rolls_back_cleanly(self):
+        claude_dir = os.path.dirname(self.paths["settings_path"])
+        os.makedirs(claude_dir, exist_ok=True)
+        os.chmod(claude_dir, 0o555)
+        try:
+            res = csl.enable_statusline(self.paths, python_bin=sys.executable)
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["enabled"])
+            self.assertEqual(res["error"], csl.ERROR_WRITE_FAILED)
+            # 必须回滚 backup 与 wrapper，且 status 不误报 externalModified
+            self.assertFalse(os.path.exists(self.paths["backup_path"]))
+            self.assertFalse(os.path.exists(self.paths["wrapper_path"]))
+            st = csl.get_status(self.paths)
+            self.assertFalse(st["enabled"])
+            self.assertFalse(st["externalModified"])
+
+            # CLI main() 也应输出干净 JSON 且返回非 0
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = csl.main(["enable", "--home", self.home, "--cache-dir", self.cache_dir])
+            self.assertEqual(rc, 1)
+            parsed = json.loads(buf.getvalue())
+            self.assertFalse(parsed["ok"])
+            self.assertEqual(parsed["error"], csl.ERROR_WRITE_FAILED)
+        finally:
+            os.chmod(claude_dir, 0o755)
+
+    def test_external_modification_of_sibling_field_padding_not_clobbered(self):
+        os.makedirs(os.path.dirname(self.paths["settings_path"]), exist_ok=True)
+        with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+            json.dump({"statusLine": {"type": "command", "command": "/bin/echo orig", "padding": 3}}, fh)
+
+        en = csl.enable_statusline(self.paths, python_bin=sys.executable)
+        self.assertTrue(en["ok"])
+
+        # 用户外部修改了非 command 的同级字段 padding: 3 -> 9
+        with open(self.paths["settings_path"], "r", encoding="utf-8") as fh:
+            edited = json.load(fh)
+        edited["statusLine"]["padding"] = 9
+        with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+            json.dump(edited, fh)
+
+        st = csl.get_status(self.paths)
+        self.assertFalse(st["enabled"])
+        self.assertTrue(st["externalModified"])
+
+        dis = csl.disable_statusline(self.paths)
+        self.assertFalse(dis["ok"])
+        self.assertTrue(dis["externalModified"])
+        self.assertEqual(dis["error"], csl.ERROR_EXTERNAL_MODIFIED)
+
+        # 不覆盖用户修改后的 padding=9，并保留 wrapper，清除 Wane 备份与快照
+        with open(self.paths["settings_path"], "r", encoding="utf-8") as fh:
+            after = json.load(fh)
+        self.assertEqual(after["statusLine"]["padding"], 9)
+        self.assertTrue(os.path.isfile(self.paths["wrapper_path"]))
+        self.assertFalse(os.path.exists(self.paths["backup_path"]))
+
+    def test_reject_non_standard_json_nan_and_infinity(self):
+        os.makedirs(os.path.dirname(self.paths["settings_path"]), exist_ok=True)
+        for bad_raw in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'):
+            with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+                fh.write(bad_raw)
+            res = csl.enable_statusline(self.paths, python_bin=sys.executable)
+            self.assertFalse(res["ok"], "should reject %s" % bad_raw)
+            self.assertEqual(res["error"], csl.ERROR_SETTINGS_FORMAT)
+            with open(self.paths["settings_path"], "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), bad_raw)
+            self.assertFalse(os.path.exists(self.paths["backup_path"]))
+            self.assertFalse(os.path.exists(self.paths["wrapper_path"]))
+
+    def test_enable_without_backup_never_saves_self_wrapper_as_original(self):
+        os.makedirs(os.path.dirname(self.paths["settings_path"]), exist_ok=True)
+        with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+            json.dump({"statusLine": {"type": "command", "command": "%s %s" % (sys.executable, self.paths["wrapper_path"])}}, fh)
+        en = csl.enable_statusline(self.paths, python_bin=sys.executable)
+        self.assertTrue(en["ok"])
+        with open(self.paths["backup_path"], "r", encoding="utf-8") as fh:
+            bk = json.load(fh)
+        self.assertFalse(bk["hadStatusLineKey"])
+        self.assertIsNone(bk["originalStatusLine"])
 
 
 if __name__ == "__main__":

@@ -523,7 +523,10 @@ def claude_mode(cfg):
 
 
 def load_claude_statusline_data(now=None):
-    import claude_statusline
+    try:
+        from . import claude_statusline
+    except ImportError:
+        import claude_statusline
     paths = claude_statusline.resolve_paths(cache_dir=CACHE_DIR)
     return claude_statusline.load_validated_snapshot(paths=paths, now=now)
 

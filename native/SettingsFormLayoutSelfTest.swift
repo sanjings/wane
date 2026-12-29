@@ -31,11 +31,18 @@ extension SettingsFormLayout {
         }
         precondition(codexGuidance("暂时离线").contains("检查网络"))
         precondition(codexGuidance("正在检测…") == "正在检测…")
-        precondition(ClaudeStatusLineState(enabled: false, externalModified: false, error: nil).buttonTitle == "启用并串接")
-        precondition(ClaudeStatusLineState(enabled: true, externalModified: false, error: nil).buttonTitle == "关闭并还原")
+        let slOff = ClaudeStatusLineState(enabled: false, externalModified: false, error: nil)
+        let slOn = ClaudeStatusLineState(enabled: true, externalModified: false, error: nil)
+        let slExt = ClaudeStatusLineState(enabled: false, externalModified: true, error: nil)
+        precondition(slOff.primaryAction == .enable && slOff.buttonTitle == "启用并串接" && !slOff.showsReenableAfterExternal && slOff.noticeText.isEmpty)
+        precondition(slOn.primaryAction == .disable && slOn.buttonTitle == "关闭并还原" && !slOn.showsReenableAfterExternal && slOn.noticeText.isEmpty)
+        precondition(slExt.primaryAction == .clearExternal && slExt.buttonTitle == "清除失效串接" && slExt.showsReenableAfterExternal && slExt.noticeText == claudeStatusLineExternalModifiedNotice)
         let uiTexts = [
             claudeModeLabel, claudeModeStatusLineTitle, claudeModeSessionKeyTitle,
-            claudeStatusLineEnableTitle, claudeStatusLineDisableTitle, claudeStatusLineHelp,
+            claudeStatusLineEnableTitle, claudeStatusLineDisableTitle,
+            claudeStatusLineClearExternalTitle, claudeStatusLineReenableTitle,
+            claudeStatusLineReenableConfirmTitle, claudeStatusLineReenableConfirmBody,
+            claudeStatusLineExternalModifiedNotice, claudeStatusLineHelp,
             claudeRemoveOldKeyTitle, claudeRemoveOldKeyConfirmTitle, claudeRemoveOldKeyConfirmBody,
         ].joined(separator: " ")
         for jargon in ["enabledEpoch", "writtenCommand", "wrapper.py", "statusline-v1"] {

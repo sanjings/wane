@@ -113,18 +113,49 @@ enum SettingsFormLayout {
     static let claudeModeSessionKeyTitle = "浏览器会话（sessionKey，旧版）"
     static let claudeStatusLineEnableTitle = "启用并串接"
     static let claudeStatusLineDisableTitle = "关闭并还原"
+    static let claudeStatusLineClearExternalTitle = "清除失效串接"
+    static let claudeStatusLineReenableTitle = "重新启用并串接"
+    static let claudeStatusLineReenableConfirmTitle = "重新启用并串接"
+    static let claudeStatusLineReenableConfirmBody = "检测到外部修改了 ~/.claude/settings.json 中的 statusLine 配置。继续将覆盖当前串接配置并保留原有脚本输出。确定继续吗？"
+    static let claudeStatusLineExternalModifiedNotice = "检测到外部修改了 statusLine 配置，未自动覆盖"
     static let claudeStatusLineHelp = "仅在你启用后串接 ~/.claude/settings.json，保留原有 statusLine 脚本输出；关闭时校验并还原原配置。"
     static let claudeRemoveOldKeyTitle = "移除旧密钥"
     static let claudeRemoveOldKeyConfirmTitle = "移除旧密钥"
     static let claudeRemoveOldKeyConfirmBody = "将从本机钥匙串中删除旧的 Claude sessionKey 条目，不影响 statusLine 数据来源。确定移除吗？"
+
+    enum ClaudeStatusLinePrimaryAction: Equatable {
+        case enable
+        case disable
+        case clearExternal
+    }
 
     struct ClaudeStatusLineState: Equatable {
         var enabled: Bool
         var externalModified: Bool
         var error: String?
 
+        var primaryAction: ClaudeStatusLinePrimaryAction {
+            if enabled { return .disable }
+            if externalModified { return .clearExternal }
+            return .enable
+        }
+
         var buttonTitle: String {
-            enabled ? SettingsFormLayout.claudeStatusLineDisableTitle : SettingsFormLayout.claudeStatusLineEnableTitle
+            switch primaryAction {
+            case .disable: return SettingsFormLayout.claudeStatusLineDisableTitle
+            case .clearExternal: return SettingsFormLayout.claudeStatusLineClearExternalTitle
+            case .enable: return SettingsFormLayout.claudeStatusLineEnableTitle
+            }
+        }
+
+        var showsReenableAfterExternal: Bool {
+            !enabled && externalModified
+        }
+
+        var noticeText: String {
+            if let error, !error.isEmpty { return error }
+            if externalModified { return SettingsFormLayout.claudeStatusLineExternalModifiedNotice }
+            return ""
         }
     }
 

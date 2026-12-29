@@ -39,6 +39,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var claudeModePopup: NSPopUpButton?
     private var claudeStatusLineBox: NSStackView?
     private var claudeStatusLineButton: NSButton?
+    private var claudeStatusLineReenableButton: NSButton?
     private var claudeRemoveOldKeyButton: NSButton?
     private var claudeStatusLineNotice: NSTextField?
 
@@ -464,6 +465,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         toggleBtn.identifier = NSUserInterfaceItemIdentifier("claude.statusline.toggle")
         claudeStatusLineButton = toggleBtn
 
+        let reenableBtn = NSButton(
+            title: SettingsFormLayout.claudeStatusLineReenableTitle,
+            target: self,
+            action: #selector(reenableClaudeStatusLineClicked))
+        reenableBtn.bezelStyle = .rounded
+        reenableBtn.controlSize = .small
+        reenableBtn.identifier = NSUserInterfaceItemIdentifier("claude.statusline.reenable")
+        claudeStatusLineReenableButton = reenableBtn
+
         let removeBtn = NSButton(
             title: SettingsFormLayout.claudeRemoveOldKeyTitle,
             target: self,
@@ -473,7 +483,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         removeBtn.identifier = NSUserInterfaceItemIdentifier("claude.statusline.removeOldKey")
         claudeRemoveOldKeyButton = removeBtn
 
-        let btnRow = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [toggleBtn, removeBtn])
+        let btnRow = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: [toggleBtn, reenableBtn, removeBtn])
         let help = wrappingLabel(SettingsFormLayout.claudeStatusLineHelp, size: 11, color: .secondaryLabelColor, maxWidth: 360)
         let notice = wrappingLabel("", size: 11, color: .systemRed, maxWidth: 360)
         notice.isHidden = true
@@ -495,13 +505,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         claudeStatusLineBox?.isHidden = !isStatusLine
         claudeStatusLineButton?.title = claudeStatusLineState.buttonTitle
         claudeStatusLineButton?.isEnabled = !claudeStatusLineBusy
+        claudeStatusLineReenableButton?.isHidden = !(isStatusLine && claudeStatusLineState.showsReenableAfterExternal)
+        claudeStatusLineReenableButton?.isEnabled = !claudeStatusLineBusy
 
         let clSvc = activeServices[.claude] ?? SettingsFormLayout.CredentialKind.claude.defaultService
         let hasOldKey = credentialStatus(.claude, clSvc) != .missing
         claudeRemoveOldKeyButton?.isHidden = !(isStatusLine && hasOldKey)
         claudeRemoveOldKeyButton?.isEnabled = !claudeStatusLineBusy
 
-        let msg = claudeStatusLineState.error ?? (claudeStatusLineState.externalModified ? "检测到外部修改了 statusLine 配置，未自动覆盖" : "")
+        let msg = claudeStatusLineState.noticeText
         claudeStatusLineNotice?.stringValue = msg
         claudeStatusLineNotice?.isHidden = msg.isEmpty
         if guideSession?.current == .claude { renderGuide() }
@@ -528,19 +540,49 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func toggleClaudeStatusLineClicked() {
         guard !claudeStatusLineBusy else { return }
-        let enable = !claudeStatusLineState.enabled
+        switch claudeStatusLineState.primaryAction {
+        case .enable:
+            runClaudeStatusLineToggle(enable: true)
+        case .disable:
+            runClaudeStatusLineToggle(enable: false, refreshStatusAfterClear: false)
+        case .clearExternal:
+            // 外部修改时先走 disable 保护路径：保留用户外部配置、清除 Wane 失效状态
+            runClaudeStatusLineToggle(enable: false, refreshStatusAfterClear: true)
+        }
+    }
+
+    @objc private func reenableClaudeStatusLineClicked() {
+        guard !claudeStatusLineBusy, let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = SettingsFormLayout.claudeStatusLineReenableConfirmTitle
+        alert.informativeText = SettingsFormLayout.claudeStatusLineReenableConfirmBody
+        alert.addButton(withTitle: SettingsFormLayout.claudeStatusLineReenableTitle)
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            self.runClaudeStatusLineToggle(enable: true)
+        }
+    }
+
+    private func runClaudeStatusLineToggle(enable: Bool, refreshStatusAfterClear: Bool = false) {
         claudeStatusLineBusy = true
         renderClaudeStatusLine()
         onToggleClaudeStatusLine(enable) { [weak self] newState in
             guard let self else { return }
             self.claudeStatusLineBusy = false
-            self.claudeStatusLineState = newState
-            if enable && newState.enabled {
-                self.claudeModePopup?.selectItem(at: 0)
-                self.persistClaudeMode(.statusline)
+            if refreshStatusAfterClear {
+                self.claudeStatusLineState = self.claudeStatusLineStatus()
                 self.onSaved()
-            } else if !enable && !newState.enabled {
-                self.onSaved()
+            } else {
+                self.claudeStatusLineState = newState
+                if enable && newState.enabled {
+                    self.claudeModePopup?.selectItem(at: 0)
+                    self.persistClaudeMode(.statusline)
+                    self.onSaved()
+                } else if !enable && !newState.enabled {
+                    self.onSaved()
+                }
             }
             self.renderClaudeStatusLine()
         }

@@ -34,6 +34,7 @@ _ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z
 
 ERROR_SETTINGS_FORMAT = "配置文件格式异常，未做修改"
 ERROR_EXTERNAL_MODIFIED = "检测到外部修改了 statusLine 配置，未自动覆盖"
+ERROR_WRITE_FAILED = "无法写入配置文件，请检查目录权限"
 ERROR_NOT_ENABLED = "尚未启用 statusLine 串接"
 
 
@@ -156,8 +157,9 @@ def merge_window(old_win, new_win, now_val):
     """按单窗独立合并规则合并旧/新窗口：
     - 过期窗口先裁剪；
     - 新窗口缺失时保留旧未过期窗口；
-    - 新 resetsAt 超过旧 resetsAt 300s 视为新周期，允许 pct 下降；
-    - 同周期仅 new_pct >= old_pct 时更新。
+    - 双方都有 resetsAt：新超过旧 >300s 视为新周期允许下降；旧超过新 >300s 视为旧周期乱序回放予以忽略；同周期仅 new_pct >= old_pct 时更新；
+    - 旧无 resetsAt 且新有 resetsAt 时采纳新窗口；
+    - 旧有 resetsAt 且新无 resetsAt 时保留旧窗口（不丢弃已有 resetsAt）。
     """
     old_live = _prune_window(old_win, now_val)
     new_live = _prune_window(new_win, now_val)
@@ -167,11 +169,17 @@ def merge_window(old_win, new_win, now_val):
         return new_live
     old_r = old_live.get("resetsAt")
     new_r = new_live.get("resetsAt")
-    if new_r is not None and old_r is not None and (new_r - old_r) > RESET_CYCLE_SLACK_SECONDS:
+    if old_r is not None and new_r is not None:
+        if (new_r - old_r) > RESET_CYCLE_SLACK_SECONDS:
+            return new_live
+        if (old_r - new_r) > RESET_CYCLE_SLACK_SECONDS:
+            return old_live
+        return new_live if new_live["pct"] >= old_live["pct"] else old_live
+    if old_r is None and new_r is not None:
         return new_live
-    if new_live["pct"] >= old_live["pct"]:
-        return new_live
-    return old_live
+    if old_r is not None and new_r is None:
+        return old_live
+    return new_live if new_live["pct"] >= old_live["pct"] else old_live
 
 
 def _atomic_write_text(path, text, mode=0o600):
@@ -191,13 +199,17 @@ def _atomic_write_text(path, text, mode=0o600):
         raise
 
 
+def _reject_json_constant(token):
+    raise ValueError("non-standard JSON constant: %s" % token)
+
+
 def _atomic_write_json(path, obj, mode=0o600):
-    text = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    text = json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     _atomic_write_text(path, text, mode=mode)
 
 
 def _read_json_dict_strict(path):
-    """严格按标准 JSON 读取对象文件。返回 (exists, mode, data, error_msg)。"""
+    """严格按标准 JSON 读取对象文件（拒绝 NaN/Infinity）。返回 (exists, mode, data, error_msg)。"""
     if not os.path.exists(path):
         return False, None, None, None
     try:
@@ -208,7 +220,7 @@ def _read_json_dict_strict(path):
     except OSError:
         return True, None, None, ERROR_SETTINGS_FORMAT
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=_reject_json_constant)
     except (ValueError, TypeError):
         return True, mode, None, ERROR_SETTINGS_FORMAT
     if not isinstance(data, dict):
@@ -220,10 +232,12 @@ def _command_points_to_wrapper(command, wrapper_path):
     if not isinstance(command, str) or not command.strip():
         return False
     target_real = os.path.realpath(wrapper_path)
+    if wrapper_path in command or target_real in command:
+        return True
     try:
         tokens = shlex.split(command)
     except ValueError:
-        return target_real in command or wrapper_path in command
+        return False
     for tok in tokens:
         if tok == wrapper_path or os.path.realpath(tok) == target_real:
             return True
@@ -250,6 +264,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -348,18 +363,28 @@ def _merge_window(old_win, new_win, now_val):
         return new_live
     old_r = old_live.get("resetsAt")
     new_r = new_live.get("resetsAt")
-    if new_r is not None and old_r is not None and (new_r - old_r) > RESET_CYCLE_SLACK:
+    if old_r is not None and new_r is not None:
+        if (new_r - old_r) > RESET_CYCLE_SLACK:
+            return new_live
+        if (old_r - new_r) > RESET_CYCLE_SLACK:
+            return old_live
+        return new_live if new_live["pct"] >= old_live["pct"] else old_live
+    if old_r is None and new_r is not None:
         return new_live
-    if new_live["pct"] >= old_live["pct"]:
-        return new_live
-    return old_live
+    if old_r is not None and new_r is None:
+        return old_live
+    return new_live if new_live["pct"] >= old_live["pct"] else old_live
+
+
+def _reject_json_constant(token):
+    raise ValueError("non-standard JSON constant: " + str(token))
 
 
 def _update_snapshot(raw_bytes):
     if not raw_bytes or len(raw_bytes) > MAX_STDIN_BYTES:
         return
     try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
+        payload = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
     except Exception:
         return
     if not isinstance(payload, dict):
@@ -412,7 +437,7 @@ def _update_snapshot(raw_bytes):
         try:
             os.fchmod(tmp_fd, 0o600)
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-                json.dump(snapshot, fh, ensure_ascii=False)
+                json.dump(snapshot, fh, ensure_ascii=False, allow_nan=False)
                 fh.write("\\n")
             os.replace(tmp_path, SNAPSHOT_PATH)
         except Exception:
@@ -473,19 +498,68 @@ def main():
     except ValueError:
         timeout_val = DEFAULT_TIMEOUT
 
+    if not oversized:
+        try:
+            proc = subprocess.run(
+                ORIGINAL_COMMAND,
+                shell=True,
+                input=raw,
+                env=child_env,
+                cwd=os.getcwd(),
+                timeout=timeout_val,
+            )
+            return proc.returncode
+        except subprocess.TimeoutExpired:
+            return 124
+        except Exception:
+            return 1
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ORIGINAL_COMMAND,
             shell=True,
-            input=raw[:MAX_STDIN_BYTES] if oversized else raw,
+            stdin=subprocess.PIPE,
             env=child_env,
             cwd=os.getcwd(),
-            timeout=timeout_val,
         )
-        return proc.returncode
+    except Exception:
+        return 1
+
+    def _pump_stdin():
+        try:
+            if raw:
+                proc.stdin.write(raw)
+            while True:
+                chunk = sys.stdin.buffer.read(65536)
+                if not chunk:
+                    break
+                proc.stdin.write(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    pump = threading.Thread(target=_pump_stdin, daemon=True)
+    pump.start()
+    try:
+        rc = proc.wait(timeout=timeout_val)
+        pump.join(timeout=1.0)
+        return rc
     except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
         return 124
     except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
         return 1
 
 
@@ -540,16 +614,23 @@ def _remove_if_exists(path):
             raise
 
 
+def _statusline_matches_backup(settings_data, backup):
+    if not isinstance(settings_data, dict):
+        return False
+    current_sl = settings_data.get("statusLine")
+    if not isinstance(current_sl, dict):
+        return False
+    written_sl = backup.get("writtenStatusLine")
+    if isinstance(written_sl, dict):
+        return current_sl == written_sl
+    return current_sl.get("command") == backup.get("writtenCommand")
+
+
 def get_status(paths=None):
     """查询当前 statusLine 串接状态（只读，不修改任何文件）。"""
     p = paths or resolve_paths()
     backup = _load_backup(p["backup_path"])
     exists, _, settings_data, settings_err = _read_json_dict_strict(p["settings_path"])
-    current_cmd = None
-    if exists and settings_err is None and isinstance(settings_data.get("statusLine"), dict):
-        cmd = settings_data["statusLine"].get("command")
-        if isinstance(cmd, str):
-            current_cmd = cmd
 
     if backup is None:
         return {
@@ -566,7 +647,7 @@ def get_status(paths=None):
     matches = (
         exists
         and settings_err is None
-        and current_cmd == backup.get("writtenCommand")
+        and _statusline_matches_backup(settings_data, backup)
     )
     orig = backup.get("originalStatusLine")
     has_orig_cmd = isinstance(orig, dict) and isinstance(orig.get("command"), str) and bool(orig["command"].strip())
@@ -598,11 +679,10 @@ def enable_statusline(paths=None, python_bin=None):
         if "statusLine" in data and raw_sl is not None and not isinstance(raw_sl, dict):
             return {"ok": False, "enabled": False, "error": ERROR_SETTINGS_FORMAT}
 
-        # 如果已经处于本机启用状态且配置匹配，保持幂等且不覆盖原始备份
+        # 如果已经处于本机启用状态且配置完整匹配，保持幂等且不覆盖原始备份
         if (
             existing_backup is not None
-            and isinstance(raw_sl, dict)
-            and raw_sl.get("command") == existing_backup.get("writtenCommand")
+            and _statusline_matches_backup(data, existing_backup)
             and os.path.isfile(p["wrapper_path"])
         ):
             return {
@@ -618,42 +698,87 @@ def enable_statusline(paths=None, python_bin=None):
         orig_cmd = None
         if isinstance(orig_sl, dict) and isinstance(orig_sl.get("command"), str):
             cand = orig_sl["command"].strip()
-            if cand and not _command_points_to_wrapper(cand, p["wrapper_path"]):
+            if _command_points_to_wrapper(cand, p["wrapper_path"]):
+                # 缺失备份时若配置已指向本机 wrapper，绝不将 wrapper 自身保存为 originalStatusLine
+                had_key = False
+                orig_sl = None
+                orig_cmd = None
+            elif cand:
                 orig_cmd = cand
 
         enabled_epoch = uuid.uuid4().hex
         written_command = _build_written_command(python_bin, p["wrapper_path"])
+        # 构造新的 statusLine，保留除 command 外原有字段（如 padding）
+        new_sl = copy.deepcopy(orig_sl) if isinstance(orig_sl, dict) else {}
+        if "type" not in new_sl:
+            new_sl["type"] = "command"
+        new_sl["command"] = written_command
+
         backup_record = {
             "hadStatusLineKey": had_key,
             "originalStatusLine": orig_sl,
             "originalFileExisted": exists,
             "writtenCommand": written_command,
+            "writtenStatusLine": copy.deepcopy(new_sl),
             "writtenAt": time.time(),
             "enabledEpoch": enabled_epoch,
         }
 
-        # 1. 写入 0600 备份（在修改 settings.json 之前）
-        _atomic_write_json(p["backup_path"], backup_record, mode=0o600)
+        prev_backup_bytes = None
+        if os.path.isfile(p["backup_path"]):
+            try:
+                with open(p["backup_path"], "rb") as fh:
+                    prev_backup_bytes = fh.read()
+            except OSError:
+                prev_backup_bytes = None
+        prev_wrapper_bytes = None
+        prev_wrapper_mode = 0o700
+        if os.path.isfile(p["wrapper_path"]):
+            try:
+                prev_wrapper_mode = stat.S_IMODE(os.stat(p["wrapper_path"]).st_mode)
+                with open(p["wrapper_path"], "rb") as fh:
+                    prev_wrapper_bytes = fh.read()
+            except OSError:
+                prev_wrapper_bytes = None
 
-        # 2. 写入独立单文件 wrapper（0700）
-        wrapper_src = _render_wrapper_source(
-            snapshot_path=p["snapshot_path"],
-            lock_path=p["lock_path"],
-            enabled_epoch=enabled_epoch,
-            original_command=orig_cmd,
-        )
-        _atomic_write_text(p["wrapper_path"], wrapper_src, mode=0o700)
+        def _rollback():
+            try:
+                if prev_backup_bytes is None:
+                    _remove_if_exists(p["backup_path"])
+                else:
+                    _atomic_write_text(p["backup_path"], prev_backup_bytes.decode("utf-8"), mode=0o600)
+            except Exception:
+                pass
+            try:
+                if prev_wrapper_bytes is None:
+                    _remove_if_exists(p["wrapper_path"])
+                else:
+                    _atomic_write_text(p["wrapper_path"], prev_wrapper_bytes.decode("utf-8"), mode=prev_wrapper_mode)
+            except Exception:
+                pass
 
-        # 3. 构造新的 statusLine，保留除 command 外原有字段（如 padding）
-        new_sl = copy.deepcopy(orig_sl) if isinstance(orig_sl, dict) else {}
-        if "type" not in new_sl:
-            new_sl["type"] = "command"
-        new_sl["command"] = written_command
-        data["statusLine"] = new_sl
+        try:
+            # 1. 写入 0600 备份（在修改 settings.json 之前）
+            _atomic_write_json(p["backup_path"], backup_record, mode=0o600)
 
-        # 4. 原子写入 settings.json，保留原有文件权限（新建则 0600）
-        target_mode = file_mode if (exists and file_mode is not None) else 0o600
-        _atomic_write_json(p["settings_path"], data, mode=target_mode)
+            # 2. 写入独立单文件 wrapper（0700）
+            wrapper_src = _render_wrapper_source(
+                snapshot_path=p["snapshot_path"],
+                lock_path=p["lock_path"],
+                enabled_epoch=enabled_epoch,
+                original_command=orig_cmd,
+            )
+            _atomic_write_text(p["wrapper_path"], wrapper_src, mode=0o700)
+
+            # 3. 写入新的 statusLine
+            data["statusLine"] = new_sl
+
+            # 4. 原子写入 settings.json，保留原有文件权限（新建则 0600）
+            target_mode = file_mode if (exists and file_mode is not None) else 0o600
+            _atomic_write_json(p["settings_path"], data, mode=target_mode)
+        except OSError:
+            _rollback()
+            return {"ok": False, "enabled": False, "error": ERROR_WRITE_FAILED}
 
         # 5. 清除旧周期快照，避免跨启用周期复用旧值
         _remove_if_exists(p["snapshot_path"])
@@ -666,7 +791,10 @@ def enable_statusline(paths=None, python_bin=None):
             "writtenCommand": written_command,
         }
 
-    return _with_settings_lock(p["settings_lock_path"], _do)
+    try:
+        return _with_settings_lock(p["settings_lock_path"], _do)
+    except OSError:
+        return {"ok": False, "enabled": False, "error": ERROR_WRITE_FAILED}
 
 
 def disable_statusline(paths=None):
@@ -680,12 +808,9 @@ def disable_statusline(paths=None):
             return {"ok": True, "enabled": False, "externalModified": False}
 
         exists, file_mode, settings_data, settings_err = _read_json_dict_strict(p["settings_path"])
-        current_cmd = None
-        if exists and settings_err is None and isinstance(settings_data.get("statusLine"), dict):
-            current_cmd = settings_data["statusLine"].get("command")
 
-        if not exists or settings_err is not None or current_cmd != backup.get("writtenCommand"):
-            # 外部修改：保留用户当前 settings.json，保留 wrapper，清除 Wane 状态并报错
+        if not exists or settings_err is not None or not _statusline_matches_backup(settings_data, backup):
+            # 外部修改（含 command 或 padding 等同级字段变更）：保留用户当前 settings.json，保留 wrapper，清除 Wane 状态并报错
             _remove_if_exists(p["backup_path"])
             _remove_if_exists(p["snapshot_path"])
             return {
@@ -781,12 +906,15 @@ def main(argv=None):
         snapshot_path=args.snapshot_path,
         lock_path=args.lock_path,
     )
-    if args.action == "status":
-        res = get_status(paths)
-    elif args.action == "enable":
-        res = enable_statusline(paths, python_bin=args.python_bin)
-    else:
-        res = disable_statusline(paths)
+    try:
+        if args.action == "status":
+            res = get_status(paths)
+        elif args.action == "enable":
+            res = enable_statusline(paths, python_bin=args.python_bin)
+        else:
+            res = disable_statusline(paths)
+    except OSError:
+        res = {"ok": False, "enabled": False, "error": ERROR_WRITE_FAILED}
     sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
     return 0 if res.get("ok") else 1
 
