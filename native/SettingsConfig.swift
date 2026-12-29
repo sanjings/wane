@@ -90,10 +90,23 @@ enum ConfigStore {
         var detail: Bool
     }
 
+    enum ClaudeMode: String, Equatable {
+        case sessionKey
+        case statusline
+
+        static func parse(_ raw: Any?) -> ClaudeMode {
+            if let s = raw as? String, s == ClaudeMode.statusline.rawValue {
+                return .statusline
+            }
+            return .sessionKey
+        }
+    }
+
     struct Form {
         var places: [SettingsFormLayout.SourceID: SourcePlaces]
         var keychainService: String
         var claudeKeychainService: String
+        var claudeMode: ClaudeMode = .sessionKey
         var commandcodeKeychainService: String
         var lowBalanceThreshold: NSNumber
         var showBars: Bool
@@ -155,6 +168,7 @@ enum ConfigStore {
                 places: map,
                 keychainService: (ds?["keychainService"] as? String) ?? "deepseek-api-key",
                 claudeKeychainService: (cl?["keychainService"] as? String) ?? "claude-session-key",
+                claudeMode: ClaudeMode.parse(cl?["mode"]),
                 commandcodeKeychainService: (cc?["keychainService"] as? String) ?? "commandcode-api-key",
                 lowBalanceThreshold: ConfigStore.readNumber(ds?["lowBalanceThreshold"], default: 20),
                 showBars: ConfigStore.readBool(display?["showBars"], default: true),
@@ -179,7 +193,11 @@ enum ConfigStore {
             let ds = ConfigStore.child("deepseek", in: root)
             ds["keychainService"] = keychainService
             ds["lowBalanceThreshold"] = lowBalanceThreshold
-            ConfigStore.child("claude", in: root)["keychainService"] = claudeKeychainService
+            let cl = ConfigStore.child("claude", in: root)
+            cl["keychainService"] = claudeKeychainService
+            if claudeMode == .statusline || cl["mode"] != nil {
+                cl["mode"] = claudeMode.rawValue
+            }
             ConfigStore.child("commandcode", in: root)["keychainService"] = commandcodeKeychainService
             let display = ConfigStore.child("display", in: root)
             display["showBars"] = showBars

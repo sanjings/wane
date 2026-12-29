@@ -64,12 +64,35 @@ extension ConfigStore {
             || defaults.keychainService != "deepseek-api-key"
             || !defaults.codexMenu || !defaults.codexDetail
             || !defaults.claudeMenu || !defaults.claudeDetail
+            || defaults.claudeMode != .sessionKey
             || defaults.agyMenu || defaults.agyDetail
             || defaults.claudeKeychainService != "claude-session-key"
             || defaults.commandcodeMenu || defaults.commandcodeDetail
             || defaults.commandcodeKeychainService != "commandcode-api-key"
             || defaults.autoUpdate || !defaults.notificationsEnabled {
             throw SettingsConfigTestFailure(description: "缺省配置不正确")
+        }
+
+        // claude.mode 透传与防覆盖
+        let slConfigURL = root.appendingPathComponent("claude-sl.json")
+        try #"{"claude":{"enabled":true,"mode":"statusline","extra":"keep-me"}}"#.write(
+            to: slConfigURL, atomically: true, encoding: .utf8)
+        let slLoaded = try load(from: slConfigURL.path)
+        var slForm = Form.read(from: slLoaded)
+        if slForm.claudeMode != .statusline {
+            throw SettingsConfigTestFailure(description: "应读取 claude.mode = statusline")
+        }
+        slForm.write(into: slLoaded)
+        try save(slLoaded, to: slConfigURL.path)
+        let slReloaded = try load(from: slConfigURL.path)
+        let slClaude = slReloaded["claude"] as? NSDictionary
+        if (slClaude?["mode"] as? String) != "statusline" || (slClaude?["extra"] as? String) != "keep-me" {
+            throw SettingsConfigTestFailure(description: "保存时应透传 claude.mode 与未知字段")
+        }
+        slForm.claudeMode = .sessionKey
+        slForm.write(into: slReloaded)
+        if ((slReloaded["claude"] as? NSDictionary)?["mode"] as? String) != "sessionKey" {
+            throw SettingsConfigTestFailure(description: "切回 sessionKey 时应更新 claude.mode")
         }
 
         if defaults.cacheFetch.intValue != 300 || defaults.cacheFetchClamped {

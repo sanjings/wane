@@ -31,6 +31,16 @@ extension SettingsFormLayout {
         }
         precondition(codexGuidance("暂时离线").contains("检查网络"))
         precondition(codexGuidance("正在检测…") == "正在检测…")
+        precondition(ClaudeStatusLineState(enabled: false, externalModified: false, error: nil).buttonTitle == "启用并串接")
+        precondition(ClaudeStatusLineState(enabled: true, externalModified: false, error: nil).buttonTitle == "关闭并还原")
+        let uiTexts = [
+            claudeModeLabel, claudeModeStatusLineTitle, claudeModeSessionKeyTitle,
+            claudeStatusLineEnableTitle, claudeStatusLineDisableTitle, claudeStatusLineHelp,
+            claudeRemoveOldKeyTitle, claudeRemoveOldKeyConfirmTitle, claudeRemoveOldKeyConfirmBody,
+        ].joined(separator: " ")
+        for jargon in ["enabledEpoch", "writtenCommand", "wrapper.py", "statusline-v1"] {
+            precondition(!uiTexts.contains(jargon), "UI 文案不得包含工程术语: \(jargon)")
+        }
         for status in ["未安装 Codex", "未登录 Codex", "登录已过期"] { precondition(canCheckCodex(status)) }
         for status in ["正常", "请求受限，稍后自动重试", "暂时离线", "刷新超时", "正在检测…"] {
             precondition(!canCheckCodex(status))

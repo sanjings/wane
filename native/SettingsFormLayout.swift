@@ -108,6 +108,26 @@ enum SettingsFormLayout {
     static let saveHelp = "「应用」写入后不关窗口，下一轮刷新生效。「保存并关闭」成功后才关闭。直接关掉不会保存。"
     static let advancedHint = "服务名要和钥匙串条目一致。网络缓存最低 60 秒，一般不用改。"
 
+    static let claudeModeLabel = "数据来源"
+    static let claudeModeStatusLineTitle = "Claude Code 官方（statusLine）"
+    static let claudeModeSessionKeyTitle = "浏览器会话（sessionKey，旧版）"
+    static let claudeStatusLineEnableTitle = "启用并串接"
+    static let claudeStatusLineDisableTitle = "关闭并还原"
+    static let claudeStatusLineHelp = "仅在你启用后串接 ~/.claude/settings.json，保留原有 statusLine 脚本输出；关闭时校验并还原原配置。"
+    static let claudeRemoveOldKeyTitle = "移除旧密钥"
+    static let claudeRemoveOldKeyConfirmTitle = "移除旧密钥"
+    static let claudeRemoveOldKeyConfirmBody = "将从本机钥匙串中删除旧的 Claude sessionKey 条目，不影响 statusLine 数据来源。确定移除吗？"
+
+    struct ClaudeStatusLineState: Equatable {
+        var enabled: Bool
+        var externalModified: Bool
+        var error: String?
+
+        var buttonTitle: String {
+            enabled ? SettingsFormLayout.claudeStatusLineDisableTitle : SettingsFormLayout.claudeStatusLineEnableTitle
+        }
+    }
+
     enum SourceID: String, Equatable, CaseIterable {
         case cursor
         case codex
