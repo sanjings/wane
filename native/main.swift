@@ -438,7 +438,7 @@ private final class RefreshRunner {
             if activeFetchProcess === handle { activeFetchProcess = nil }
             fetchProcessLock.unlock()
         }
-        guard let output = handle.wait(timeout: nil) else { return nil }
+        guard let output = handle.wait(timeout: requestTimeout) else { return nil }
         fetchProcessLock.lock()
         let terminatedDuringRun = isTerminating
         fetchProcessLock.unlock()
@@ -668,6 +668,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var gate = SessionGate()
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "dev.sanjings.wane.network")
+    private var networkMonitoringStarted = false
     private var permit: URL?
     private var verifySessions: [VerificationSession] = []
     private var pendingRefreshState = PendingRefreshState()
@@ -741,6 +742,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     private func startNetworkMonitoring() {
+        networkMonitoringStarted = true
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let online = path.status == .satisfied
             DispatchQueue.main.async {
@@ -756,6 +758,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private func checkSession() {
         gate.observe(CGSessionCopyCurrentDictionary() as? [String: Any])
         if gate.allowed { refresh() } else { revoke() }
+    }
+
+    /// 实时重读系统会话与网络状态，校准 gate.onConsole/locked/online，不直接刷新。
+    private func refreshGateState() {
+        gate.observe(CGSessionCopyCurrentDictionary() as? [String: Any])
+        if networkMonitoringStarted {
+            gate.online = (pathMonitor.currentPath.status == .satisfied)
+        }
     }
 
     /// 启动/打开菜单时在后台读取按窗口与身份裁剪后的本地缓存，绝不阻塞主线程。
@@ -792,7 +802,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     @objc private func systemWillSleep() { gate.asleep = true; revoke() }
     @objc private func systemDidWake() {
         gate.asleep = false
-        if !gate.locked { checkSession() }
+        refreshGateState()
+        if gate.allowed { refresh() }
     }
     @objc private func sessionResigned() { gate.onConsole = false; revoke() }
     @objc private func sessionActive() { checkSession() }
@@ -803,6 +814,10 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     @objc private func manualRefresh() { refresh(manual: true) }
 
     private func refresh(manual: Bool, recover: Bool = false) {
+        if !gate.allowed {
+            if manual && gate.asleep { gate.asleep = false }
+            refreshGateState()
+        }
         guard gate.allowed else {
             SettingsWindowController.updateCodex(payload?.codexStatus)
             // 离线/暂停期间不发网络请求，但仍按当前时间与身份重新裁剪本地缓存，
@@ -1125,6 +1140,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             self.configureMenu(menu, payload: self.payload)
             self.statusItem.menu = menu
             self.openMenu = menu
+            if self.gate.asleep { self.gate.asleep = false }
+            self.refreshGateState()
             if self.gate.allowed { self.refresh() }
             self.statusItem.button?.performClick(nil)
             self.openMenu = nil
@@ -1585,6 +1602,10 @@ fileprivate extension QuotaBarApp {
     }
 
     func selfTestShutdown() { worker.shutdown() }
+
+    func selfTestRefreshGateState() { refreshGateState() }
+    var selfTestGateAllowed: Bool { gate.allowed }
+    var selfTestGateAsleep: Bool { get { gate.asleep } set { gate.asleep = newValue } }
 
     func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String,
                                   extraVerify: [(String, String)] = []) {
