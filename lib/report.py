@@ -282,10 +282,10 @@ def normalize_config(user_cfg):
     raw_user = user_cfg if isinstance(user_cfg, dict) else {}
     raw_display = raw_user.get("display") if isinstance(raw_user.get("display"), dict) else {}
     raw_cache = raw_display.get("cacheSeconds") if isinstance(raw_display.get("cacheSeconds"), dict) else {}
-    preset = normalize_refresh_preset(raw_user.get("refreshPreset"))
-    if preset == "auto":
-        # 兼容 display 下的写法。
+    if "refreshPreset" not in raw_user or raw_user.get("refreshPreset") is None:
         preset = normalize_refresh_preset(raw_display.get("refreshPreset"))
+    else:
+        preset = normalize_refresh_preset(raw_user.get("refreshPreset"))
     already = isinstance(raw_cache.get("effective"), dict) and "_fetchExplicit" in raw_cache
     if already:
         explicit_fetch = raw_cache.get("_fetchExplicit") is True
@@ -3906,7 +3906,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
         if k == "codex":
             data, err, stale, sampled = resolve_codex(
                 cfg, state, now, manual_net, recover_codex,
-                lambda: (not skip_net) and allowed(), ctx)
+                 lambda: ((not skip_net) or recover_codex) and allowed(), ctx)
             cache_hits[k] = not sampled
             fetched_ok[k] = bool(sampled and err is None and not stale)
             return data, err, stale, False

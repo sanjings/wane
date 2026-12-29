@@ -202,9 +202,10 @@ enum ConfigStore {
                 autoUpdate: ConfigStore.readBool((root["update"] as? NSDictionary)?["auto"], default: false),
                 notificationsEnabled: ConfigStore.readBool((root["notifications"] as? NSDictionary)?["enabled"], default: true),
                 sourceOrder: SettingsFormLayout.normalizeSourceOrder((display?["sourceOrder"] as? [Any])?.compactMap { $0 as? String }),
-                refreshPreset: ConfigStore.RefreshPreset.parse(root["refreshPreset"]))
+                refreshPreset: ConfigStore.RefreshPreset.parse((root["refreshPreset"] as? String) ?? (display?["refreshPreset"] as? String)),
+        )
         }
-
+	
         func write(into root: NSMutableDictionary) {
             for s in SettingsFormLayout.SourceID.allCases {
                 let sec = ConfigStore.child(s.rawValue, in: root)

@@ -72,10 +72,45 @@ class RefreshPresetStatusLineTest(phase1.Phase1Base):
 
     def test_statusline_passive_source_still_loads_in_manual_preset(self):
         with patch.object(report, "load_claude_statusline_data",
-                          return_value={"five_hour": {"pct": 5.0, "resetsAt": None}}) as mocked:
+                          return_value={"session": {"pct": 5.0, "resetsAt": None},
+                                       "week": {"pct": 10.0, "resetsAt": None},
+                                       "source": "statusline-v1"}) as mocked:
             self.set_now(0)
             self.refresh()
             self.assertGreaterEqual(mocked.call_count, 1)
+
+
+class RefreshPresetPrecedenceTest(unittest.TestCase):
+    def test_top_level_auto_not_overridden_by_display_eco(self):
+        raw = {"refreshPreset": "auto", "display": {"refreshPreset": "eco"}}
+        cfg = report.normalize_config(raw)
+        self.assertEqual(cfg["refreshPreset"], "auto")
+        self.assertEqual(report.refresh_preset(cfg), "auto")
+        self.assertEqual(report.refresh_preset(raw), "auto")
+
+    def test_display_fallback_when_top_level_missing(self):
+        cfg = report.normalize_config({"display": {"refreshPreset": "eco"}})
+        self.assertEqual(cfg["refreshPreset"], "eco")
+        self.assertEqual(report.refresh_preset(cfg), "eco")
+
+
+class RefreshPresetRecoverCodexTest(phase1.Phase1Base):
+    def setUp(self):
+        super().setUp()
+        self.raw_cfg["refreshPreset"] = "manual"
+        self.ctx.get_config = lambda: report.normalize_config(self.raw_cfg)
+
+    def test_recover_codex_only_triggers_codex(self):
+        self.set_now(0)
+        self.refresh()
+        before = self.snapshot_counts()
+        self.set_now(300)
+        self.refresh(recover=True)
+        delta = self.count_delta(before, self.snapshot_counts())
+        self.assertEqual(delta["codex"], 1)
+        for key in ("cursor_main", "cursor_grok", "deepseek", "claude_orgs",
+                    "claude_usage", "cc_credits", "cc_subs", "agy_usage"):
+            self.assertEqual(delta[key], 0, key)
 
 
 if __name__ == "__main__":
