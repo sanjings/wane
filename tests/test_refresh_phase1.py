@@ -200,24 +200,6 @@ class Phase1Base(unittest.TestCase):
             }}
         raise AssertionError("unexpected http_json url: " + url)
 
-    def _claude_request(self, url, session_key):
-        if url == report.CLAUDE_ORGS_URL:
-            self.http_counts["claude_orgs"] += 1
-            self._maybe_revoke("claude")
-            if "claude" in self.http_fail:
-                raise self.http_fail["claude"]
-            return [{"uuid": "11111111-1111-1111-1111-111111111111",
-                     "capabilities": ["chat"], "billing_type": "subscription"}]
-        if url.startswith(report.CLAUDE_USAGE_URL.split("%")[0]):
-            self.http_counts["claude_usage"] += 1
-            if "claude" in self.http_fail:
-                raise self.http_fail["claude"]
-            return {
-                "five_hour": {"utilization": 11.0, "resets_at": _iso(self.now + 3600)},
-                "seven_day": {"utilization": 22.0, "resets_at": _iso(self.now + 86400)},
-            }
-        raise AssertionError("unexpected claude url: " + url)
-
     def _run_agy_capture(self, argv, timeout, cwd=None, env=None, auth_abort=False):
         self.agy_calls["raw"].append(list(argv[1:]))
         args = tuple(argv[1:])
@@ -438,7 +420,6 @@ class FakeClockRefreshTest(Phase1Base):
 
 
 class CacheAndWindowTest(Phase1Base):
-    @unittest.skip("legacy Claude sessionKey removed")
     def test_cached_payload_is_network_free_and_identity_scoped(self):
         self.set_now(0)
         self.refresh()
@@ -447,7 +428,6 @@ class CacheAndWindowTest(Phase1Base):
         self.assertEqual(self.snapshot_counts(), before, "cache-only path must not hit endpoints")
         text = json.dumps(cached, ensure_ascii=False)
         self.assertIn("88.60", text)
-        self.assertIn("11%\u200a/\u200a22%", text)
 
         # Different DeepSeek credential identity must hide the old cached value.
         self.secrets["deepseek-api-key"] = "sk-ds-new"
@@ -2549,7 +2529,6 @@ class CursorEndpointTest(Phase1Base):
 
 
 class WindowIdentityVisibilityTest(Phase1Base):
-    @unittest.skip("legacy Claude sessionKey removed")
     def test_cached_payload_hides_expired_or_unknown_windows_independently_offline(self):
         self.set_now(0)
         self.refresh()
@@ -2583,13 +2562,13 @@ class WindowIdentityVisibilityTest(Phase1Base):
         text = json.dumps(mid, ensure_ascii=False)
         for expired in ("61.5%", "62.5%", "63.5%", "71.5%", "73.5%", "75.5%", "77.5%"):
             self.assertNotIn(expired, text, expired)
-        for live in ("66.5%", "72.5%", "74.5%", "76.5%", "78.5%", "88.60"):
+        for live in ("66.5%", "74.5%", "76.5%", "78.5%", "88.60"):
             self.assertIn(live, text, live)
         self.assertEqual(self.snapshot_counts(), before)
 
         late = report.cached_payload(self.ctx, now=now + 501)
         ltext = json.dumps(late, ensure_ascii=False)
-        for expired in ("66.5%", "72.5%", "74.5%", "76.5%", "78.5%"):
+        for expired in ("66.5%", "74.5%", "76.5%", "78.5%"):
             self.assertNotIn(expired, ltext, expired)
         self.assertIn("88.60", ltext)
         self.assertEqual(self.snapshot_counts(), before)
@@ -2600,7 +2579,7 @@ class WindowIdentityVisibilityTest(Phase1Base):
         utext = json.dumps(unknown, ensure_ascii=False)
         self.assertNotIn("76.5%", utext)
         self.assertNotIn("78.5%", utext)
-        for live in ("66.5%", "72.5%", "74.5%", "88.60"):
+        for live in ("66.5%", "74.5%", "88.60"):
             self.assertIn(live, utext)
         self.assertEqual(self.snapshot_counts(), before)
 

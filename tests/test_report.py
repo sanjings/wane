@@ -103,7 +103,8 @@ def run_all():
     _check_menu_agy_and_worker()
     import test_codex
     test_codex.run()
-    # test_refresh_phase1 旧 sessionKey 渠道已下线，相关用例由 statusLine 路径覆盖
+    import test_refresh_phase1
+    test_refresh_phase1.run()
 
     sys.stdout.write("report self-test ok (guardrails-fsm=%d states)\n" % fsm_states)
     return 0

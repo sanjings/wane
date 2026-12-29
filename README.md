@@ -667,7 +667,7 @@ APP_VERSION=0.4.4 bash native/package.sh
 
 Cursor 的额度接口（月度双池，以及 Grok Bot 周额度 `GetSandUsageStatus`）为**未公开的逆向接口**，可能随上游版本变更而失效；
 ChatGPT 的额度数据依赖 Codex CLI 的 app-server 协议，同样可能随版本变更；
-Claude 的订阅用量来自 claude.ai 用量页的未公开接口（`/api/organizations/{uuid}/usage`），同样可能变更。它不是 Admin API，也不是预付费余额；
+Claude 的订阅用量来自本机官方 Claude Code statusLine 被动接收，无额外网络请求，也不是 Admin API 或预付费余额；
 DeepSeek 余额接口为官方公开接口。Antigravity 额度来自本机官方 `agy usage --json`（明确旧版不支持时回退 `agy --print /usage`），默认每 5 分钟一次。Command Code 接口路径、字段、认证头与错误体已用授权 Key 只读核对通过（需固定自定义 User-Agent 避免 urllib 默认 UA 被 Cloudflare 403，无需 `orgId`/`whoami`），取消状态不影响月结时间显示，真实 Keychain / 真机 UI / 通知待真机验证；套餐月度上限表来自官方 CLI v1.96.2，需随官方调整维护。程序已对字段做容错处理，取不到时降级显示而非崩溃。
 
 ---
