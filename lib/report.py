@@ -34,11 +34,7 @@ CURSOR_TOKEN_SERVICE = "cursor-access-token"
 CURSOR_DB = os.path.join(HOME, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")
 PLAN_NAMES = {"free": "Cursor Free", "pro": "Cursor Pro", "pro_plus": "Cursor Pro+", "ultra": "Cursor Ultra", "team": "Cursor Team"}
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
-CLAUDE_ORGS_URL = "https://claude.ai/api/organizations"
-CLAUDE_USAGE_URL = "https://claude.ai/api/organizations/%s/usage"
 CLAUDE_KEYCHAIN_SERVICE = "claude-session-key"
-CLAUDE_SESSION_PREFIX = "sk-ant-sid"
-CLAUDE_MODE_SESSION_KEY = "sessionKey"
 CLAUDE_MODE_STATUSLINE = "statusline"
 COMMANDCODE_BASE_URL = "https://api.commandcode.ai"
 COMMANDCODE_CREDITS_URL = COMMANDCODE_BASE_URL + "/v1/billing/credits"
@@ -88,7 +84,7 @@ DEFAULT_CONFIG = {
     "cursor": {"enabled": True},
     "deepseek": {"enabled": True, "keychainService": "deepseek-api-key", "lowBalanceThreshold": 20.0},
     "codex": {"enabled": True},
-    "claude": {"enabled": True, "mode": CLAUDE_MODE_SESSION_KEY, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
+    "claude": {"enabled": True, "mode": CLAUDE_MODE_STATUSLINE, "keychainService": CLAUDE_KEYCHAIN_SERVICE},
     "agy": {"enabled": False},
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
     "display": {"cacheSeconds": {}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
@@ -112,8 +108,7 @@ HISTORY_RATE_WINDOW_SECONDS = 60 * 60
 HISTORY_CHART_POINTS = 24
 
 _ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})?$")
-_CLAUDE_SESSION_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-_HEX_DASH = frozenset("0123456789abcdefABCDEF-")
+# (removed unused sessionKey constants)
 _AGY_LABEL_MAP = dict(AGY_LABELS)
 
 
@@ -347,7 +342,7 @@ def normalize_config(user_cfg):
         ds["keychainService"] = "deepseek-api-key"
     cl = cfg["claude"] if isinstance(cfg.get("claude"), dict) else dict(DEFAULT_CONFIG["claude"])
     cfg["claude"] = cl
-    cl["mode"] = CLAUDE_MODE_STATUSLINE if cl.get("mode") == CLAUDE_MODE_STATUSLINE else CLAUDE_MODE_SESSION_KEY
+    cl["mode"] = CLAUDE_MODE_STATUSLINE
     cfg["refreshPreset"] = preset
     return cfg
 
@@ -547,15 +542,8 @@ def _service_name(cfg, key, default):
     return name.strip() if (isinstance(name, str) and name.strip()) else default
 
 
-def claude_service_name(cfg):
-    return _service_name(cfg, "claude", CLAUDE_KEYCHAIN_SERVICE)
-
-
 def claude_mode(cfg):
-    section = cfg.get("claude") if isinstance(cfg, dict) else None
-    if isinstance(section, dict) and section.get("mode") == CLAUDE_MODE_STATUSLINE:
-        return CLAUDE_MODE_STATUSLINE
-    return CLAUDE_MODE_SESSION_KEY
+    return CLAUDE_MODE_STATUSLINE
 
 
 def load_claude_statusline_data(now=None):
@@ -831,84 +819,6 @@ def fetch_deepseek(service, key=None):
     }
 
 
-def normalize_claude_session(raw):
-    text = (raw or "").strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        text = text[1:-1].strip()
-    lower = text.lower()
-    if lower.startswith("cookie:"):
-        text = text.split(":", 1)[1].strip()
-        lower = text.lower()
-    marker = lower.rfind("sessionkey=")
-    if marker >= 0:
-        text = text[marker + len("sessionkey="):]
-    if ";" in text:
-        text = text.split(";", 1)[0]
-    parts = text.strip().strip('"').strip("'").strip().split()
-    return parts[0] if parts else ""
-
-
-def claude_session_format_error(secret):
-    if not secret:
-        return "没有读到内容，请粘贴 sessionKey"
-    if not secret.startswith(CLAUDE_SESSION_PREFIX) or any(ch not in _CLAUDE_SESSION_CHARS for ch in secret):
-        return "sessionKey 应以 sk-ant-sid 开头"
-    return None
-
-
-def read_claude_key(service):
-    secret = normalize_claude_session(read_keychain_secret(service))
-    err = claude_session_format_error(secret)
-    if err:
-        raise CredentialError("密钥为空" if err.startswith("没有读到") else err)
-    return secret
-
-
-def claude_org_uuid(value):
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    return text if (0 < len(text) <= 80 and all(ch in _HEX_DASH for ch in text)) else None
-
-
-def iter_claude_orgs(payload):
-    if isinstance(payload, list):
-        items = payload
-    elif isinstance(payload, dict):
-        items = next((payload[k] for k in ("organizations", "data") if isinstance(payload.get(k), list)), [])
-    else:
-        return []
-    return [item for item in items if isinstance(item, dict)]
-
-
-def select_claude_org(orgs):
-    chat = []
-    for org in orgs or []:
-        if not isinstance(org, dict):
-            continue
-        uuid = claude_org_uuid(org.get("uuid") or org.get("id"))
-        caps = org.get("capabilities")
-        if uuid and isinstance(caps, list) and "chat" in caps:
-            chat.append((org, uuid))
-    if not chat:
-        return None
-    for org, uuid in chat:
-        if "subscription" in str(org.get("billing_type") or ""):
-            return uuid
-    return chat[0][1]
-
-
-def claude_bucket(value):
-    if not isinstance(value, dict):
-        return None
-    raw = value.get("utilization") if value.get("utilization") is not None else value.get("percent")
-    pct = _finite_number(raw)
-    if pct is None or pct < 0:
-        return None
-    resets = value.get("resets_at") if value.get("resets_at") is not None else value.get("resetsAt")
-    return {"pct": pct, "resetsAt": parse_time(resets)}
-
-
 def _clean_label(text, fallback):
     raw = " ".join(str(text or "").replace("\t", " ").split())
     if not raw:
@@ -920,130 +830,6 @@ def _model_alert_key(label):
     digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:12]
     slug = "-".join(p for p in "".join(ch.lower() if ch.isascii() and ch.isalnum() else "-" for ch in label).split("-") if p)[:24]
     return ("claude.model.%s.%s" % (slug, digest)) if slug else ("claude.model.%s" % digest)
-
-
-def parse_claude_usage(data):
-    if not isinstance(data, dict):
-        raise RuntimeError("当前账号没有订阅额度数据")
-    session, week, scoped = claude_bucket(data.get("five_hour")), claude_bucket(data.get("seven_day")), []
-    for entry in (data.get("limits") if isinstance(data.get("limits"), list) else []):
-        window = claude_bucket(entry) if isinstance(entry, dict) else None
-        if window is None:
-            continue
-        kind = entry.get("kind") or entry.get("type")
-        if kind in ("session", "five_hour") and session is None:
-            session = window
-        elif kind in ("weekly_all", "seven_day", "weekly") and week is None:
-            week = window
-        elif kind == "weekly_scoped":
-            scope = entry.get("scope") if isinstance(entry.get("scope"), dict) else {}
-            model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
-            label = _clean_label(model.get("display_name") or model.get("name") or entry.get("display_name"), "模型")
-            scoped.append({"label": label, "pct": window["pct"], "resetsAt": window["resetsAt"], "key": _model_alert_key(label)})
-    if scoped:
-        models = scoped
-    else:
-        models = []
-        for k, label in (("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")):
-            w = claude_bucket(data.get(k))
-            if w is not None:
-                models.append({"label": label, "pct": w["pct"], "resetsAt": w["resetsAt"], "key": _model_alert_key(label)})
-    raw_extra = data.get("extra_usage")
-    extra = claude_bucket(raw_extra) if (isinstance(raw_extra, dict) and raw_extra.get("is_enabled") is True) else None
-    if session is None and week is None and not models and extra is None:
-        raise RuntimeError("当前账号没有订阅额度数据")
-    return {"session": session, "week": week, "models": models, "extra": extra}
-
-
-def claude_interpret(status, data):
-    err_type, err_msg = None, ""
-    if isinstance(data, dict):
-        err = data.get("error")
-        if isinstance(err, dict):
-            err_type, err_msg = err.get("type"), err.get("message") or ""
-        elif data.get("type") == "error":
-            err_type = "error"
-    auth_status = status if status in (401, 403) else None
-    if err_type == "permission_error":
-        raise CredentialError("没有订阅用量权限（%s）" % (err_msg or "该组织不能查询用量"), status=auth_status)
-    if err_type in ("authentication_error", "unauthorized") or status in (401, 403):
-        raise CredentialError("Claude 密钥已失效（登录已过期或已退出）", status=auth_status)
-    if err_type:
-        raise RuntimeError(err_msg or "Claude 接口返回错误")
-    if status >= 400:
-        raise RuntimeError("HTTP %s" % status)
-    if data is None:
-        raise CredentialError("Claude 密钥已失效（接口没有返回额度数据）")
-    return data
-
-
-def claude_request(url, session_key):
-    _check_refresh_allowed()
-    req = urllib.request.Request(url, headers={"Accept": "application/json", "Cookie": "sessionKey=" + session_key, "User-Agent": "Wane"}, method="GET")
-    retry_after = None
-    try:
-        _check_refresh_allowed()
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            raw, status = resp.read().decode("utf-8", errors="replace"), getattr(resp, "status", 200)
-    except urllib.error.HTTPError as exc:
-        raw, status = exc.read().decode("utf-8", errors="replace"), exc.code
-        retry_after = exc.headers.get("Retry-After") if exc.headers else None
-    except urllib.error.URLError as exc:
-        raise RuntimeError("网络不可达（%s）" % exc.reason)
-    try:
-        data = json.loads(raw) if raw.strip() else None
-    except ValueError:
-        data = None
-    try:
-        return claude_interpret(status, data)
-    except CredentialError as exc:
-        if exc.status is None and status in (401, 403):
-            exc.status = status
-        raise
-    except RuntimeError as exc:
-        if status in (401, 403, 429):
-            raise HttpStatusError(status, str(exc), retry_after=retry_after)
-        raise
-
-
-def fetch_claude_usage(session_key, request=None):
-    req = request or claude_request
-    uuid = select_claude_org(iter_claude_orgs(req(CLAUDE_ORGS_URL, session_key)))
-    if not uuid:
-        raise CredentialError("未找到订阅组织（需要 claude.ai 的 chat 组织，不是 API 控制台）")
-    return parse_claude_usage(req(CLAUDE_USAGE_URL % uuid, session_key))
-
-
-def claude_summary(parsed):
-    parts = []
-    if parsed.get("session"):
-        parts.append("5小时 %.1f%%" % parsed["session"]["pct"])
-    if parsed.get("week"):
-        parts.append("周额度 %.1f%%" % parsed["week"]["pct"])
-    for m in parsed.get("models") or []:
-        parts.append("%s %.1f%%" % (m["label"], m["pct"]))
-    if parsed.get("extra"):
-        parts.append("额外用量 %.1f%%" % parsed["extra"]["pct"])
-    return " · ".join(parts) if parts else "已连通，但没有百分比"
-
-
-def verify_claude_key(raw):
-    secret = normalize_claude_session(raw)
-    err = claude_session_format_error(secret)
-    if err:
-        return {"ok": False, "error": err}
-    try:
-        return {"ok": True, "summary": claude_summary(fetch_claude_usage(secret))}
-    except (CredentialError, RuntimeError) as exc:
-        return {"ok": False, "error": str(exc)}
-
-
-def fetch_claude(service, key=None):
-    secret = key if key is not None else read_claude_key(service)
-    parsed = fetch_claude_usage(secret)
-    parsed.update({"ts": time.time(), "error": None, "credId": cred_id(secret)})
-    return parsed
-
 
 def _commandcode_subscription(payload):
     if not isinstance(payload, dict):
@@ -1240,10 +1026,6 @@ def _verify_secret(kind, raw):
         if not key.startswith("sk-"):
             return None, "格式不对：DeepSeek 的 Key 以 sk- 开头"
         return key, None
-    if kind == "claude":
-        secret = normalize_claude_session(raw)
-        err = claude_session_format_error(secret)
-        return (None, err) if err else (secret, None)
     if kind == "commandcode":
         key = normalize_token(raw)
         if not key:
@@ -1271,8 +1053,6 @@ def _verify_summary(kind, secret, data):
         if data.get("available") is False:
             summary += "（余额不足，已无法发起请求）"
         return summary
-    if kind == "claude":
-        return claude_summary(data)
     if kind == "commandcode":
         return commandcode_summary(data)
     if kind == "agy":
@@ -1299,7 +1079,7 @@ def _store_verified_guard(state, kind, entry):
 def run_verify(kind, raw, ctx=None, permit=None):
     """设置页显式验证：复用 guardrails（429/失败等待/throttle 不可绕过），
     成功时把本次结果写为同身份有效缓存，避免随后刷新重复请求同一凭据。"""
-    if kind not in ("cursor", "deepseek", "claude", "commandcode", "agy"):
+    if kind not in ("cursor", "deepseek", "commandcode", "agy"):
         return {"ok": False, "error": "未知的验证类型"}
     secret = None
     if kind != "agy":
@@ -1437,8 +1217,6 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
         fetcher = lambda: fetch_cursor(token=secret)
     elif kind == "deepseek":
         fetcher = lambda: fetch_deepseek(cfg["deepseek"]["keychainService"], key=secret)
-    elif kind == "claude":
-        fetcher = lambda: fetch_claude(claude_service_name(cfg), key=secret)
     else:
         fetcher = lambda: fetch_commandcode(commandcode_service_name(cfg), key=secret)
     previous_allowed = _runtime_allowed
@@ -1499,7 +1277,7 @@ def _verify_guarded(kind, secret, ctx=None, permit=None):
         if attempted:
             committed["manualTs"] = now
     new_circuit = _read_circuit({"guardrails": {kind: new_guard}}, kind)
-    if same_identity and kind in ("cursor", "deepseek", "claude", "commandcode"):
+    if same_identity and kind in ("cursor", "deepseek", "commandcode"):
         if new_circuit is not None and (cid is None or new_circuit["credId"] == cid):
             state.pop(kind, None)
     elif same_identity and kind == "agy":
@@ -1554,30 +1332,6 @@ def _window_pct(window):
         return None
     pct = _finite_number(window.get("pct"))
     return pct if (pct is not None and pct >= 0) else None
-
-
-def claude_primary_pcts(claude):
-    if not isinstance(claude, dict) or claude.get("error"):
-        return []
-    pcts = [p for k in ("session", "week") for p in (_window_pct(claude.get(k)),) if p is not None]
-    if pcts:
-        return pcts
-    for m in claude.get("models") or []:
-        p = _window_pct(m)
-        if p is not None:
-            pcts.append(p)
-        if len(pcts) == 2:
-            break
-    if pcts:
-        return pcts
-    extra = _window_pct(claude.get("extra"))
-    return [] if extra is None else [extra]
-
-
-def claude_column_value(pcts):
-    if len(pcts) >= 2:
-        return "%d%%\u200a/\u200a%d%%" % (int(round(pcts[0])), int(round(pcts[1])))
-    return ("%d%%" % int(round(pcts[0]))) if pcts else "--"
 
 
 # --------------------------------------------------------------------------
@@ -3154,15 +2908,12 @@ def build_credential_states(cfg, cursor=None, cursor_err=None, deepseek=None, de
                             commandcode=None, commandcode_err=None):
     cred_ids = cred_ids or {}
     specs = (
-        ("claude", claude_service_name(cfg), claude_err, claude),
         ("cursor", CURSOR_TOKEN_SERVICE, cursor_err, cursor),
         ("deepseek", cfg["deepseek"]["keychainService"], deepseek_err, deepseek),
         ("commandcode", commandcode_service_name(cfg), commandcode_err, commandcode),
     )
     out = {}
     for key, svc, err, data in specs:
-        if key == "claude" and claude_mode(cfg) == CLAUDE_MODE_STATUSLINE:
-            continue
         menu, detail = source_places(cfg, key, default=(key != "commandcode"))
         if not (menu or detail):
             continue
@@ -3318,12 +3069,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             valid = [v for v in values if v is not None]
             value = "\u200a/\u200a".join("--" if v is None else "%d%%" % int(round(v)) for v in values)
             add_col("Claude", value if valid else "--", level(max(valid), warn, danger) if valid else "muted")
-        else:
-            cp = claude_primary_pcts(claude)
-            if cp:
-                add_col("Claude", claude_column_value(cp), level(max(cp), warn, danger))
-            elif claude_err or (claude or {}).get("error"):
-                add_col("Claude", "--", "danger")
+        # 旧 sessionKey 渠道已下线
     if places["agy"][0]:
         if agy and agy.get("buckets"):
             by_id = {b.get("id"): _finite_number(b.get("usedPct")) for b in agy["buckets"]}
@@ -3454,25 +3200,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                     append_window(blk, "claude", k, lbl, pct, w.get("resetsAt") or 0)
                 else:
                     blk.append(note("\t" + lbl + "  --"))
-        else:
-            c_rows = []
-            if isinstance(claude, dict) and not claude.get("error"):
-                for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
-                    if claude.get(k):
-                        c_rows.append((k, lbl, claude[k]))
-                for m in claude.get("models") or []:
-                    if isinstance(m, dict) and m.get("pct") is not None:
-                        c_rows.append((_claude_model_series_key(m), m.get("label") or "模型", m))
-                if claude.get("extra"):
-                    c_rows.append(("extra", "额外用量", claude["extra"]))
-            if c_rows:
-                blk.extend([sep, section_title("Claude")])
-                for k, lbl, w in c_rows:
-                    pct = _window_pct(w)
-                    if pct is not None:
-                        append_window(blk, "claude", k, _clean_label(lbl, "额度"), pct, w.get("resetsAt") or 0)
-            elif claude_err or (claude or {}).get("error") or isinstance(claude, dict):
-                blk.extend([sep] + empty_rows("Claude 不可用", claude_err or (claude or {}).get("error") or "读取失败", "配置 Claude 密钥", action="configure-claude-key", service=claude_service_name(cfg), source="claude"))
+        # 旧 sessionKey 渠道已下线：仅 statusLine 被动路径
 
     if places["agy"][1]:
         blk = blocks["agy"]
@@ -3715,7 +3443,6 @@ class WorkerContext:
 def _provider_service(key, cfg):
     return {
         "cursor": CURSOR_TOKEN_SERVICE,
-        "claude": claude_service_name(cfg),
         "deepseek": cfg["deepseek"]["keychainService"],
         "commandcode": commandcode_service_name(cfg),
     }[key]
@@ -3724,7 +3451,6 @@ def _provider_service(key, cfg):
 def _read_provider_secret_uncached(key, svc):
     readers = {
         "cursor": read_cursor_token,
-        "claude": lambda: read_claude_key(svc),
         "deepseek": lambda: read_deepseek_key(svc),
         "commandcode": lambda: read_commandcode_key(svc),
     }
@@ -3756,8 +3482,8 @@ def _run_allowed(permit, ctx):
 
 
 def _read_credentials(cfg, enabled, ctx=None, force=False):
-    net_keys = ("cursor", "deepseek", "commandcode") if claude_mode(cfg) == CLAUDE_MODE_STATUSLINE else ("claude", "cursor", "deepseek", "commandcode")
-    secrets, cred_snapshot = {}, {k: None for k in ("claude", "cursor", "deepseek", "commandcode")}
+    net_keys = ("cursor", "deepseek", "commandcode")
+    secrets, cred_snapshot = {}, {k: None for k in ("cursor", "deepseek", "commandcode")}
     active_net = [k for k in net_keys if enabled.get(k)]
     if not active_net:
         return secrets, cred_snapshot
@@ -3862,7 +3588,6 @@ def _refresh(manual, ctx, recover_codex, allowed):
     fetchers = {
         "cursor": lambda: fetch_cursor(token=secrets.get("cursor")),
         "deepseek": lambda: fetch_deepseek(cfg["deepseek"]["keychainService"], key=secrets.get("deepseek")),
-        "claude": lambda: fetch_claude(claude_service_name(cfg), key=secrets.get("claude")),
         "commandcode": lambda: fetch_commandcode(commandcode_service_name(cfg), key=secrets.get("commandcode")),
         "agy": fetch_agy,
     }
@@ -4196,7 +3921,7 @@ def run_worker():
                 out = cached_payload(ctx)
             elif cmd == "plan-notifications":
                 out = notify.cli_plan(req)
-            elif cmd == "verify" and req.get("kind") in ("cursor", "deepseek", "claude", "commandcode", "agy"):
+            elif cmd == "verify" and req.get("kind") in ("cursor", "deepseek", "commandcode", "agy"):
                 out = run_verify(req.get("kind"), req.get("secret") or "", ctx=ctx, permit=req.get("permit"))
             elif cmd == "store-keychain":
                 store_keychain(req.get("service") or "", req.get("secret") or "")
@@ -4234,7 +3959,6 @@ def main():
     for flag, kind in (
         ("--verify-cursor-token", "cursor"),
         ("--verify-deepseek-key", "deepseek"),
-        ("--verify-claude-key", "claude"),
         ("--verify-commandcode-key", "commandcode"),
         ("--verify-agy", "agy"),
     ):

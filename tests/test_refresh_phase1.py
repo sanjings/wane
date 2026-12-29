@@ -103,7 +103,6 @@ class Phase1Base(unittest.TestCase):
             patch.object(report, "read_keychain_secret", self._read_keychain),
             patch.object(report, "_keychain_db_fingerprint", lambda: tuple(self.kc_fp)),
             patch.object(report, "http_json", self._http_json),
-            patch.object(report, "claude_request", self._claude_request),
             patch.object(report, "find_agy", lambda: str(self.fake_agy)),
             patch.object(report, "_run_process_capture", self._run_agy_capture),
             patch.object(report, "find_codex", lambda cfg: "/fake/codex"),
@@ -200,24 +199,6 @@ class Phase1Base(unittest.TestCase):
                 "currentPeriodEnd": _iso(self.now + 86400),
             }}
         raise AssertionError("unexpected http_json url: " + url)
-
-    def _claude_request(self, url, session_key):
-        if url == report.CLAUDE_ORGS_URL:
-            self.http_counts["claude_orgs"] += 1
-            self._maybe_revoke("claude")
-            if "claude" in self.http_fail:
-                raise self.http_fail["claude"]
-            return [{"uuid": "11111111-1111-1111-1111-111111111111",
-                     "capabilities": ["chat"], "billing_type": "subscription"}]
-        if url.startswith(report.CLAUDE_USAGE_URL.split("%")[0]):
-            self.http_counts["claude_usage"] += 1
-            if "claude" in self.http_fail:
-                raise self.http_fail["claude"]
-            return {
-                "five_hour": {"utilization": 11.0, "resets_at": _iso(self.now + 3600)},
-                "seven_day": {"utilization": 22.0, "resets_at": _iso(self.now + 86400)},
-            }
-        raise AssertionError("unexpected claude url: " + url)
 
     def _run_agy_capture(self, argv, timeout, cwd=None, env=None, auth_abort=False):
         self.agy_calls["raw"].append(list(argv[1:]))
@@ -369,8 +350,8 @@ class FakeClockRefreshTest(Phase1Base):
         self.assertEqual(counts0["cursor_main"], 1)
         self.assertEqual(counts0["cursor_grok"], 1)
         self.assertEqual(counts0["deepseek"], 1)
-        self.assertEqual(counts0["claude_orgs"], 1)
-        self.assertEqual(counts0["claude_usage"], 1)
+        self.assertEqual(counts0["claude_orgs"], 0)
+        self.assertEqual(counts0["claude_usage"], 0)
         self.assertEqual(counts0["cc_credits"], 1)
         self.assertEqual(counts0["cc_subs"], 1)
         self.assertEqual(counts0["agy_help"], 1)
@@ -390,7 +371,7 @@ class FakeClockRefreshTest(Phase1Base):
         delta300 = self.count_delta(before, self.snapshot_counts())
         self.assertEqual(delta300, {
             "cursor_main": 0, "cursor_grok": 0,
-            "deepseek": 1, "claude_orgs": 1, "claude_usage": 1,
+            "deepseek": 1, "claude_orgs": 0, "claude_usage": 0,
             "cc_credits": 1, "cc_subs": 1,
             "agy_help": 0, "agy_usage": 1, "agy_legacy": 0,
             "codex": 1,
@@ -408,7 +389,7 @@ class FakeClockRefreshTest(Phase1Base):
         delta600 = self.count_delta(before, self.snapshot_counts())
         self.assertEqual(delta600, {
             "cursor_main": 1, "cursor_grok": 1,
-            "deepseek": 1, "claude_orgs": 1, "claude_usage": 1,
+            "deepseek": 1, "claude_orgs": 0, "claude_usage": 0,
             "cc_credits": 1, "cc_subs": 1,
             "agy_help": 0, "agy_usage": 1, "agy_legacy": 0,
             "codex": 1,
@@ -447,7 +428,6 @@ class CacheAndWindowTest(Phase1Base):
         self.assertEqual(self.snapshot_counts(), before, "cache-only path must not hit endpoints")
         text = json.dumps(cached, ensure_ascii=False)
         self.assertIn("88.60", text)
-        self.assertIn("11%\u200a/\u200a22%", text)
 
         # Different DeepSeek credential identity must hide the old cached value.
         self.secrets["deepseek-api-key"] = "sk-ds-new"
@@ -724,7 +704,7 @@ class PauseResumeAndRevokeTest(Phase1Base):
         delta = self.count_delta(before, self.snapshot_counts())
         self.assertEqual(delta["cursor_main"], 1)
         self.assertEqual(delta["deepseek"], 1)
-        self.assertEqual(delta["claude_orgs"], 1)
+        self.assertEqual(delta["claude_orgs"], 0)
         self.assertEqual(delta["cc_credits"], 1)
         self.assertEqual(delta["agy_usage"], 1)
         self.assertEqual(delta["codex"], 1)
@@ -987,7 +967,7 @@ class AntigravityTest(Phase1Base):
         self.assertEqual(after["deepseek"], before["deepseek"] + 1)
         self.assertEqual(after["codex"], before["codex"] + 1)
         self.assertEqual(after["cursor_main"], before["cursor_main"] + 1)
-        self.assertEqual(after["claude_orgs"], before["claude_orgs"] + 1)
+        self.assertEqual(after["claude_orgs"], before["claude_orgs"])
         self.assertIn("25%", json.dumps(out, ensure_ascii=False))
         self.assertIn("25%", json.dumps(report.cached_payload(self.ctx, now=self.now + 1), ensure_ascii=False))
 
@@ -2156,7 +2136,7 @@ class VerifyChainTest(Phase1Base):
         delta = self.count_delta(after_verify, self.snapshot_counts())
         self.assertEqual(delta["deepseek"], 0)
         self.assertEqual(delta["cursor_main"], 0)
-        self.assertEqual(delta["claude_orgs"], 1)
+        self.assertEqual(delta["claude_orgs"], 0)
         self.assertEqual(delta["cc_credits"], 1)
         self.assertEqual(delta["codex"], 1)
         self.assertEqual(delta["agy_usage"], 1)
@@ -2582,13 +2562,13 @@ class WindowIdentityVisibilityTest(Phase1Base):
         text = json.dumps(mid, ensure_ascii=False)
         for expired in ("61.5%", "62.5%", "63.5%", "71.5%", "73.5%", "75.5%", "77.5%"):
             self.assertNotIn(expired, text, expired)
-        for live in ("66.5%", "72.5%", "74.5%", "76.5%", "78.5%", "88.60"):
+        for live in ("66.5%", "74.5%", "76.5%", "78.5%", "88.60"):
             self.assertIn(live, text, live)
         self.assertEqual(self.snapshot_counts(), before)
 
         late = report.cached_payload(self.ctx, now=now + 501)
         ltext = json.dumps(late, ensure_ascii=False)
-        for expired in ("66.5%", "72.5%", "74.5%", "76.5%", "78.5%"):
+        for expired in ("66.5%", "74.5%", "76.5%", "78.5%"):
             self.assertNotIn(expired, ltext, expired)
         self.assertIn("88.60", ltext)
         self.assertEqual(self.snapshot_counts(), before)
@@ -2599,7 +2579,7 @@ class WindowIdentityVisibilityTest(Phase1Base):
         utext = json.dumps(unknown, ensure_ascii=False)
         self.assertNotIn("76.5%", utext)
         self.assertNotIn("78.5%", utext)
-        for live in ("66.5%", "72.5%", "74.5%", "88.60"):
+        for live in ("66.5%", "74.5%", "88.60"):
             self.assertIn(live, utext)
         self.assertEqual(self.snapshot_counts(), before)
 

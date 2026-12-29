@@ -24,7 +24,6 @@
 | Grok Bot 周额度 | `https://api2.cursor.sh/...GetSandUsageStatus` | 同一份 Cursor Bearer token | 与 Cursor 同一轮刷新（有缓存）。账号没有这笔额度时菜单不显示 |
 | DeepSeek | `https://api.deepseek.com/user/balance` | 你自己配置的 API Key | 每 5 分钟（有缓存） |
 | Claude 订阅用量（`statusline` 模式） | 纯本地被动接收（无出站请求） | 仅在你显式启用后串接 `~/.claude/settings.json` 的 `statusLine.command`，只白名单提取 Claude Code 传入的 `rate_limits.five_hour` / `seven_day` 百分比与重置时间，写入 `cache/claude-statusline.json`（权限 `0600`）；不落盘 `cwd`、`workspace`、`transcript_path`、环境变量或未知字段，并原样透传原有 `statusLine` 脚本输出 | 随 Claude Code 自身状态栏更新被动写入；切到此模式后立即停止 `claude.ai` 轮询，不读钥匙串 |
-| Claude 订阅用量（`sessionKey`，旧版） | `https://claude.ai/api/organizations`，然后 `https://claude.ai/api/organizations/{uuid}/usage` | 你自己配置的 `sessionKey`（Cookie，只发这一条） | 每 5 分钟（有缓存）。请求头还有 `Accept: application/json` 和 `User-Agent: Wane` |
 | Command Code 额度 | `https://api.commandcode.ai/v1/billing/credits` 与 `https://api.commandcode.ai/v1/billing/subscriptions`（只读 GET） | 你自己配置的 Command Code API Key（默认 service `commandcode-api-key`），请求头 `Authorization: Bearer <key>`、`Accept: application/json`、`User-Agent: Wane/0.4.1` | 仅在启用且配置 Key 时；每 5 分钟（有缓存）。菜单栏列标题显示 `CommandCode`（详情/设置仍为 `Command Code`，详情窗口标签为「5小时额度」「周额度」）；5 小时或周窗口有效 `used=0` 且 `resetAt=0`/缺失时显示 0.0% 且不显示重置时间，`resetAt` 过期且 `used>0` 不展示旧值；`exceeded=true` 且未满 100% 时跳过趋势预测。不调用 `/v1/usage/summary`，无需 `orgId`/`whoami`；不读取 CLI 登录文件。核心路径、字段、认证头与错误体已用授权 Key 只读核对通过（urllib 默认 UA 会被 Cloudflare 403，必须固定自定义 UA）；取消状态不影响月结时间显示，真实 Keychain/真机 UI/通知待真机验证 |
 | ChatGPT | 本机官方 `codex app-server --stdio` 的 `account/rateLimits/read` | 官方 CLI 负责登录和联网。Wane 不读 Codex 登录文件、钥匙串和会话，不直接请求用量接口。丢弃 stderr、账号字段和原始错误体 | 自动间隔 300–600 秒，锁屏、休眠和未知会话停查 |
 | Antigravity | 本机官方 `agy --print /usage --output-format json` | 不读 OAuth，不自己请求 Google。登录和出站都在官方 Antigravity CLI 里。未登录时官方命令打出的登录链接不保存 | 每 5 分钟一次。登录项 PATH 找不到时再查 `~/.local/bin` 和 Homebrew。未登录马上结束该进程。超时 30 秒。未登录、超时或没有额度都等 5 分钟再试 |
@@ -41,14 +40,11 @@ ChatGPT 使用独立的持久化风控记录。未登录、401、403 和未知�
 |---|---|---|---|
 | Cursor token | `cursor-access-token` | `security find-generic-password -s cursor-access-token -w` | `security delete-generic-password -s cursor-access-token` |
 | DeepSeek key | `deepseek-api-key` | `security find-generic-password -s deepseek-api-key -w` | `security delete-generic-password -s deepseek-api-key` |
-| Claude sessionKey | `claude-session-key` | `security find-generic-password -s claude-session-key -w` | `security delete-generic-password -s claude-session-key` |
 | Command Code API Key | `commandcode-api-key` | `security find-generic-password -s commandcode-api-key -w` | `security delete-generic-password -s commandcode-api-key` |
 
 Cursor token 与你的登录态等价：拿到它就能读取你的账号用量。它有效期约两个月，
 在 Cursor 里退出登录或重新登录会使其提前失效。
 
-Claude 的 `sessionKey` 与 claude.ai 的网页登录态等价：拿到它的人可以在登录过期前使用该会话。
-它不是只读的 API Key。退出 claude.ai 或会话过期后失效。程序只在请求里带上这一条 Cookie，不把它写入日志、缓存或命令行参数。
 
 Command Code 的 API Key 只用于访问其只读计费接口；请求固定带 `User-Agent: Wane/0.4.1`（urllib 默认 UA 会被 Cloudflare 403）。校验失败或接口返回 401/403 不会覆盖已有 Key，也不会在界面、日志或缓存中回显。
 

@@ -994,7 +994,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         pages.autoenablesItems = false
         let links: [SettingsFormLayout.SourceID: (String, String)] = [
             .codex: ("ChatGPT", "https://chatgpt.com/settings/usage"),
-            .claude: ("Claude", "https://claude.ai/settings/usage"),
             .cursor: ("Cursor", "https://cursor.com/dashboard?tab=spending"),
             .deepseek: ("DeepSeek", "https://platform.deepseek.com/usage"),
         ]
@@ -1191,7 +1190,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 switch action {
                 case "configure-cursor-token": item.action = #selector(configureCursorToken)
                 case "configure-deepseek-key": item.action = #selector(configureDeepSeekKey(_:)); item.representedObject = entry.service
-                case "configure-claude-key": item.action = #selector(configureClaudeKey(_:)); item.representedObject = entry.service
                 case "open-settings": item.action = #selector(openSettingsFromMenu(_:)); item.representedObject = entry.source
                 default: break
                 }
@@ -1281,6 +1279,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     private static func spec(for kind: SettingsFormLayout.CredentialKind) -> CredentialSpec {
         switch kind {
+        case .claude:
+            // 旧 sessionKey 配置入口已下线；仅保留手动清理，不应再触发配置流程
+            fatalError("legacy claude sessionKey config removed")
         case .cursor:
             return CredentialSpec(
                 kind: .cursor, title: "配置 Cursor token",
@@ -1293,12 +1294,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 hint: "在 https://platform.deepseek.com/api_keys 创建一个 API Key（以 sk- 开头），粘贴到下面。\n建议用专用 Key，便于将来单独撤销。密钥不会过期。",
                 placeholder: "sk-...",
                 service: kind.defaultService, verifyFlag: "--verify-deepseek-key", noun: "密钥")
-        case .claude:
-            return CredentialSpec(
-                kind: .claude, title: "配置 Claude 密钥",
-                hint: "这是 claude.ai 的 sessionKey，不是 API Key。\n① 浏览器打开 https://claude.ai/settings/usage 并登录\n② 开发者工具 → Application → Cookies → https://claude.ai\n③ 复制 sessionKey 的值（以 sk-ant-sid 开头，粘贴 sessionKey=... 整段也可以）\n\n只写本机 Keychain；退出 claude.ai 或过期后需重新配置。",
-                placeholder: "sk-ant-sid...",
-                service: kind.defaultService, verifyFlag: "--verify-claude-key", noun: "密钥")
         case .commandcode:
             return CredentialSpec(
                 kind: .commandcode, title: "配置 Command Code 密钥",
@@ -1315,11 +1310,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         let s = Self.spec(for: .deepseek)
         configureCredential(s, service: (sender.representedObject as? String) ?? s.service) { _ in }
     }
-    @objc private func configureClaudeKey(_ sender: NSMenuItem) {
-        let s = Self.spec(for: .claude)
-        configureCredential(s, service: (sender.representedObject as? String) ?? s.service) { _ in }
-    }
-
     private func credentialStatus(for kind: SettingsFormLayout.CredentialKind, service: String) -> SettingsFormLayout.CredentialStatus {
         if let entry = payload?.credentials?[kind.rawValue], entry.service == service,
            let parsed = SettingsFormLayout.CredentialStatus(wireValue: entry.status) {
@@ -1511,7 +1501,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 与 Python normalize_token / normalize_claude_session 严格一致（修复 CE2：去引号 & 反向匹配 sessionKey=）。
+    /// 与 Python normalize_token 严格一致。
     private static func normalizeToken(_ raw: String) -> String {
         func stripQuotes(_ s: String) -> String {
             var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1521,11 +1511,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             return t.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
         }
         var text = stripQuotes(raw)
-        if let range = text.range(of: "sessionkey=", options: [.caseInsensitive, .backwards]) {
-            text = String(text[range.upperBound...])
-            if let semi = text.firstIndex(of: ";") { text = String(text[..<semi]) }
-            return stripQuotes(text).components(separatedBy: .whitespacesAndNewlines).first ?? ""
-        }
         if let range = text.range(of: "bearer ", options: [.caseInsensitive, .backwards]) {
             text = String(text[range.upperBound...])
         }

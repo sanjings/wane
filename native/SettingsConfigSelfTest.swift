@@ -64,7 +64,7 @@ extension ConfigStore {
             || defaults.keychainService != "deepseek-api-key"
             || !defaults.codexMenu || !defaults.codexDetail
             || !defaults.claudeMenu || !defaults.claudeDetail
-            || defaults.claudeMode != .sessionKey
+            || defaults.claudeMode != .statusline
             || defaults.agyMenu || defaults.agyDetail
             || defaults.claudeKeychainService != "claude-session-key"
             || defaults.commandcodeMenu || defaults.commandcodeDetail
@@ -89,11 +89,7 @@ extension ConfigStore {
         if (slClaude?["mode"] as? String) != "statusline" || (slClaude?["extra"] as? String) != "keep-me" {
             throw SettingsConfigTestFailure(description: "保存时应透传 claude.mode 与未知字段")
         }
-        slForm.claudeMode = .sessionKey
-        slForm.write(into: slReloaded)
-        if ((slReloaded["claude"] as? NSDictionary)?["mode"] as? String) != "sessionKey" {
-            throw SettingsConfigTestFailure(description: "切回 sessionKey 时应更新 claude.mode")
-        }
+        // sessionKey 模式已下线：仅 statusLine
 
         if defaults.cacheFetch.intValue != 300 || defaults.cacheFetchClamped {
             throw SettingsConfigTestFailure(description: "缺省网络缓存应为 300 秒且未钳制")

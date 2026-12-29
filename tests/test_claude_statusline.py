@@ -373,15 +373,13 @@ class ClaudeStatusLineTest(unittest.TestCase):
             "claude": {"enabled": True, "menu": True, "detail": True, "mode": "statusline"},
         })
         self.assertEqual(report.claude_mode(cfg), "statusline")
-        # 存量未设 mode 默认 sessionKey
-        self.assertEqual(report.claude_mode(report.normalize_config({"claude": {"enabled": True}})), "sessionKey")
+        # 存量未设 mode 默认 statusline（旧 sessionKey 渠道已下线）
+        self.assertEqual(report.claude_mode(report.normalize_config({"claude": {"enabled": True}})), "statusline")
 
         with mock.patch.object(report, "CACHE_DIR", self.cache_dir), \
              mock.patch.object(report, "STATE_PATH", os.path.join(self.cache_dir, "state.json")), \
              mock.patch.object(report, "HISTORY_DIR", os.path.join(self.cache_dir, "history")), \
              mock.patch.object(report, "load_config", return_value=cfg), \
-             mock.patch.object(report, "fetch_claude", side_effect=AssertionError("must not call fetch_claude")), \
-             mock.patch.object(report, "read_claude_key", side_effect=AssertionError("must not read claude keychain")), \
              mock.patch.dict(os.environ, {"WANE_STATUSLINE_HOME": self.home, "WANE_STATUSLINE_CACHE_DIR": self.cache_dir}):
 
             # 1. 首次 API 响应前：菜单栏显示 --（muted），详情固定双槽位显示 --，不计入 credentials，不消耗 manualTs
