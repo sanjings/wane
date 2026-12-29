@@ -78,7 +78,7 @@ phase1 fake-clock: t=600 triggers=[agy_usage, cc_credits, cc_subs, claude_orgs, 
 
 ## Claude 与 Command Code 只读评估（不迁移、不阻塞）
 
-- **Claude**：保持 claude.ai 订阅用量既有两段只读接口（organizations → usage）、Keychain `sessionKey` 边界与 300 秒原周期。只接入通用缓存/窗口隐藏/失败退避保护，不改变接口路径、认证方式或凭据存储，不迁移渠道；单独评估无阻塞项。
+- **Claude**：仅通过官方 Claude Code statusLine 被动接收 `rate_limits.five_hour` / `seven_day`；不轮询 claude.ai，不读取 Keychain sessionKey。
 - **Command Code**：维持只读 GET `/v1/billing/credits` 与 `/v1/billing/subscriptions`、Bearer API Key 与自定义 User-Agent 边界，默认 300 秒。仅复用通用风控与窗口隐藏逻辑，不调用未批准接口、不读取 CLI 登录文件，不迁移渠道；单独评估无阻塞项。
 
 ## 第二轮定向复验返工

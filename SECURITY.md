@@ -45,8 +45,6 @@ ChatGPT 使用独立的持久化风控记录。未登录、401、403 和未知�
 Cursor token 与你的登录态等价：拿到它就能读取你的账号用量。它有效期约两个月，
 在 Cursor 里退出登录或重新登录会使其提前失效。
 
-Claude 的 `sessionKey` 与 claude.ai 的网页登录态等价：拿到它的人可以在登录过期前使用该会话。
-它不是只读的 API Key。退出 claude.ai 或会话过期后失效。程序只在请求里带上这一条 Cookie，不把它写入日志、缓存或命令行参数。
 
 Command Code 的 API Key 只用于访问其只读计费接口；请求固定带 `User-Agent: Wane/0.4.1`（urllib 默认 UA 会被 Cloudflare 403）。校验失败或接口返回 401/403 不会覆盖已有 Key，也不会在界面、日志或缓存中回显。
 

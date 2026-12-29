@@ -34,7 +34,7 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 
 账号没有这笔独立额度，或这一次没有拿到已用百分比时，这两行不出现，菜单栏标签保持「Cursor」，只显示两格百分比。菜单上写「Grok Bot」，不写协议名 Sand。下拉菜单里 ChatGPT 区块的标题是「ChatGPT」。
 
-点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、没配 Claude sessionKey、本机未登录 Codex，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
+点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、未启用 Claude statusLine、本机未登录 Codex，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
 
 ## v0.4.4 更新
 
@@ -97,7 +97,7 @@ zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/re
 5. **打开 `.app`**。再双击 `Wane.app`，或执行 `open "/解压目录/Wane.app"`。打开后 Wane 只显示在菜单栏，不会出现 Dock 图标；只完成解压或安装、还没有打开时，不要当作已在运行。系统设置 → 隐私与安全性里的「仍要打开」，以及右键 → 打开，有时也能过；仍提示已损坏时，回到第 4 步。
 6. **开机自启（可选，仅手动）**。安装或首次打开都不会自动开启，也不会自动注销。macOS 13 及以后：在 Wane 设置顶部的「开机时启动」手动打开；系统要求批准时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以按旧方式把**这个解压目录里的** `Wane.app` 加进登录项，不要加另一份拷贝。macOS 12：该开关禁用并提示版本条件，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置里实际显示 Wane 已开启（或允许），才算已自启；未确认前不要视为已开启。
 
-配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、没配 Claude sessionKey，或本机未登录 Codex时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
+配置改同目录的 `config.json`，改完无需重启，下一轮刷新生效。缓存写在同目录的 `cache/`，第一次取数后出现。Cursor / DeepSeek / Claude / Command Code 的凭证写在本机钥匙串，步骤与源码安装相同，见下文「配置」。没配 Cursor token、未启用 Claude statusLine，或本机未登录 Codex时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。Command Code 默认关闭，配置 API Key 并验证通过后详情自动显示，菜单栏仍保持默认关闭。
 
 要求：macOS 12 或更新，以及本机有 `/usr/bin/python3`（安装 Xcode 命令行工具后就有）。手动构建工作流 `release.yml` 在 `macos-latest` 上打出来的是 **arm64** 可执行文件。Intel Mac 跑不了这个包，请按下面的「快速开始」在本机编译。
 
@@ -149,7 +149,7 @@ security add-generic-password -U -s commandcode-api-key -a "$USER" -w # Command 
 > ```
 >
 > 只有向上找 `quota.1m.sh` 失败时才会读 `WANE_HOME`。
-> ChatGPT 额度不用配凭证，由本机官方 Codex CLI 查询；Cursor / DeepSeek / Claude / Command Code 的凭证说明见下文。Grok Bot 不另配凭证，和 Cursor 共用 `cursor-access-token`。Claude 用的是 claude.ai 的 `sessionKey`，不是 Claude Code 的 OAuth，也不是 API Key。Command Code 只读 Keychain 中配置的 API Key，不读取命令行登录文件（如 `~/.commandcode/auth.json`）。
+> ChatGPT 额度不用配凭证，由本机官方 Codex CLI 查询；Cursor / DeepSeek / Claude / Command Code 的凭证说明见下文。Grok Bot 不另配凭证，和 Cursor 共用 `cursor-access-token`。Claude 仅通过官方 Claude Code statusLine 被动读取，不使用浏览器 Cookie，也不使用 API Key。Command Code 只读 Keychain 中配置的 API Key，不读取命令行登录文件（如 `~/.commandcode/auth.json`）。
 > 凭证只进本机 Keychain，边界见 [SECURITY.md](SECURITY.md)。
 
 **开机自启**：默认关闭，安装、升级和首次打开都不会自动开启或注销。macOS 13 及以后：在「设置 Settings」顶部的「开机时启动」手动打开；等待系统允许时按提示到系统设置 → 通用 → 登录项（较新版本里叫「登录项与扩展」）允许 Wane；也可以把 `native/Wane.app`（或从 Release 安装目录里的那一份，见上文第 6 步）加进登录项，不要加另一份拷贝。macOS 12：该开关禁用，按系统偏好设置 → 用户与群组 → 登录项 手动添加。只有系统设置中实际显示 Wane 已开启（或允许）才算已自启，未确认前不要视为已开启；失败提示会按系统实际状态回读。
@@ -170,7 +170,7 @@ pkill -f "Wane.app/Contents/MacOS/wane"
 | Cursor 双池额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage` | macOS Keychain，service = `cursor-access-token`（**需手动配置一次**） | 月度 Models / Others。未公开接口，已做容错 |
 | Grok Bot 一周额度 | `api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus` | 与 Cursor 同一条 Keychain token，不另配 | 旧套餐上的独立一周额度。有已用百分比时，菜单栏在 Models / Others 后再加一格。下拉里放在「重置倒计时」之后，自带「重置时间 · 倒计时」。没有额度或请求失败时省略，不影响 Cursor 双池 |
 | DeepSeek 余额 | `api.deepseek.com/user/balance`（官方公开接口） | macOS Keychain 中的 API Key | |
-| Claude 订阅用量 | `claude.ai/api/organizations`，再 `claude.ai/api/organizations/{uuid}/usage` | macOS Keychain 中的 `sessionKey`（默认 service `claude-session-key`） | 用量页用的未公开接口。已用百分比，不是 API 余额。见下文「配置 Claude 密钥」 |
+| Claude 订阅用量 | 本机官方 Claude Code 的 statusLine（被动接收） | 无需额外凭证；仅在你显式启用后串接 `~/.claude/settings.json` | 零额外网络请求。见下文「配置 Claude（官方 statusLine）」 |
 | Antigravity 额度 | 本机官方 `agy usage --json`（仅在明确旧版不支持时回退 `agy --print /usage --output-format json`） | 无需另配。登录态留在官方 Antigravity | 每 5 分钟一次。不读 OAuth，不自己请求 Google。见下文「Antigravity 额度」 |
 | Command Code 额度 | `https://api.commandcode.ai` 的 `GET /v1/billing/credits` 与 `GET /v1/billing/subscriptions`（`Authorization: Bearer <key>`，固定 `User-Agent: Wane/0.4.1`） | macOS Keychain 中的 API Key（默认 service `commandcode-api-key`），需在设置或引导里配置一次；不读取 CLI 登录文件 | 5 小时 / 周滚动窗口 + 月度额度或余额；月度 Form A 在订阅 active 且 `currentPeriodEnd` 为有效未来时间时显示月结时间与倒计时，Form B 只显示一行余额且不显示日期；只读这两个 GET，不调用 `/v1/usage/summary`，无需 `orgId`/`whoami`。核心路径、字段、认证头与错误体已用授权 Key 只读核对通过，需自定义 User-Agent（urllib 默认 UA 会被 Cloudflare 403）；取消状态不影响月结时间显示。套餐月度上限表来自官方 CLI v1.96.2，需随官方套餐调整维护（见下文「Command Code 额度与配置」） |
 
@@ -375,46 +375,18 @@ DeepSeek 的 Key **不会过期**，配置一次长期有效。
 > 提示：DeepSeek 的余额是**账户级**的，同一账号下任意一个 API Key 查到的余额都相同；
 > 建议新建一个专用 Key（如命名 `menubar-quota`），便于将来单独撤销而不影响其他服务。
 
-### 配置 Claude（官方 statusLine 串接 / 旧版 sessionKey）
+### 配置 Claude（官方 statusLine）
 
-这一列显示 **Claude 订阅用量**：5 小时窗口和周额度的**已用百分比**。不是 Console 里的 API 预付费余额。程序不调用 Admin API，也不发会扣费的 Messages 请求，也不读取 `~/.claude/.credentials.json` 或钥匙串里的 Claude Code 登录凭据。
-
-设置 →「数据源 → Claude」支持两种数据来源（配置键 `claude.mode`，存量配置默认保持 `sessionKey` 不强制切换）：
-
-**方式一：Claude Code 官方（statusLine）（推荐，零额外网络请求）**
+这一列显示 **Claude 订阅用量**：5 小时窗口和周额度的**已用百分比**。程序不调用 Admin API，也不发会扣费的 Messages 请求，也不读取 `~/.claude/.credentials.json` 或钥匙串里的 Claude Code 登录凭据；只在你显式启用后被动接收 Claude Code 传入的 `rate_limits.five_hour` / `seven_day`。
 
 1. 先在本机安装并登录官方 Claude Code。
-2. 在 Wane 设置 →「数据源 → Claude」中将数据来源切到「Claude Code 官方（statusLine）」，点击「启用并串接」。
+2. 在 Wane 设置 →「数据源 → Claude」中点击「启用并串接」。
 3. Wane 仅在你显式启用后修改 `~/.claude/settings.json`：写入前先以 `0600` 权限备份原配置，保留原有顶层键、文件权限及 `statusLine` 中除 `command` 外的字段（如 `padding`），并原样透传原有 `statusLine` 脚本的输入输出与退出码；原文件为非标准 JSON 时拒写。
-4. 切到此模式后立即停止 `claude.ai` 轮询，仅被动接收 Claude Code 传入的 `rate_limits.five_hour` / `seven_day` 字段（不落盘工作目录、会话记录路径或环境变量）。首次 API 响应前、单窗缺失或窗口过期显示 `--`；上游实时明确返回已用 `0` 时显示 `0.0%`（不带重置时间）。
+4. 切到此模式后立即停止 `claude.ai` 轮询，仅被动接收 Claude Code 传入的字段（不落盘工作目录、会话记录路径或环境变量）。首次 API 响应前、单窗缺失或窗口过期显示 `--`；上游实时明确返回已用 `0` 时显示 `0.0%`（不带重置时间）。
 5. 点击「关闭并还原」时，先校验当前 `~/.claude/settings.json` 中的配置未被外部修改再无损还原；若检测到外部修改，保留用户当前配置并提示，不自动覆盖。
 6. 若本机钥匙串中仍有旧的 `sessionKey`，Wane 不会自动删除，可在设置中通过次级按钮「移除旧密钥」确认后手动清除。
 
-**方式二：浏览器会话（sessionKey，旧版）**
-
-凭证是浏览器里的 `sessionKey`（以 `sk-ant-sid` 开头），写入 macOS Keychain。它等同 claude.ai 的登录态，不是 `sk-ant-api`，也不是 `sk-ant-admin`。菜单会先向用量接口校验，通过才写入。下面的 `security` 命令不校验。
-
-**① 在菜单栏里配置（推荐）** —— 下拉菜单点「配置 Claude 密钥」，粘贴后保存。
-
-1. 浏览器打开 https://claude.ai/settings/usage 并登录
-2. 开发者工具 → Application → Cookies → `https://claude.ai`
-3. 复制 `sessionKey` 的值。粘贴 `sessionKey=sk-ant-sid...` 整段也可以
-
-保存前会请求 `https://claude.ai/api/organizations`，选用 `capabilities` 含 `chat` 的组织（有订阅标记时优先那个），再请求 `https://claude.ai/api/organizations/{uuid}/usage`。失败只提示原因，不覆盖原来还能用的密钥。Keychain 服务名来自 `claude.keychainService`（默认 `claude-session-key`）。
-
-**② 命令行**（不校验。粘贴 sessionKey 本身，不要带 `sessionKey=` 前缀）：
-
-```bash
-security add-generic-password -U -s claude-session-key -a "$USER" -w
-```
-
-`-s` 必须和 `claude.keychainService` 一致。`-a` 用当前用户名。`-w` 放在最后且不跟密码。粘错了要等下一轮刷新才会看到失败。
-
-未配置时，下拉菜单显示「Claude 不可用 · 未配置密钥」，其余数据源照常。退出 claude.ai 或登录过期（接口 401/403）时，显示「登录已过期」。组织拒绝查询时显示「没有订阅用量权限」。免费账号常常没有用量数字，会显示「当前账号没有订阅额度数据」，不会显示成 0%。
-
-下拉里有进度条和重置时间。接口若另外给出模型周额度，或已经开启的额外用量百分比，会多出对应的一行。菜单栏优先放 5 小时和周额度（缺一格就只显示有的那格）；两格都没有时，改显示模型周额度或额外用量，最多两格。颜色看菜单栏上这两格里较高的一格，沿用设置里的预警 / 危险阈值。模型周额度和额外用量在下拉里按同一套阈值着色，通知也覆盖它们。不为 Claude 单做开关。直达页面：https://claude.ai/settings/usage
-
-接口未公开。稳定使用的字段是 `five_hour` / `seven_day` 的 `utilization`（0–100，表示已用）和 `resets_at`。这两格缺失时，改读 `limits` 里 `kind` 为 `session` / `weekly_all` 的 `percent`。模型周额度优先用 `limits` 里 `weekly_scoped`（`scope.model.display_name`），否则用旧字段 `seven_day_opus` / `seven_day_sonnet`。实验代号不展示。没有剩余条数，也没有美元余额。程序不读 Claude Code 的凭据文件或钥匙串，也不刷新它的登录态。有多个带 `chat` 的组织时，用第一个 `billing_type` 含 `subscription` 的。成功结果与其它网络源一样缓存 300 秒；这一列失败不会清掉其它列。
+旧版浏览器会话（sessionKey）渠道已下线，不再支持配置或轮询 claude.ai。
 
 ### 配置 Cursor token
 
@@ -517,9 +489,9 @@ open "$PROJ/native/Wane.app"
 
 按上文「配置 DeepSeek 密钥」写入即可。
 
-**显示 `Claude 不可用 · 未配置密钥`**
+**显示 `Claude 不可用`**
 
-按上文「配置 Claude 密钥」写入 `sessionKey`。`sk-ant-api` 和 `sk-ant-admin` 不能用在这一列。
+请按上文「配置 Claude（官方 statusLine）」启用 statusLine 串接。
 
 **显示 `Claude 不可用 · 登录已过期`**
 
