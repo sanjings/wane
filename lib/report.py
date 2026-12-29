@@ -1468,8 +1468,11 @@ def commandcode_active_window(window, now=None):
         return None
     now_val = time.time() if now is None else float(now)
     reset = _finite_number(window.get("resetsAt"))
-    if reset is not None and reset > 0 and reset > now_val:
-        return {"pct": min(pct, 100.0), "resetsAt": reset, "exceeded": window.get("exceeded") is True or pct >= 100.0}
+    if reset is not None and reset > 0:
+        if reset > now_val:
+            return {"pct": min(pct, 100.0), "resetsAt": reset, "exceeded": window.get("exceeded") is True or pct >= 100.0}
+        # 缓存已过重置点，绝不延续或伪造 0.0%
+        return None
     if pct == 0.0 and _finite_number(window.get("used")) == 0.0:
         return {"pct": 0.0, "exceeded": False}
     return None
@@ -1731,9 +1734,14 @@ def codex_snapshot(result, now):
         key = "primary" if minutes == 300 else "secondary" if minutes == 10080 else None
         pct = _finite_number(window.get("usedPercent"))
         reset = _finite_number(window.get("resetsAt"))
-        if key and pct is not None and pct >= 0 and reset and now < reset < 253402214400:
+        if not key or pct is None or pct < 0:
+            continue
+        if reset and now < reset < 253402214400:
             snapshot[key + "Pct"] = pct
             snapshot[key + "ResetsAt"] = int(reset)
+        elif pct == 0.0 and (not reset or reset <= now):
+            # 实时采样明确返回空闲 0%（无未来重置时间）：保留 0.0% 且不带重置时间
+            snapshot[key + "Pct"] = 0.0
     return snapshot
 
 
@@ -1742,7 +1750,16 @@ def codex_visible(snapshot, now):
         return None
     out = dict(snapshot)
     for key in ("primary", "secondary"):
-        if (_finite_number(out.get(key + "ResetsAt")) or 0) <= now:
+        pct = _finite_number(out.get(key + "Pct"))
+        reset = _finite_number(out.get(key + "ResetsAt"))
+        if pct is None or pct < 0:
+            out.pop(key + "Pct", None)
+            out.pop(key + "ResetsAt", None)
+        elif reset is not None and reset > 0:
+            if reset <= now:
+                out.pop(key + "Pct", None)
+                out.pop(key + "ResetsAt", None)
+        elif pct != 0.0:
             out.pop(key + "Pct", None)
             out.pop(key + "ResetsAt", None)
     return out if "primaryPct" in out or "secondaryPct" in out else None
@@ -1895,6 +1912,7 @@ def parse_agy_usage(stdout, now=None):
         if isinstance(inner.get("buckets"), list):
             candidates.append([{"buckets": inner["buckets"]}])
     groups = next((c for c in candidates if c), [])
+    now_val = time.time() if now is None else float(now)
     found = {}
     for g in groups:
         if not isinstance(g, dict):
@@ -1908,15 +1926,16 @@ def parse_agy_usage(stdout, now=None):
             frac = _finite_number(b.get("remaining_fraction"))
             if not label or frac is None:
                 continue
-            item = {"id": bid, "label": label, "usedPct": (1.0 - min(1.0, max(0.0, frac))) * 100.0}
+            used_pct = (1.0 - min(1.0, max(0.0, frac))) * 100.0
+            item = {"id": bid, "label": label, "usedPct": used_pct}
             ep = _parse_iso_epoch(b.get("reset_time"), require_tz=True)
-            if ep:
+            if ep and (ep > now_val or used_pct > 0.0):
                 item["resetsAt"] = int(ep)
             found[bid] = item
     buckets = [found[bid] for bid, _ in AGY_LABELS if bid in found]
     if not buckets:
         raise RuntimeError("没有返回额度")
-    return apply_agy_reset({"ts": time.time(), "buckets": buckets}, now)
+    return apply_agy_reset({"ts": time.time(), "buckets": buckets}, now_val)
 
 
 _AGY_CAPABILITY_MEMO = {}
@@ -3243,9 +3262,11 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     if places["agy"][0]:
         if agy and agy.get("buckets"):
             by_id = {b.get("id"): _finite_number(b.get("usedPct")) for b in agy["buckets"]}
-            pcts = [by_id[k] for k in ("gemini-5h", "gemini-weekly") if by_id.get(k) is not None]
-            if pcts:
-                add_col("Antigravity", "\u200a/\u200a".join("%d%%" % int(round(p)) for p in pcts), level(max(pcts), warn, danger))
+            values = [by_id.get(k) for k in ("gemini-5h", "gemini-weekly")]
+            valid = [v for v in values if v is not None]
+            if valid:
+                value = "\u200a/\u200a".join("--" if v is None else "%d%%" % int(round(v)) for v in values)
+                add_col("Antigravity", value, level(max(valid), warn, danger))
         elif agy_err:
             add_col("Antigravity", "--", "danger")
     if places["cursor"][0]:
@@ -3273,9 +3294,12 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             add_col("DeepSeek", "--", "danger")
     if places["commandcode"][0]:
         if commandcode and cc_windows:
+            cc_by_key = {k: w for k, _, w in cc_windows}
+            values = [cc_by_key[k]["pct"] if k in cc_by_key else None for k, _ in COMMANDCODE_WINDOWS]
             pcts = [w["pct"] for _, _, w in cc_windows]
             tone = "danger" if any(w["exceeded"] for _, _, w in cc_windows) else level(max(pcts), warn, danger)
-            add_col("CommandCode", claude_column_value(pcts), tone)
+            value = "\u200a/\u200a".join("--" if v is None else "%d%%" % int(round(v)) for v in values)
+            add_col("CommandCode", value, tone)
         elif commandcode or cc_err:
             add_col("CommandCode", "--", "danger")
 
@@ -3350,7 +3374,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             blk.append(note(line))
         for key, label in (("primary", "5小时额度"), ("secondary", "周额度")):
             if codex and key + "Pct" in codex:
-                append_window(blk, "codex", key, label, codex[key + "Pct"], codex[key + "ResetsAt"], suppress_trend=codex_stale)
+                append_window(blk, "codex", key, label, codex[key + "Pct"], codex.get(key + "ResetsAt") or 0, suppress_trend=codex_stale)
             elif codex:
                 blk.append(note("\t" + label + "  --"))
 
@@ -3379,8 +3403,25 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         blk = blocks["agy"]
         if agy and agy.get("buckets"):
             blk.extend([sep, section_title("Antigravity")])
+            by_id = {b.get("id"): b for b in agy["buckets"] if isinstance(b, dict) and b.get("id")}
+            paired_active = {
+                bid
+                for pair in (("gemini-5h", "gemini-weekly"), ("3p-5h", "3p-weekly"))
+                if any(k in by_id for k in pair)
+                for bid in pair
+            }
+            rendered = set()
+            for bid, label in AGY_LABELS:
+                b = by_id.get(bid)
+                if b is not None:
+                    append_window(blk, "agy", _agy_bucket_series_key(b), b["label"], b["usedPct"], b.get("resetsAt") or 0)
+                    rendered.add(bid)
+                elif bid in paired_active:
+                    blk.append(note("\t" + label + "  --"))
+                    rendered.add(bid)
             for b in agy["buckets"]:
-                append_window(blk, "agy", _agy_bucket_series_key(b), b["label"], b["usedPct"], b.get("resetsAt") or 0)
+                if isinstance(b, dict) and b.get("id") not in rendered:
+                    append_window(blk, "agy", _agy_bucket_series_key(b), b["label"], b["usedPct"], b.get("resetsAt") or 0)
         elif agy_err:
             blk.extend([sep] + empty_rows("Antigravity 不可用", agy_err, AGY_SETUP_HINT, source="agy"))
 
@@ -3477,8 +3518,14 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                 blk.extend([sep] + empty_rows("Command Code 不可用", "没有可展示的额度", source="commandcode"))
         else:
             blk.extend([sep, section_title("Command Code")])
-            for k, lbl, w in cc_windows:
-                append_window(blk, "commandcode", k, lbl, w["pct"], _finite_number(w.get("resetsAt")) or 0, forced_tone=("danger" if w["exceeded"] else level(w["pct"], warn, danger)), suppress_trend=commandcode_trend_suppressed(w))
+            if cc_windows:
+                cc_by_key = {k: w for k, _, w in cc_windows}
+                for k, lbl in COMMANDCODE_WINDOWS:
+                    w = cc_by_key.get(k)
+                    if w is not None:
+                        append_window(blk, "commandcode", k, lbl, w["pct"], _finite_number(w.get("resetsAt")) or 0, forced_tone=("danger" if w["exceeded"] else level(w["pct"], warn, danger)), suppress_trend=commandcode_trend_suppressed(w))
+                    else:
+                        blk.append(note("\t" + lbl + "  --"))
             if m_row is not None:
                 blk.append(m_row)
                 m_reset = _finite_number(monthly.get("resetsAt")) if (isinstance(monthly, dict) and monthly.get("kind") == "percent") else None

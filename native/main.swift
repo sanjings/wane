@@ -308,22 +308,37 @@ private struct Payload: Decodable {
     }
 }
 
-private func cachedPayloadForMenuBackground(worker: ReportWorker, scriptPath: String) -> Payload? {
+private enum MenuCacheResult {
+    case loaded(Payload)
+    case busy
+    case failed
+}
+
+private func cachedPayloadForMenuBackground(worker: ReportWorker, scriptPath: String,
+                                            allowSingleShotWhenBusy: Bool = true) -> MenuCacheResult {
     let cmd = Data(#"{"cmd":"cached"}"#.utf8)
-    if let data = worker.tryRequest(cmd, timeout: 2),
-       let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
-        return decoded
+    let outcome = worker.tryRequestUnlessBusy(cmd, timeout: 2)
+    if outcome.busy {
+        if !allowSingleShotWhenBusy { return .busy }
+    } else if let data = outcome.data,
+              let decoded = try? JSONDecoder().decode(Payload.self, from: data) {
+        return .loaded(decoded)
     }
     guard let out = ProcessRunner.run(executable: scriptPath, arguments: ["--json", "--cached"], timeout: 5),
-          out.status == 0 else { return nil }
-    return try? JSONDecoder().decode(Payload.self, from: out.data)
+          out.status == 0,
+          let decoded = try? JSONDecoder().decode(Payload.self, from: out.data) else {
+        return .failed
+    }
+    return .loaded(decoded)
 }
 
 private func loadCachedPayloadForMenu(worker: ReportWorker, scriptPath: String,
+                                      allowSingleShotWhenBusy: Bool = true,
                                       completionQueue: DispatchQueue = .main,
-                                      completion: @escaping (Payload?) -> Void) {
+                                      completion: @escaping (MenuCacheResult) -> Void) {
     DispatchQueue.global(qos: .utility).async {
-        let cached = cachedPayloadForMenuBackground(worker: worker, scriptPath: scriptPath)
+        let cached = cachedPayloadForMenuBackground(worker: worker, scriptPath: scriptPath,
+                                                    allowSingleShotWhenBusy: allowSingleShotWhenBusy)
         completionQueue.async { completion(cached) }
     }
 }
@@ -744,22 +759,30 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     /// 启动/打开菜单时在后台读取按窗口与身份裁剪后的本地缓存，绝不阻塞主线程。
-    private func applyCachedPayload(_ cached: Payload?) {
-        if let cached {
+    private func applyCachedPayload(_ result: MenuCacheResult) {
+        switch result {
+        case .loaded(let cached):
             payload = cached
             apply(cached)
-        } else if payload != nil {
-            // 缓存双失败时不保留旧 payload，避免复用旧数字或旧身份的值。
-            payload = nil
-            setContent(.error("额度 !"))
-            rebuildOpenMenu()
+        case .busy:
+            // 常驻 worker 正在执行本轮刷新，沿用当前内存展示，等本轮刷新返回后再更新已展开菜单。
+            break
+        case .failed:
+            if payload != nil {
+                // 缓存双失败时不保留旧 payload，避免复用旧数字或旧身份的值。
+                payload = nil
+                setContent(.error("额度 !"))
+                rebuildOpenMenu()
+            }
         }
     }
 
     private func loadCachedPayload(completion: (() -> Void)? = nil) {
-        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
+        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath,
+                                 allowSingleShotWhenBusy: payload == nil,
+                                 completionQueue: .main) { [weak self] result in
             guard let self else { return }
-            self.applyCachedPayload(cached)
+            self.applyCachedPayload(result)
             completion?()
         }
     }
@@ -1077,9 +1100,11 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     @objc private func handleClick() {
         guard !isMenuOpening else { return }
         isMenuOpening = true
-        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath, completionQueue: .main) { [weak self] cached in
+        loadCachedPayloadForMenu(worker: worker, scriptPath: scriptPath,
+                                 allowSingleShotWhenBusy: payload == nil,
+                                 completionQueue: .main) { [weak self] result in
             guard let self else { return }
-            self.applyCachedPayload(cached)
+            self.applyCachedPayload(result)
             let menu = NSMenu()
             menu.autoenablesItems = false
             self.configureMenu(menu, payload: self.payload)
@@ -1492,7 +1517,8 @@ fileprivate extension QuotaBarApp {
     }
 
     func selfTestOpenMenuValue() -> NSMenu? { openMenu }
-    func selfTestApplyCached(_ cached: Payload?) { applyCachedPayload(cached) }
+    func selfTestApplyCached(_ cached: Payload?) { applyCachedPayload(cached.map(MenuCacheResult.loaded) ?? .failed) }
+    func selfTestApplyCachedResult(_ result: MenuCacheResult) { applyCachedPayload(result) }
 
     static func selfTestMenuTexts(_ menu: NSMenu) -> String {
         menu.items.map { item in
@@ -1849,7 +1875,10 @@ do {
     }
     stopWorker.shutdown()
 
-    // 10. 异步缓存读取不阻塞调用线程；worker 忙时回退单次缓存读。
+    // 10. 异步缓存读取不阻塞调用线程；无内存 payload 时 worker 忙可回退单次缓存，
+    //     已有内存 payload 时（allowSingleShotWhenBusy=false）worker 锁忙不回退 --cached 且不覆写菜单栏，
+    //     worker 未运行/不可用时仍回退单次缓存。
+    let cacheSingleLog = dir.appendingPathComponent("cache-single.log").path
     let cacheScript = try writeScript("cache.sh", """
     #!/bin/sh
     if [ "$1" = "--worker" ]; then
@@ -1860,6 +1889,7 @@ do {
         esac
       done
     else
+      echo "$*" >> "\(cacheSingleLog)"
       printf '%s\\n' '{"stale":false,"columns":[{"label":"SingleCached","value":"1"}],"menu":[],"alerts":[],"notificationsEnabled":false}'
     fi
     """)
@@ -1871,12 +1901,46 @@ do {
     }
     Thread.sleep(forTimeInterval: 0.15)
     let completionQueue = DispatchQueue(label: "wane.cache.selftest")
+
+    // 10a. 已有内存 payload（allowSingleShotWhenBusy=false）：锁忙直接返回 .busy，不调用单次 --cached，不覆写菜单栏。
+    let busySkipDone = DispatchSemaphore(value: 0)
+    var busySkipResult: MenuCacheResult = .failed
+    let busySkipStart = Date()
+    loadCachedPayloadForMenu(worker: cacheWorker, scriptPath: cacheScript,
+                             allowSingleShotWhenBusy: false,
+                             completionQueue: completionQueue) { result in
+        busySkipResult = result
+        busySkipDone.signal()
+    }
+    precondition(Date().timeIntervalSince(busySkipStart) < 0.1, "busy-skip cache load blocked caller")
+    precondition(busySkipDone.wait(timeout: .now() + 2) == .success, "busy-skip completion timed out")
+    if case .busy = busySkipResult {
+        // expected
+    } else {
+        preconditionFailure("busy worker with existing payload should return .busy, got \(busySkipResult)")
+    }
+    precondition(!FileManager.default.fileExists(atPath: cacheSingleLog),
+                 "busy worker with existing payload must not spawn single-shot --cached")
+    let busyMenuApp = QuotaBarApp()
+    busyMenuApp.selfTestSetup()
+    let existingPayload = QuotaBarApp.selfTestDecodePayload(
+        #"{"stale":false,"columns":[{"label":"ChatGPT","value":"10%/22%"},{"label":"Antigravity","value":"15%/35%"}],"menu":[{"kind":"item","title":"ChatGPT 10%/22%"}],"alerts":[],"notificationsEnabled":false}"#)!
+    let busyOpenMenu = busyMenuApp.selfTestOpenMenu(with: existingPayload)
+    busyMenuApp.selfTestApplyCachedResult(busySkipResult)
+    precondition(busyMenuApp.selfTestPayloadValue?.columns.first?.value == "10%/22%",
+                 "busy result overwrote existing payload")
+    precondition(QuotaBarApp.selfTestMenuTexts(busyOpenMenu).contains("ChatGPT 10%/22%"),
+                 "busy result overwrote existing open menu")
+    busyMenuApp.selfTestShutdown()
+
+    // 10b. 无内存 payload（allowSingleShotWhenBusy=true）：锁忙时回退单次 --cached。
     let cacheDone = DispatchSemaphore(value: 0)
-    var cachePayload: Payload? = nil
+    var cacheResult: MenuCacheResult = .failed
     let loadStart = Date()
     loadCachedPayloadForMenu(worker: cacheWorker, scriptPath: cacheScript,
-                             completionQueue: completionQueue) { payload in
-        cachePayload = payload
+                             allowSingleShotWhenBusy: true,
+                             completionQueue: completionQueue) { result in
+        cacheResult = result
         cacheDone.signal()
     }
     let callElapsed = Date().timeIntervalSince(loadStart)
@@ -1884,11 +1948,27 @@ do {
     let waited = cacheDone.wait(timeout: .now() + 2)
     let cacheElapsed = Date().timeIntervalSince(loadStart)
     precondition(waited == .success, "cache completion timed out")
-    precondition(cachePayload?.columns.first?.label == "SingleCached",
-                 "busy worker menu cache should fall back to cache-only single-shot")
+    if case .loaded(let cachePayload) = cacheResult {
+        precondition(cachePayload.columns.first?.label == "SingleCached",
+                     "busy worker menu cache without payload should fall back to cache-only single-shot")
+    } else {
+        preconditionFailure("expected .loaded(SingleCached) when payload is absent")
+    }
     precondition(cacheElapsed < 0.8, "busy menu cache waited for slow worker: \(cacheElapsed)s")
     cacheWorker.shutdown()
     _ = busyDone.wait(timeout: .now() + 3)
+
+    // 10c. worker 未运行/不可用（非锁忙）即使 allowSingleShotWhenBusy=false 也正常回退单次 --cached。
+    let deadMenuWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-menu-worker.sh").path)
+    let deadFallback = cachedPayloadForMenuBackground(worker: deadMenuWorker, scriptPath: cacheScript,
+                                                      allowSingleShotWhenBusy: false)
+    if case .loaded(let deadPayload) = deadFallback {
+        precondition(deadPayload.columns.first?.label == "SingleCached",
+                     "unavailable worker should fall back to single-shot --cached")
+    } else {
+        preconditionFailure("expected .loaded(SingleCached) when worker is unavailable")
+    }
+    deadMenuWorker.shutdown()
 
     // 11. Swift 外层超时先触发：回收整个进程组（含忽略 SIGTERM 的子孙进程）。
     precondition(refreshVerifyBudget >= 5 + 30 + 5, "verify outer budget must cover agy probe+usage")
