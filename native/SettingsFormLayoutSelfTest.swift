@@ -38,7 +38,6 @@ extension SettingsFormLayout {
         precondition(slOn.primaryAction == .disable && slOn.buttonTitle == "关闭并还原" && !slOn.showsReenableAfterExternal && slOn.noticeText.isEmpty)
         precondition(slExt.primaryAction == .clearExternal && slExt.buttonTitle == "清除失效串接" && slExt.showsReenableAfterExternal && slExt.noticeText == claudeStatusLineExternalModifiedNotice)
         let uiTexts = [
-            claudeModeLabel, claudeModeStatusLineTitle, claudeModeSessionKeyTitle,
             claudeStatusLineEnableTitle, claudeStatusLineDisableTitle,
             claudeStatusLineClearExternalTitle, claudeStatusLineReenableTitle,
             claudeStatusLineReenableConfirmTitle, claudeStatusLineReenableConfirmBody,
@@ -147,7 +146,7 @@ extension SettingsFormLayout {
             throw SettingsFormLayoutTestFailure(description: "缺少「凭据与充值」分区")
         }
         if credSection.advanced
-            || credSection.rows != [.credential(.claude), .credential(.cursor), .credential(.deepseek),
+            || credSection.rows != [.credential(.cursor), .credential(.deepseek),
                                     .credential(.commandcode), .commandcodeHelp, .credentialHelp] {
             throw SettingsFormLayoutTestFailure(description: "「凭据与充值」行顺序或位置不对：\(credSection)")
         }

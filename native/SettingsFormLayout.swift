@@ -108,9 +108,7 @@ enum SettingsFormLayout {
     static let saveHelp = "「应用」写入后不关窗口，下一轮刷新生效。「保存并关闭」成功后才关闭。直接关掉不会保存。"
     static let advancedHint = "服务名要和钥匙串条目一致。网络缓存最低 60 秒，一般不用改。"
 
-    static let claudeModeLabel = "数据来源"
-    static let claudeModeStatusLineTitle = "Claude Code 官方（statusLine）"
-    static let claudeModeSessionKeyTitle = "浏览器会话（sessionKey，旧版）"
+    // 旧 Claude 数据来源切换已下线，仅保留 statusLine
     static let claudeStatusLineEnableTitle = "启用并串接"
     static let claudeStatusLineDisableTitle = "关闭并还原"
     static let claudeStatusLineClearExternalTitle = "清除失效串接"
@@ -301,7 +299,7 @@ enum SettingsFormLayout {
         Section(
             title: "凭据与充值",
             advanced: false,
-            rows: [.credential(.claude), .credential(.cursor), .credential(.deepseek),
+            rows: [.credential(.cursor), .credential(.deepseek),
                    .credential(.commandcode), .commandcodeHelp, .credentialHelp]),
         Section(title: "通知", advanced: false, rows: [.notifications, .notificationHelp]),
         Section(title: "阈值", advanced: false, rows: [.warn, .danger, .lowBalance]),

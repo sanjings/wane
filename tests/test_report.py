@@ -214,8 +214,7 @@ def _check_credentials_and_disabled_sources():
     finally:
         report.read_keychain_secret = orig_kc
 
-    # Claude multi-sessionKey cookie picks the last one
-    assert report.normalize_claude_session("Cookie: sessionKey=old; sessionKey=sk-ant-sid-new; a=1") == "sk-ant-sid-new"
+    # 旧 sessionKey 解析已下线
 
     # 35a39e5: 401/403 unified short reason -> 登录已过期 & credential status invalid
     for msg in ("HTTP 401", "HTTP 403", "Cursor token 已失效", "DeepSeek 密钥已失效", "Claude 密钥已失效", "Command Code 密钥无效或已失效（HTTP 403）"):
