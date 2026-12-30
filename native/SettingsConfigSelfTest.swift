@@ -69,8 +69,86 @@ extension ConfigStore {
             || defaults.claudeKeychainService != "claude-session-key"
             || defaults.commandcodeMenu || defaults.commandcodeDetail
             || defaults.commandcodeKeychainService != "commandcode-api-key"
-            || defaults.autoUpdate || !defaults.notificationsEnabled {
+            || defaults.autoUpdate || !defaults.notificationsEnabled
+            || defaults.refreshPreset != .auto {
             throw SettingsConfigTestFailure(description: "缺省配置不正确")
+        }
+
+        // refreshPreset 三档解析、顶层优先与 display 兼容读取
+        if RefreshPreset(rawValue: " ECO ") != .eco
+            || RefreshPreset(rawValue: "MANUAL") != .manual
+            || RefreshPreset(rawValue: "bad") != .auto
+            || RefreshPreset.parse(nil) != .auto
+            || RefreshPreset.parse(NSNumber(value: 1)) != .auto {
+            throw SettingsConfigTestFailure(description: "refreshPreset 解析不正确")
+        }
+        let presetDisplayURL = root.appendingPathComponent("preset-display.json")
+        try #"{"display":{"refreshPreset":"eco"}}"#.write(
+            to: presetDisplayURL, atomically: true, encoding: .utf8)
+        let presetDisplay = try load(from: presetDisplayURL.path)
+        if Form.read(from: presetDisplay).refreshPreset != .eco {
+            throw SettingsConfigTestFailure(description: "应兼容读取 display.refreshPreset")
+        }
+        let presetTopURL = root.appendingPathComponent("preset-top.json")
+        try #"{"refreshPreset":"manual","display":{"refreshPreset":"eco"}}"#.write(
+            to: presetTopURL, atomically: true, encoding: .utf8)
+        let presetTop = try load(from: presetTopURL.path)
+        if Form.read(from: presetTop).refreshPreset != .manual {
+            throw SettingsConfigTestFailure(description: "顶层 refreshPreset 应优先于 display.refreshPreset")
+        }
+
+        // 主动切换三档：清掉旧的单源/全局自定义秒数，新档位生效
+        let presetSwitchURL = root.appendingPathComponent("preset-switch.json")
+        try #"{"refreshPreset":"auto","display":{"cacheSeconds":{"fetch":450,"groups":{"5m":240},"sources":{"agy":180},"codex":450,"claude":450,"agy":450,"cursor":450,"deepseek":450,"commandcode":450,"_fetchExplicit":450,"_legacyFetch":450,"extra":7}}}"#.write(
+            to: presetSwitchURL, atomically: true, encoding: .utf8)
+        let presetSwitchRoot = try load(from: presetSwitchURL.path)
+        var presetSwitchForm = Form.read(from: presetSwitchRoot)
+        presetSwitchForm.refreshPreset = .eco
+        presetSwitchForm.write(into: presetSwitchRoot)
+        try save(presetSwitchRoot, to: presetSwitchURL.path)
+        let presetSwitched = try load(from: presetSwitchURL.path)
+        let switchedCache = (presetSwitched["display"] as? NSDictionary)?["cacheSeconds"] as? NSDictionary
+        let staleCacheKeys = ["fetch", "groups", "sources", "perSource", "fetchBySource", "effective",
+                              "_fetchExplicit", "_legacyFetch",
+                              "codex", "claude", "agy", "cursor", "deepseek", "commandcode"]
+        if (presetSwitched["refreshPreset"] as? String) != "eco"
+            || staleCacheKeys.contains(where: { switchedCache?[$0] != nil })
+            || (switchedCache?["extra"] as? NSNumber)?.intValue != 7 {
+            throw SettingsConfigTestFailure(description: "切换三档后应清掉旧自定义秒数及扁平单源键并保留无关字段")
+        }
+
+
+        // 未切换三档的普通保存保留存量自定义秒数
+        let presetKeepURL = root.appendingPathComponent("preset-keep.json")
+        try #"{"refreshPreset":"eco","display":{"cacheSeconds":{"fetch":450,"sources":{"agy":120},"extra":7}}}"#.write(
+            to: presetKeepURL, atomically: true, encoding: .utf8)
+        let presetKeepRoot = try load(from: presetKeepURL.path)
+        var presetKeepForm = Form.read(from: presetKeepRoot)
+        presetKeepForm.showBars = false
+        presetKeepForm.write(into: presetKeepRoot)
+        try save(presetKeepRoot, to: presetKeepURL.path)
+        let presetKept = try load(from: presetKeepURL.path)
+        let keptCache = (presetKept["display"] as? NSDictionary)?["cacheSeconds"] as? NSDictionary
+        if (keptCache?["fetch"] as? NSNumber)?.intValue != 450
+            || ((keptCache?["sources"] as? NSDictionary)?["agy"] as? NSNumber)?.intValue != 120
+            || (keptCache?["extra"] as? NSNumber)?.intValue != 7 {
+            throw SettingsConfigTestFailure(description: "未切换三档时应保留存量自定义秒数")
+        }
+
+        // 切换三档同时手动改了网络缓存：保留新输入值
+        let presetEditURL = root.appendingPathComponent("preset-edit.json")
+        try #"{"refreshPreset":"auto","display":{"cacheSeconds":{"fetch":450,"groups":{"5m":240}}}}"#.write(
+            to: presetEditURL, atomically: true, encoding: .utf8)
+        let presetEditRoot = try load(from: presetEditURL.path)
+        var presetEditForm = Form.read(from: presetEditRoot)
+        presetEditForm.refreshPreset = .manual
+        presetEditForm.cacheFetch = NSNumber(value: 90)
+        presetEditForm.write(into: presetEditRoot)
+        try save(presetEditRoot, to: presetEditURL.path)
+        let presetEdited = try load(from: presetEditURL.path)
+        let editedCache = (presetEdited["display"] as? NSDictionary)?["cacheSeconds"] as? NSDictionary
+        if (editedCache?["fetch"] as? NSNumber)?.intValue != 90 || editedCache?["groups"] != nil {
+            throw SettingsConfigTestFailure(description: "切换三档并手动改缓存时应保留新值并清掉旧分组")
         }
 
         // claude.mode 透传与防覆盖
@@ -260,6 +338,7 @@ extension ConfigStore {
         with open(sys.argv[1], encoding="utf-8") as handle:
             cfg = json.load(handle)
         assert cfg["display"]["showBars"] is False
+        assert cfg["refreshPreset"] == "auto"
         assert cfg["display"]["barWidth"] == 8
         assert cfg["display"]["cacheSeconds"]["fetch"] == 300
         assert cfg["display"]["cacheSeconds"]["local"] == 20

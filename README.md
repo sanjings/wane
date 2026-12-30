@@ -236,6 +236,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `commandcode.menu` / `commandcode.detail` | `false` | 菜单栏、详情是否显示 Command Code。默认都关；首次配置验证通过后详情自动打开，菜单栏保持默认关闭，可在设置里手动改回 |
 | `commandcode.enabled` | `false` | 同上。没有 `menu` 和 `detail` 时两处都跟着它；关闭或没有 Key 时不发任何网络请求 |
 | `commandcode.keychainService` | `commandcode-api-key` | Keychain 条目的服务名 |
+| `refreshPreset` | `"auto"` | 全局刷新频率三档：`auto`（自动，推荐）普通主动取数源默认 300 秒、Cursor / Grok Bot 默认 600 秒；`eco`（节能）普通主动取数源默认 600 秒、Cursor / Grok Bot 默认 1200 秒；`manual`（仅手动）关闭全部主动取数源的自动定时查询，启动和打开菜单只展示有效缓存，手动刷新仍会触发。Claude statusLine 为纯被动源，不受三档影响。不会强行覆盖存量单源自定义秒数；在设置里主动切换三档后按新档位生效。401/403 熔断、429 退避、手动 10 秒防连点以及锁屏/休眠/断网暂停均保留 |
 | `display.cacheSeconds.fetch` | 无（新建按分组默认） | 显式设置全局抓取周期；历史显式值（包括 300 秒）保留；未设置时 Codex、Antigravity（agy）、DeepSeek、Command Code 默认 300 秒，Cursor 与 Grok Bot 共用 600 秒，Claude 保持原周期 300 秒；Codex 自动夹在 300–600 秒；任何来源最低 60 秒 |
 | `codex.cliPath` | 自动查找 | 可指定官方 codex 可执行文件的绝对路径。显式路径无效时停止查找 |
 | `display.showBars` | `true` | 下拉菜单中是否显示进度条 |
@@ -246,7 +247,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `notifications.enabled` | `true` | 为 true 时，ChatGPT 与 Claude 的 5 小时和周额度、Claude 下拉里的模型周额度和额外用量、Cursor 的合计、两个模型池和 Grok Bot、Antigravity 各额度桶的已用百分比、DeepSeek 余额、Command Code 的 5 小时和周额度达到上面的阈值（或 Command Code 官方标记为超限）时，各发一条本机系统通知。Command Code 月度额度/余额不发通知，也不做趋势预测；月度 Form A 的月结时间仅作展示。同一阈值在同一重置周期只发一次；掉下去又在 30 分钟内回来不重复发。把阈值调低后，下一轮刷新按新阈值再判断。`false` 则不发。通知失败不影响菜单栏取数。Claude 不另设开关或阈值 |
 | `update.auto` | `false` | 为 true 时，菜单里的新版本可以下载、校验，确认后替换当前 Release 目录。默认关闭，只打开 Release 页面 |
 
-**刷新节奏**：App 每 60 秒调用一次取数脚本；启动和打开菜单先展示有效的同身份本地缓存，只向已到期的数据源发起查询。一字不差的旧值不会在窗口重置后继续显示：过期窗口按窗口分别隐藏。默认周期为 Codex、Antigravity（agy）、DeepSeek、Command Code 每 300 秒，Cursor / Grok Bot 共用 600 秒，Claude 保持原周期 300 秒（显式 `display.cacheSeconds.fetch` 优先保留，Codex 取值夹在 300–600 秒）。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档周期。Antigravity 到点才运行官方命令（优先 `agy usage --json`，仅在明确旧版不支持时回退 `agy --print /usage --output-format json`），超时 30 秒。ChatGPT 按上次尝试计时，网络失败时保留有效快照并按周期延长重试间隔。Command Code 关闭或没有 Key 时零网络请求。
+**刷新节奏**：App 每 60 秒调用一次取数脚本；启动和打开菜单先展示有效的同身份本地缓存，只向已到期的数据源发起查询。一字不差的旧值不会在窗口重置后继续显示：过期窗口按窗口分别隐藏。设置里的「刷新频率」提供三档：`auto`（自动，推荐）默认周期为 Codex、Antigravity（agy）、DeepSeek、Command Code 每 300 秒，Cursor / Grok Bot 共用 600 秒；`eco`（节能）普通主动源每 600 秒，Cursor / Grok Bot 每 1200 秒；`manual`（仅手动）关闭所有主动取数源的自动定时查询，启动和打开菜单只展示有效缓存，点「手动刷新」仍会触发。显式 `display.cacheSeconds.fetch` 或单源自定义秒数优先保留，在设置里主动切换三档时改按新档位生效；Codex 取值夹在 300–600 秒。Claude statusLine 是纯被动源，不受三档自动轮询开关影响。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档周期。Antigravity 到点才运行官方命令（优先 `agy usage --json`，仅在明确旧版不支持时回退 `agy --print /usage --output-format json`），超时 30 秒。ChatGPT 按上次尝试计时，网络失败时保留有效快照并按周期延长重试间隔。Command Code 关闭或没有 Key 时零网络请求。
 
 **手动刷新**：点「手动刷新」时只跳过普通缓存 TTL，立即重取已启用的数据源；401/403 暂停、429 退避和网络失败等待等更严保护仍然生效。为避免误触引发风控，网络类数据源有 10 秒防连点：10 秒内再次手动刷新只显示已有结果、不重复发请求。
 

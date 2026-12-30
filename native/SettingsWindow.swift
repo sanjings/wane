@@ -414,6 +414,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             let root = try ConfigStore.load(from: configPath)
             form.write(into: root)
             try ConfigStore.save(root, to: configPath)
+            let savedCache = (root["display"] as? NSDictionary)?["cacheSeconds"] as? NSDictionary
+            if savedCache?["fetch"] == nil {
+                c.cacheFetch.stringValue = ConfigStore.formatNumber(
+                    NSNumber(value: ConfigStore.defaultCacheFetchSeconds))
+            }
         } catch {
             showAlert(error.localizedDescription)
             return (false, false)
@@ -1028,7 +1033,7 @@ private final class SettingsControls {
         let refreshPresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         refreshPresetPopup.controlSize = .small
         refreshPresetPopup.font = .systemFont(ofSize: 12)
-        refreshPresetPopup.addItems(withTitles: ["自动（推荐）", "节能", "仅手动"])
+        refreshPresetPopup.addItems(withTitles: SettingsFormLayout.refreshPresetTitles)
         switch form.refreshPreset.rawValue {
         case "eco": refreshPresetPopup.selectItem(at: 1)
         case "manual": refreshPresetPopup.selectItem(at: 2)

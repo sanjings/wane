@@ -107,6 +107,7 @@ enum SettingsFormLayout {
     static let updateHelp = "默认只在菜单提示，点一下打开 Release 页面。勾选并保存后，确认过才会安装，配置和缓存会保留。"
     static let saveHelp = "「应用」写入后不关窗口，下一轮刷新生效。「保存并关闭」成功后才关闭。直接关掉不会保存。"
     static let advancedHint = "服务名要和钥匙串条目一致。网络缓存最低 60 秒，一般不用改。"
+    static let refreshPresetTitles = ["自动（推荐）", "节能", "仅手动"]
 
     // 旧 Claude 数据来源切换已下线，仅保留 statusLine
     static let claudeStatusLineEnableTitle = "启用并串接"
