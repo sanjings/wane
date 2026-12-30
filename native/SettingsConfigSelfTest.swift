@@ -99,7 +99,7 @@ extension ConfigStore {
 
         // 主动切换三档：清掉旧的单源/全局自定义秒数，新档位生效
         let presetSwitchURL = root.appendingPathComponent("preset-switch.json")
-        try #"{"refreshPreset":"auto","display":{"cacheSeconds":{"fetch":450,"groups":{"5m":240},"sources":{"agy":180},"extra":7}}}"#.write(
+        try #"{"refreshPreset":"auto","display":{"cacheSeconds":{"fetch":450,"groups":{"5m":240},"sources":{"agy":180},"codex":450,"claude":450,"agy":450,"cursor":450,"deepseek":450,"commandcode":450,"_fetchExplicit":450,"_legacyFetch":450,"extra":7}}}"#.write(
             to: presetSwitchURL, atomically: true, encoding: .utf8)
         let presetSwitchRoot = try load(from: presetSwitchURL.path)
         var presetSwitchForm = Form.read(from: presetSwitchRoot)
@@ -108,13 +108,15 @@ extension ConfigStore {
         try save(presetSwitchRoot, to: presetSwitchURL.path)
         let presetSwitched = try load(from: presetSwitchURL.path)
         let switchedCache = (presetSwitched["display"] as? NSDictionary)?["cacheSeconds"] as? NSDictionary
+        let staleCacheKeys = ["fetch", "groups", "sources", "perSource", "fetchBySource", "effective",
+                              "_fetchExplicit", "_legacyFetch",
+                              "codex", "claude", "agy", "cursor", "deepseek", "commandcode"]
         if (presetSwitched["refreshPreset"] as? String) != "eco"
-            || switchedCache?["fetch"] != nil
-            || switchedCache?["groups"] != nil
-            || switchedCache?["sources"] != nil
+            || staleCacheKeys.contains(where: { switchedCache?[$0] != nil })
             || (switchedCache?["extra"] as? NSNumber)?.intValue != 7 {
-            throw SettingsConfigTestFailure(description: "切换三档后应清掉旧自定义秒数并保留无关字段")
+            throw SettingsConfigTestFailure(description: "切换三档后应清掉旧自定义秒数及扁平单源键并保留无关字段")
         }
+
 
         // 未切换三档的普通保存保留存量自定义秒数
         let presetKeepURL = root.appendingPathComponent("preset-keep.json")

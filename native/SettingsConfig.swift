@@ -244,7 +244,10 @@ enum ConfigStore {
             // 未切换三档的普通保存继续保留存量自定义值。
             if presetChanged {
                 let cache = ConfigStore.child("cacheSeconds", in: display)
-                for key in ["fetch", "groups", "sources", "perSource", "fetchBySource", "effective"] {
+                let keys = ["fetch", "groups", "sources", "perSource", "fetchBySource", "effective",
+                            "_fetchExplicit", "_legacyFetch"]
+                    + SettingsFormLayout.SourceID.allCases.map(\.rawValue)
+                for key in keys {
                     cache.removeObject(forKey: key)
                 }
                 if fetchEdited { cache["fetch"] = clamped }
