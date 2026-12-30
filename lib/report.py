@@ -214,8 +214,13 @@ def refresh_preset(cfg):
 
 
 def preset_base_seconds(preset, key):
-    """全局三档对应的默认周期（秒）；manual 与 auto 共用自动档默认值。"""
+    """全局三档对应的默认周期（秒）；manual 与 auto 共用自动档默认值。
+
+    Claude statusLine 是纯被动源，不进入三档轮询周期。
+    """
     preset = normalize_refresh_preset(preset)
+    if key == "claude":
+        return 300
     if preset == "eco":
         return 1200 if key == "cursor" else 600
     return 600 if key == "cursor" else 300

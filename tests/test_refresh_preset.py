@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """Regression tests for the global refresh preset (refreshPreset)."""
 
+import json
 import os
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -19,8 +19,12 @@ import test_refresh_phase1 as phase1
 class RefreshPresetConfigTest(unittest.TestCase):
     def test_three_tier_period_mapping(self):
         expected = {
-            "auto": {"codex": 300, "cursor": 600},
-            "eco": {"codex": 600, "cursor": 1200},
+            "auto": {"codex": 300, "agy": 300, "deepseek": 300,
+                     "commandcode": 300, "claude": 300, "cursor": 600},
+            "eco": {"codex": 600, "agy": 600, "deepseek": 600,
+                    "commandcode": 600, "claude": 300, "cursor": 1200},
+            "manual": {"codex": 300, "agy": 300, "deepseek": 300,
+                       "commandcode": 300, "claude": 300, "cursor": 600},
         }
         for preset, values in expected.items():
             cfg = report.normalize_config({"refreshPreset": preset})
@@ -42,6 +46,51 @@ class RefreshPresetConfigTest(unittest.TestCase):
         self.assertEqual(report.source_fetch_seconds(cfg, "cursor"), 450)
         self.assertEqual(cfg["refreshPreset"], "eco")
 
+    def test_group_and_per_source_custom_seconds_are_preserved(self):
+        raw = {"display": {"cacheSeconds": {
+            "groups": {"5m": 240, "10m": 720},
+            "sources": {"deepseek": 180},
+        }}}
+        for preset in ("auto", "eco", "manual"):
+            cfg = report.normalize_config(dict(raw, refreshPreset=preset))
+            self.assertEqual(report.source_fetch_seconds(cfg, "agy"), 240, preset)
+            self.assertEqual(report.source_fetch_seconds(cfg, "cursor"), 720, preset)
+            self.assertEqual(report.source_fetch_seconds(cfg, "deepseek"), 180, preset)
+            self.assertEqual(report.source_fetch_seconds(cfg, "claude"), 300, preset)
+
+
+class RefreshPresetEcoCadenceTest(phase1.Phase1Base):
+    def setUp(self):
+        super().setUp()
+        self.raw_cfg["refreshPreset"] = "eco"
+        self.ctx.get_config = lambda: report.normalize_config(self.raw_cfg)
+
+    def test_eco_uses_600_and_1200_second_cadence(self):
+        self.set_now(0)
+        self.refresh()
+        initial = self.snapshot_counts()
+        for offset in (300, 599):
+            self.set_now(offset)
+            self.refresh()
+            self.assertEqual(self.snapshot_counts(), initial, offset)
+        self.set_now(600)
+        self.refresh()
+        delta = self.count_delta(initial, self.snapshot_counts())
+        for key in ("deepseek", "cc_credits", "cc_subs", "agy_usage", "codex"):
+            self.assertEqual(delta[key], 1, key)
+        self.assertEqual(delta["cursor_main"], 0)
+        self.assertEqual(delta["cursor_grok"], 0)
+        at_600 = self.snapshot_counts()
+        self.set_now(900)
+        self.refresh()
+        self.assertEqual(self.snapshot_counts(), at_600)
+        self.set_now(1200)
+        self.refresh()
+        delta_1200 = self.count_delta(at_600, self.snapshot_counts())
+        self.assertEqual(delta_1200["cursor_main"], 1)
+        self.assertEqual(delta_1200["cursor_grok"], 1)
+        self.assertEqual(delta_1200["deepseek"], 1)
+
 
 class RefreshPresetManualTest(phase1.Phase1Base):
     def setUp(self):
@@ -61,6 +110,69 @@ class RefreshPresetManualTest(phase1.Phase1Base):
         self.set_now(301)
         self.refresh(manual=True)
         self.assertGreater(self.snapshot_counts()["deepseek"], before["deepseek"])
+
+    def test_manual_preset_shows_valid_cache_and_manual_click_queries(self):
+        self.set_now(0)
+        self.refresh(manual=True)
+        after_initial = self.snapshot_counts()
+        self.assertGreater(after_initial["deepseek"], 0)
+        cached = report.cached_payload(self.ctx, now=self.now + 10)
+        self.assertEqual(self.snapshot_counts(), after_initial)
+        cached_text = json.dumps(cached, ensure_ascii=False)
+        self.assertIn("88.60", cached_text)
+        self.assertIn("Cursor / Grok Bot", cached_text)
+
+        # Automatic refresh after TTL keeps the valid cache without any network call.
+        self.set_now(300)
+        auto_payload = self.refresh()
+        self.assertEqual(self.snapshot_counts(), after_initial)
+        self.assertIn("88.60", json.dumps(auto_payload, ensure_ascii=False))
+
+        # Manual click refreshes again.
+        self.set_now(301)
+        self.refresh(manual=True)
+        delta = self.count_delta(after_initial, self.snapshot_counts())
+        self.assertEqual(delta["deepseek"], 1)
+        self.assertEqual(delta["cursor_main"], 1)
+        self.assertEqual(delta["codex"], 1)
+
+
+class RefreshPresetProtectionTest(phase1.Phase1Base):
+    def setUp(self):
+        super().setUp()
+        self.raw_cfg = {
+            "cursor": {"enabled": False},
+            "codex": {"enabled": False},
+            "claude": {"enabled": False, "mode": "statusline"},
+            "deepseek": {"enabled": True},
+            "agy": {"enabled": False},
+            "commandcode": {"enabled": False},
+            "refreshPreset": "manual",
+        }
+        self.ctx.get_config = lambda: report.normalize_config(self.raw_cfg)
+
+    def test_manual_preset_keeps_10s_cooldown_and_429_backoff(self):
+        self.set_now(0)
+        self.refresh(manual=True)
+        before = self.snapshot_counts()
+        self.set_now(1)
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts(), before, "10 秒内手动连点不应重复请求")
+        self.http_fail["deepseek"] = report.HttpStatusError(429, "请求受限，稍后自动重试")
+        before = self.snapshot_counts()
+        self.set_now(20)
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
+        backoff = report.load_state()["guardrails"]["deepseek"]["backoff"]
+        self.assertEqual(backoff["until"], self.now + 15 * 60)
+        before = self.snapshot_counts()
+        self.set_now(100)
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts(), before, "429 退避期间手动刷新不可绕过")
+        self.http_fail.pop("deepseek")
+        self.set_now(20 + 15 * 60)
+        self.refresh(manual=True)
+        self.assertEqual(self.snapshot_counts()["deepseek"], before["deepseek"] + 1)
 
 
 class RefreshPresetStatusLineTest(phase1.Phase1Base):
@@ -113,5 +225,12 @@ class RefreshPresetRecoverCodexTest(phase1.Phase1Base):
             self.assertEqual(delta[key], 0, key)
 
 
+def run():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    assert result.wasSuccessful()
+    return 0
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(run())

@@ -105,6 +105,8 @@ def run_all():
     test_codex.run()
     import test_refresh_phase1
     test_refresh_phase1.run()
+    import test_refresh_preset
+    test_refresh_preset.run()
 
     sys.stdout.write("report self-test ok (guardrails-fsm=%d states)\n" % fsm_states)
     return 0

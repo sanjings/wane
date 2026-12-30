@@ -53,6 +53,11 @@ enum ConfigStore {
         return copy
     }
 
+    private static func explicitNumber(_ v: Any?) -> NSNumber? {
+        guard let n = v as? NSNumber, !isBool(n), n.doubleValue.isFinite else { return nil }
+        return n
+    }
+
     static func parseNumber(_ text: String) -> NSNumber? {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
@@ -223,12 +228,27 @@ enum ConfigStore {
             display["showBars"] = showBars
             display["barWidth"] = barWidth
             display["sourceOrder"] = SettingsFormLayout.normalizeSourceOrder(sourceOrder.map(\.rawValue)).map(\.rawValue)
+            let rootPreset = ConfigStore.RefreshPreset.parse(
+                (root["refreshPreset"] as? String) ?? ((root["display"] as? NSDictionary)?["refreshPreset"] as? String))
+            let presetChanged = rootPreset != refreshPreset
             let displayExisted = display["cacheSeconds"] != nil
             let existingCache = display["cacheSeconds"] as? NSDictionary
             let hadFetch = existingCache?["fetch"] != nil
             let clamped = ConfigStore.clampCacheFetch(cacheFetch).value
-            // 不把旧默认 300 写进原本没有显式 fetch 的用户配置；新建或缺省由分组默认接管。
-            if hadFetch || clamped.doubleValue != Double(ConfigStore.defaultCacheFetchSeconds) {
+            let originalFetch = ConfigStore.explicitNumber(existingCache?["fetch"]).map {
+                ConfigStore.clampCacheFetch($0).value.doubleValue
+            }
+            let fetchEdited = originalFetch.map { $0 != clamped.doubleValue }
+                ?? (clamped.doubleValue != Double(ConfigStore.defaultCacheFetchSeconds))
+            // 用户主动切换三档时清掉旧的单源/全局自定义秒数，让新档位生效；
+            // 未切换三档的普通保存继续保留存量自定义值。
+            if presetChanged {
+                let cache = ConfigStore.child("cacheSeconds", in: display)
+                for key in ["fetch", "groups", "sources", "perSource", "fetchBySource", "effective"] {
+                    cache.removeObject(forKey: key)
+                }
+                if fetchEdited { cache["fetch"] = clamped }
+            } else if hadFetch || clamped.doubleValue != Double(ConfigStore.defaultCacheFetchSeconds) {
                 let cache = ConfigStore.child("cacheSeconds", in: display)
                 cache["fetch"] = clamped
             } else if displayExisted, existingCache != nil {

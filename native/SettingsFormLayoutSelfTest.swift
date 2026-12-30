@@ -127,9 +127,16 @@ extension SettingsFormLayout {
         for source in SourceID.allCases where advancedRows.contains(.source(source)) {
             throw SettingsFormLayoutTestFailure(description: "\(source.title) 不应放进高级")
         }
-        for row in [Row.notifications, .autoUpdate, .showBars, .warn, .danger, .lowBalance, .checkUpdate]
+        for row in [Row.refreshPreset, .notifications, .autoUpdate, .showBars, .warn, .danger, .lowBalance, .checkUpdate]
             where !primaryRows.contains(row) || advancedRows.contains(row) {
             throw SettingsFormLayoutTestFailure(description: "常用开关或阈值不在首屏：\(row)")
+        }
+        if let displaySection = sections.first(where: { $0.title == "显示" }),
+           displaySection.rows != [.refreshPreset, .showBars, .barWidth] {
+            throw SettingsFormLayoutTestFailure(description: "「显示」区的刷新频率、进度条开关和格数顺序不对")
+        }
+        if refreshPresetTitles != ["自动（推荐）", "节能", "仅手动"] {
+            throw SettingsFormLayoutTestFailure(description: "刷新频率三档文案不对：\(refreshPresetTitles)")
         }
         for row in [Row.deepseekService, .claudeService, .commandcodeService, .cacheFetch, .configPath]
             where primaryRows.contains(row) || !advancedRows.contains(row) {
@@ -183,8 +190,9 @@ extension SettingsFormLayout {
             || fieldLabel(for: .claudeService) != "Claude 钥匙串服务名"
             || fieldLabel(for: .commandcodeService) != "Command Code 钥匙串服务名"
             || fieldLabel(for: .cacheFetch) != "网络缓存（秒）"
+            || fieldLabel(for: .refreshPreset) != "刷新频率"
             || fieldLabel(for: .configPath) != "配置文件" {
-            throw SettingsFormLayoutTestFailure(description: "高级区字段名称不对")
+            throw SettingsFormLayoutTestFailure(description: "字段名称不对")
         }
     }
 
