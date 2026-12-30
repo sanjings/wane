@@ -42,6 +42,8 @@ private final class ReportWorker {
     private var outFD: Int32 = -1
     private var buffer = Data()
     private var terminated = false
+    private var cleanupStarted = false
+    private var cleanupDone = false
     private var cancelReadFD: Int32 = -1
     private var cancelWriteFD: Int32 = -1
 
@@ -106,39 +108,19 @@ private final class ReportWorker {
         return (performLocked(jsonLine, timeout: timeout), false)
     }
 
-    /// 立即中断正在进行的读写并终止子进程组，不等待 requestLock。
+    /// 通过 self-pipe 唤醒阻塞读，并在 requestLock 路径下同步完成进程组回收。
     func shutdown() {
         stateLock.lock()
         terminated = true
-        let pid = processID
-        processID = 0
-        let inDescriptor = inFD
-        inFD = -1
-        let outDescriptor = outFD
-        outFD = -1
         let wfd = cancelWriteFD
         stateLock.unlock()
         if wfd >= 0 {
             var byte: UInt8 = 1
             _ = Darwin.write(wfd, &byte, 1)
         }
-        if inDescriptor >= 0 { Darwin.close(inDescriptor) }
-        if outDescriptor >= 0 { Darwin.close(outDescriptor) }
-        if pid > 0 {
-            DispatchQueue.global(qos: .utility).async {
-                Darwin.kill(-pid, SIGTERM)
-                let deadline = Date().addingTimeInterval(0.2)
-                while Date() < deadline {
-                    var status: Int32 = 0
-                    let r = waitpid(pid, &status, WNOHANG)
-                    if r == pid || r < 0 { return }
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
-                Darwin.kill(-pid, SIGKILL)
-                var status: Int32 = 0
-                _ = waitpid(pid, &status, 0)
-            }
-        }
+        requestLock.lock()
+        stopIOLocked()
+        requestLock.unlock()
     }
 
     var isTerminated: Bool {
@@ -182,11 +164,21 @@ private final class ReportWorker {
 
     private func ensureRunningLocked() -> Bool {
         stateLock.lock()
-        let running = (processID > 0 && Darwin.kill(processID, 0) == 0) && !terminated
+        let running = (processID > 0 && !terminated)
         stateLock.unlock()
-        if running && inFD >= 0 && outFD >= 0 { return true }
-
-        stopIOLocked()
+        if running && inFD >= 0 && outFD >= 0 {
+            // 非阻塞回收检测：避免僵尸进程被 kill(pid,0) 误判为存活。
+            var status: Int32 = 0
+            let r = waitpid(processID, &status, WNOHANG)
+            if r == 0 {
+                return true
+            }
+            // 已退出或已回收：走清理后重建。
+            stopIOLocked()
+        }
+        if inFD >= 0 || outFD >= 0 || processID > 0 {
+            stopIOLocked()
+        }
         guard !isTerminated else { return false }
 
         guard let inPipe = makePipe(), let outPipe = makePipe() else { return false }
@@ -244,6 +236,8 @@ private final class ReportWorker {
         processID = pid
         inFD = inPipe.write
         outFD = outPipe.read
+        cleanupStarted = false
+        cleanupDone = false
         stateLock.unlock()
 
         buffer.removeAll(keepingCapacity: true)
@@ -322,6 +316,15 @@ private final class ReportWorker {
 
     private func stopIOLocked() {
         stateLock.lock()
+        if cleanupDone {
+            stateLock.unlock()
+            return
+        }
+        if cleanupStarted {
+            stateLock.unlock()
+            return
+        }
+        cleanupStarted = true
         let inDescriptor = inFD
         inFD = -1
         let outDescriptor = outFD
@@ -329,24 +332,17 @@ private final class ReportWorker {
         let pid = processID
         processID = 0
         stateLock.unlock()
+
         if inDescriptor >= 0 { Darwin.close(inDescriptor) }
         if outDescriptor >= 0 { Darwin.close(outDescriptor) }
         buffer.removeAll(keepingCapacity: false)
         if pid > 0 {
-            DispatchQueue.global(qos: .utility).async {
-                Darwin.kill(-pid, SIGTERM)
-                let deadline = Date().addingTimeInterval(0.2)
-                while Date() < deadline {
-                    var status: Int32 = 0
-                    let r = waitpid(pid, &status, WNOHANG)
-                    if r == pid || r < 0 { return }
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
-                Darwin.kill(-pid, SIGKILL)
-                var status: Int32 = 0
-                _ = waitpid(pid, &status, 0)
-            }
+            ProcessRunner.terminateGroupWithGrace(pid, grace: 0.1)
         }
+
+        stateLock.lock()
+        cleanupDone = true
+        stateLock.unlock()
     }
 }
 
@@ -1650,6 +1646,10 @@ extension QuotaBarApp {
 #endif
 
 #if WORKER_SELFTEST
+struct WorkerSelfTestFailure: Error { let message: String }
+func require(_ condition: Bool, _ message: String = "") throws {
+    if !condition { throw WorkerSelfTestFailure(message: message) }
+}
 fileprivate extension QuotaBarApp {
     static func selfTestDecodePayload(_ json: String) -> Payload? {
         guard let data = json.data(using: .utf8) else { return nil }
@@ -1702,7 +1702,7 @@ fileprivate extension QuotaBarApp {
         for (verifyScript, verifyPidFile) in extraVerify {
             guard let handle = ProcessRunner.launch(executable: verifyScript, arguments: [verifyPidFile]),
                   let session = try? VerificationSession(), session.register(handle) else {
-                preconditionFailure("exit cleanup verify fixture failed to launch")
+                fputs("exit cleanup verify fixture failed to launch\n", stderr); exit(1)
             }
             verifySessions.append(session)
         }
@@ -1749,19 +1749,10 @@ if ProcessInfo.processInfo.environment["WANE_EXIT_CLEANUP_HOST"] == "1" {
     hostApp.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
     exit(0)
 }
-enum WorkerSelfTestCleanup {
-    static var dir: String?
-}
-func workerSelfTestAtExitCleanup() {
-    if let dir = WorkerSelfTestCleanup.dir { try? FileManager.default.removeItem(atPath: dir) }
-}
 do {
     let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
     let dir = URL(fileURLWithPath: base).appendingPathComponent("wane-worker-test-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    // 崩溃/异常退出时也尽力清理临时目录。
-    WorkerSelfTestCleanup.dir = dir.path
-    atexit(workerSelfTestAtExitCleanup)
     defer { try? FileManager.default.removeItem(at: dir) }
 
     func writeScript(_ name: String, _ body: String) throws -> String {
@@ -1773,28 +1764,28 @@ do {
 
     var gate = SessionGate()
     gate.observe(nil)
-    precondition(!gate.allowed)
+    try require(!gate.allowed)
     // Independent fixture from CGSession.h, not the SDK symbol's spelling.
     let unlocked = ["kCGSSessionOnConsoleKey": true]
     gate.observe(unlocked)
-    precondition(gate.allowed)
+    try require(gate.allowed)
     gate.observe(["kCGSSessionOnConsoleKey": false])
-    precondition(!gate.allowed)
+    try require(!gate.allowed)
     gate.observe(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true])
-    precondition(!gate.allowed)
+    try require(!gate.allowed)
     gate.asleep = true
     gate.asleep = false
-    precondition(!gate.allowed)
+    try require(!gate.allowed)
     gate.observe(unlocked)
-    precondition(gate.allowed)
+    try require(gate.allowed)
     gate.asleep = true
-    precondition(!gate.allowed)
+    try require(!gate.allowed)
     gate.asleep = false
     gate.online = false
-    precondition(!gate.allowed)
+    try require(!gate.allowed)
     gate.online = true
-    precondition(gate.allowed)
-    precondition(MenuDetailLayout.meterOrigin(percentRight: nil) + MenuDetailLayout.defaultMeterPoints
+    try require(gate.allowed)
+    try require(MenuDetailLayout.meterOrigin(percentRight: nil) + MenuDetailLayout.defaultMeterPoints
         + MenuRowMetrics.leadingInset + MenuRowMetrics.trailingInset == 340)
 
     let eofLog = dir.appendingPathComponent("eof-calls.log").path
@@ -1807,11 +1798,11 @@ do {
     let eofWorker = ReportWorker(scriptPath: eofScript)
     let request = Data(#"{"cmd":"refresh","codexPermit":"test","recoverCodex":true}"#.utf8)
     let eofResponse = eofWorker.request(request, timeout: 3)
-    precondition(eofResponse == nil, "EOF must not resend")
-    precondition(eofWorker.didSendLastRequest, "EOF request should be marked sent")
+    try require(eofResponse == nil, "EOF must not resend")
+    try require(eofWorker.didSendLastRequest, "EOF request should be marked sent")
     let eofCalls = ((try? String(contentsOfFile: eofLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").count
-    precondition(eofCalls == 1, "EOF resent request: \(eofCalls)")
+    try require(eofCalls == 1, "EOF resent request: \(eofCalls)")
     eofWorker.shutdown()
 
     // 1. 31s 慢请求期间 shutdown() 必须 <1s 打断阻塞读；同时 tryRequest 非阻塞立即返回 nil。
@@ -1830,28 +1821,28 @@ do {
     let tryStart = Date()
     let tryRes = w1.tryRequest(Data("{\"cmd\":\"ping\"}".utf8), timeout: 5)
     let tryElapsed = Date().timeIntervalSince(tryStart)
-    precondition(tryRes == nil && tryElapsed < 0.1, "tryRequest blocked: \(tryElapsed)s")
+    try require(tryRes == nil && tryElapsed < 0.1, "tryRequest blocked: \(tryElapsed)s")
 
     let shutStart = Date()
     w1.shutdown()
     let shutElapsed = Date().timeIntervalSince(shutStart)
     _ = sem.wait(timeout: .now() + 3)
-    precondition(shutElapsed < 0.2, "shutdown blocked: \(shutElapsed)s")
-    precondition(reqResult == nil && reqElapsed < 1.5, "slow request not interrupted: \(reqElapsed)s")
+    try require(shutElapsed < 0.2, "shutdown blocked: \(shutElapsed)s")
+    try require(reqResult == nil && reqElapsed < 1.5, "slow request not interrupted: \(reqElapsed)s")
 
     // 2. 读超时必须在指定 timeout 附近返回 nil（不无限阻塞）。
     let w2 = ReportWorker(scriptPath: slow)
     let t2 = Date()
     let r2 = w2.request(Data("{\"cmd\":\"ping\"}".utf8), timeout: 0.35)
     let e2 = Date().timeIntervalSince(t2)
-    precondition(r2 == nil && w2.didTimeOut && e2 >= 0.3 && e2 < 1.5, "timeout broken: \(e2)s")
+    try require(r2 == nil && w2.didTimeOut && e2 >= 0.3 && e2 < 1.5, "timeout broken: \(e2)s")
     w2.shutdown()
 
     // 3. 异常断管（SIGPIPE）不得杀掉宿主进程，且可优雅返回 nil。
     let crash = try writeScript("crash.sh", "#!/bin/sh\nexit 1\n")
     let w3 = ReportWorker(scriptPath: crash)
     let r3 = w3.request(Data(repeating: 0x41, count: 1024), timeout: 2)
-    precondition(r3 == nil, "crashing worker should return nil without SIGPIPE death")
+    try require(r3 == nil, "crashing worker should return nil without SIGPIPE death")
     w3.shutdown()
 
     func waitUntilGone(_ pid: Int32, timeout: TimeInterval) -> Bool {
@@ -1874,16 +1865,16 @@ do {
 
     // 4. PendingRefreshState 忙时合并多次请求但保留手动意图，并且只补一次。
     var pending = PendingRefreshState()
-    if pending.take() != nil { preconditionFailure("empty pending state should return nil") }
+    if pending.take() != nil { throw WorkerSelfTestFailure(message: "empty pending state should return nil") }
     pending.request(manual: false, recover: false)
     pending.request(manual: true, recover: false)
     pending.request(manual: true, recover: true)
     if let next = pending.take() {
-        precondition(next.manual && next.recover, "pending manual/recover intent lost")
+        try require(next.manual && next.recover, "pending manual/recover intent lost")
     } else {
-        preconditionFailure("pending refresh missing")
+        throw WorkerSelfTestFailure(message: "pending refresh missing")
     }
-    if pending.take() != nil { preconditionFailure("pending refresh must be consumed once") }
+    if pending.take() != nil { throw WorkerSelfTestFailure(message: "pending refresh must be consumed once") }
 
     // 5. 坏包后只读缓存，不重发 refresh 帧。
     let malformedLog = dir.appendingPathComponent("malformed.log").path
@@ -1907,13 +1898,13 @@ do {
     let malformedRunner = RefreshRunner(worker: malformedWorker, scriptPath: malformedSingle,
                                         requestTimeout: 3, cacheTimeout: 2)
     let malformedResult = malformedRunner.run(manual: false, path: "", recover: false)
-    precondition(malformedResult?.columns.first?.label == "WorkerCached",
+    try require(malformedResult?.columns.first?.label == "WorkerCached",
                  "bad packet should fall back to cached worker payload")
     let malformedLines = ((try? String(contentsOfFile: malformedLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").map(String.init)
-    precondition(malformedLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
+    try require(malformedLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
                  "refresh frame resent after bad packet: \(malformedLines)")
-    precondition(malformedLines.filter { $0.contains("\"cmd\":\"cached\"") }.count == 1,
+    try require(malformedLines.filter { $0.contains("\"cmd\":\"cached\"") }.count == 1,
                  "cached frame missing: \(malformedLines)")
     malformedWorker.shutdown()
 
@@ -1938,15 +1929,15 @@ do {
     let eofRunner = RefreshRunner(worker: eofRunWorker, scriptPath: eofSingleScript,
                                   requestTimeout: 3, cacheTimeout: 2)
     let eofRunResult = eofRunner.run(manual: false, path: "", recover: false)
-    precondition(eofRunResult?.columns.first?.label == "SingleCached",
+    try require(eofRunResult?.columns.first?.label == "SingleCached",
                  "EOF runner should return cached payload only")
     let eofRunnerLines = ((try? String(contentsOfFile: eofRunnerLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").map(String.init)
-    precondition(eofRunnerLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
+    try require(eofRunnerLines.filter { $0.contains("\"cmd\":\"refresh\"") }.count == 1,
                  "EOF resend refresh: \(eofRunnerLines)")
     let eofSingleArgs = ((try? String(contentsOfFile: eofSingleLog, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    precondition(eofSingleArgs.contains("--cached") && !eofSingleArgs.contains("--manual"),
+    try require(eofSingleArgs.contains("--cached") && !eofSingleArgs.contains("--manual"),
                  "EOF fallback did not request cache-only: \(eofSingleArgs)")
     eofRunWorker.shutdown()
 
@@ -1970,17 +1961,17 @@ do {
     let hangRunner = RefreshRunner(worker: hangWorker, scriptPath: hangSingle,
                                    requestTimeout: 0.8, cacheTimeout: 2)
     let hangResult = hangRunner.run(manual: false, path: "", recover: false)
-    precondition(hangResult?.columns.first?.label == "CachedAfterTimeout")
-    precondition(FileManager.default.fileExists(atPath: hangFast))
+    try require(hangResult?.columns.first?.label == "CachedAfterTimeout")
+    try require(FileManager.default.fileExists(atPath: hangFast))
     let hangLines = ((try? String(contentsOfFile: hangLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").count
-    precondition(hangLines == 1, "slow-source timeout resent refresh: \(hangLines)")
-    precondition(hangRunner.isIdle)
+    try require(hangLines == 1, "slow-source timeout resent refresh: \(hangLines)")
+    try require(hangRunner.isIdle)
     if let pidText = try? String(contentsOfFile: hangPid, encoding: .utf8),
        let pid = Int32(pidText.trimmingCharacters(in: .whitespacesAndNewlines)) {
-        precondition(waitUntilGone(pid, timeout: 2), "hung worker pid \(pid) survived cleanup")
+        try require(waitUntilGone(pid, timeout: 2), "hung worker pid \(pid) survived cleanup")
     } else {
-        preconditionFailure("hung worker pid file missing")
+        throw WorkerSelfTestFailure(message: "hung worker pid file missing")
     }
     hangWorker.shutdown()
 
@@ -1997,23 +1988,23 @@ do {
     let fallbackRunner = RefreshRunner(worker: missingWorker, scriptPath: fallbackScript,
                                        requestTimeout: 1, cacheTimeout: 1)
     let fallbackPermit = dir.appendingPathComponent("fallback.permit").path
-    precondition(FileManager.default.createFile(atPath: fallbackPermit, contents: nil))
+    try require(FileManager.default.createFile(atPath: fallbackPermit, contents: nil))
     let fallbackResult = fallbackRunner.run(manual: true, path: fallbackPermit, recover: false)
-    precondition(fallbackResult?.columns.first?.label == "FallbackSingle")
-    precondition(fallbackRunner.isIdle, "fallback left active process state")
+    try require(fallbackResult?.columns.first?.label == "FallbackSingle")
+    try require(fallbackRunner.isIdle, "fallback left active process state")
     let fallbackArgs = ((try? String(contentsOfFile: fallbackLog, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    precondition(fallbackArgs.contains("--json") && fallbackArgs.contains("--manual")
+    try require(fallbackArgs.contains("--json") && fallbackArgs.contains("--manual")
                  && fallbackArgs.contains("--permit") && fallbackArgs.contains(fallbackPermit),
                  "single-shot fallback args wrong: \(fallbackArgs)")
     let missingPermitResult = fallbackRunner.run(manual: false, path: dir.appendingPathComponent("missing.permit").path, recover: false)
-    precondition(missingPermitResult == nil, "single-shot must recheck permit before spawning")
+    try require(missingPermitResult == nil, "single-shot must recheck permit before spawning")
     let fallbackArgsAfter = ((try? String(contentsOfFile: fallbackLog, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    precondition(fallbackArgsAfter == fallbackArgs, "missing permit still spawned single-shot")
+    try require(fallbackArgsAfter == fallbackArgs, "missing permit still spawned single-shot")
     if let pidText = try? String(contentsOfFile: fallbackPid, encoding: .utf8),
        let pid = Int32(pidText.trimmingCharacters(in: .whitespacesAndNewlines)) {
-        precondition(waitUntilGone(pid, timeout: 1), "single-shot process \(pid) not cleaned up")
+        try require(waitUntilGone(pid, timeout: 1), "single-shot process \(pid) not cleaned up")
     }
     missingWorker.shutdown()
 
@@ -2033,15 +2024,15 @@ do {
         stopResult = stopRunner.run(manual: false, path: "", recover: false)
         stopSem.signal()
     }
-    precondition(waitForFile(stopPid, timeout: 2), "single-shot did not start")
+    try require(waitForFile(stopPid, timeout: 2), "single-shot did not start")
     let stopPidValue = Int32(((try? String(contentsOfFile: stopPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     stopRunner.terminate()
     _ = stopSem.wait(timeout: .now() + 3)
-    precondition(stopResult == nil, "terminated single-shot should return nil")
-    precondition(stopRunner.isIdle, "terminated runner kept active process state")
+    try require(stopResult == nil, "terminated single-shot should return nil")
+    try require(stopRunner.isIdle, "terminated runner kept active process state")
     if stopPidValue > 0 {
-        precondition(waitUntilGone(stopPidValue, timeout: 2), "single-shot pid \(stopPidValue) survived terminate")
+        try require(waitUntilGone(stopPidValue, timeout: 2), "single-shot pid \(stopPidValue) survived terminate")
     }
     stopWorker.shutdown()
 
@@ -2082,14 +2073,14 @@ do {
         busySkipResult = result
         busySkipDone.signal()
     }
-    precondition(Date().timeIntervalSince(busySkipStart) < 0.1, "busy-skip cache load blocked caller")
-    precondition(busySkipDone.wait(timeout: .now() + 2) == .success, "busy-skip completion timed out")
+    try require(Date().timeIntervalSince(busySkipStart) < 0.1, "busy-skip cache load blocked caller")
+    try require(busySkipDone.wait(timeout: .now() + 2) == .success, "busy-skip completion timed out")
     if case .busy = busySkipResult {
         // expected
     } else {
-        preconditionFailure("busy worker with existing payload should return .busy, got \(busySkipResult)")
+        throw WorkerSelfTestFailure(message: "busy worker with existing payload should return .busy, got \(busySkipResult)")
     }
-    precondition(!FileManager.default.fileExists(atPath: cacheSingleLog),
+    try require(!FileManager.default.fileExists(atPath: cacheSingleLog),
                  "busy worker with existing payload must not spawn single-shot --cached")
     let busyMenuApp = QuotaBarApp()
     busyMenuApp.selfTestSetup()
@@ -2097,9 +2088,9 @@ do {
         #"{"stale":false,"columns":[{"label":"ChatGPT","value":"10%/22%"},{"label":"Antigravity","value":"15%/35%"}],"menu":[{"kind":"item","title":"ChatGPT 10%/22%"}],"alerts":[],"notificationsEnabled":false}"#)!
     let busyOpenMenu = busyMenuApp.selfTestOpenMenu(with: existingPayload)
     busyMenuApp.selfTestApplyCachedResult(busySkipResult)
-    precondition(busyMenuApp.selfTestPayloadValue?.columns.first?.value == "10%/22%",
+    try require(busyMenuApp.selfTestPayloadValue?.columns.first?.value == "10%/22%",
                  "busy result overwrote existing payload")
-    precondition(QuotaBarApp.selfTestMenuTexts(busyOpenMenu).contains("ChatGPT 10%/22%"),
+    try require(QuotaBarApp.selfTestMenuTexts(busyOpenMenu).contains("ChatGPT 10%/22%"),
                  "busy result overwrote existing open menu")
     busyMenuApp.selfTestShutdown()
 
@@ -2114,17 +2105,17 @@ do {
         cacheDone.signal()
     }
     let callElapsed = Date().timeIntervalSince(loadStart)
-    precondition(callElapsed < 0.1, "cache load blocked caller: \(callElapsed)s")
+    try require(callElapsed < 0.1, "cache load blocked caller: \(callElapsed)s")
     let waited = cacheDone.wait(timeout: .now() + 2)
     let cacheElapsed = Date().timeIntervalSince(loadStart)
-    precondition(waited == .success, "cache completion timed out")
+    try require(waited == .success, "cache completion timed out")
     if case .loaded(let cachePayload) = cacheResult {
-        precondition(cachePayload.columns.first?.label == "SingleCached",
+        try require(cachePayload.columns.first?.label == "SingleCached",
                      "busy worker menu cache without payload should fall back to cache-only single-shot")
     } else {
-        preconditionFailure("expected .loaded(SingleCached) when payload is absent")
+        throw WorkerSelfTestFailure(message: "expected .loaded(SingleCached) when payload is absent")
     }
-    precondition(cacheElapsed < 0.8, "busy menu cache waited for slow worker: \(cacheElapsed)s")
+    try require(cacheElapsed < 0.8, "busy menu cache waited for slow worker: \(cacheElapsed)s")
     cacheWorker.shutdown()
     _ = busyDone.wait(timeout: .now() + 3)
 
@@ -2133,15 +2124,15 @@ do {
     let deadFallback = cachedPayloadForMenuBackground(worker: deadMenuWorker, scriptPath: cacheScript,
                                                       allowSingleShotWhenBusy: false)
     if case .loaded(let deadPayload) = deadFallback {
-        precondition(deadPayload.columns.first?.label == "SingleCached",
+        try require(deadPayload.columns.first?.label == "SingleCached",
                      "unavailable worker should fall back to single-shot --cached")
     } else {
-        preconditionFailure("expected .loaded(SingleCached) when worker is unavailable")
+        throw WorkerSelfTestFailure(message: "expected .loaded(SingleCached) when worker is unavailable")
     }
     deadMenuWorker.shutdown()
 
     // 11. Swift 外层超时先触发：回收整个进程组（含忽略 SIGTERM 的子孙进程）。
-    precondition(refreshVerifyBudget >= 5 + 30 + 5, "verify outer budget must cover agy probe+usage")
+    try require(refreshVerifyBudget >= 5 + 30 + 5, "verify outer budget must cover agy probe+usage")
     let groupChildPid = dir.appendingPathComponent("group-child.pid").path
     let groupScript = try writeScript("group-parent.sh", """
     #!/bin/sh
@@ -2151,13 +2142,13 @@ do {
     let outerStart = Date()
     let outerResult = ProcessRunner.run(executable: groupScript, arguments: [], timeout: 0.8)
     let outerElapsed = Date().timeIntervalSince(outerStart)
-    precondition(outerResult == nil, "outer timeout should return nil")
-    precondition(outerElapsed < 2.5, "outer timeout took too long: \(outerElapsed)s")
-    precondition(waitForFile(groupChildPid, timeout: 1), "descendant pid file missing")
+    try require(outerResult == nil, "outer timeout should return nil")
+    try require(outerElapsed < 2.5, "outer timeout took too long: \(outerElapsed)s")
+    try require(waitForFile(groupChildPid, timeout: 1), "descendant pid file missing")
     let groupChildValue = Int32(((try? String(contentsOfFile: groupChildPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-    precondition(groupChildValue > 0)
-    precondition(waitUntilGone(groupChildValue, timeout: 2),
+    try require(groupChildValue > 0)
+    try require(waitUntilGone(groupChildValue, timeout: 2),
                  "descendant pid \(groupChildValue) survived outer timeout")
 
     // 12. 父进程先退出时，同组子孙进程也会被清理。
@@ -2170,12 +2161,12 @@ do {
     exit 0
     """)
     let exitRun = ProcessRunner.run(executable: exitGroupScript, arguments: [], timeout: 5)
-    precondition(exitRun?.status == 0, "parent exit should preserve status")
-    precondition(String(data: exitRun?.data ?? Data(), encoding: .utf8)?.contains("parent-done") == true)
+    try require(exitRun?.status == 0, "parent exit should preserve status")
+    try require(String(data: exitRun?.data ?? Data(), encoding: .utf8)?.contains("parent-done") == true)
     let exitChildValue = Int32(((try? String(contentsOfFile: exitChildPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-    precondition(exitChildValue > 0)
-    precondition(waitUntilGone(exitChildValue, timeout: 2),
+    try require(exitChildValue > 0)
+    try require(waitUntilGone(exitChildValue, timeout: 2),
                  "descendant pid \(exitChildValue) survived parent exit")
 
     // 13. 验证取消（外部撤销许可）回收整个进程组，并丢弃迟到结果。
@@ -2186,28 +2177,28 @@ do {
     /bin/sleep 30
     """)
     let session = try VerificationSession()
-    precondition(FileManager.default.fileExists(atPath: session.permitURL.path))
+    try require(FileManager.default.fileExists(atPath: session.permitURL.path))
     guard let verifyHandle = ProcessRunner.launch(executable: verifyScript, arguments: []) else {
-        preconditionFailure("verification handle launch failed")
+        throw WorkerSelfTestFailure(message: "verification handle launch failed")
     }
-    precondition(session.register(verifyHandle), "verification session rejected fresh handle")
+    try require(session.register(verifyHandle), "verification session rejected fresh handle")
     let verifySem = DispatchSemaphore(value: 0)
     var verifyOutput: ProcessRunner.Output? = nil
     DispatchQueue.global().async {
         verifyOutput = verifyHandle.wait(timeout: refreshVerifyBudget, cancelled: { session.isCancelled })
         verifySem.signal()
     }
-    precondition(waitForFile(verifyChildPid, timeout: 2), "verification child did not start")
+    try require(waitForFile(verifyChildPid, timeout: 2), "verification child did not start")
     let verifyChildValue = Int32(((try? String(contentsOfFile: verifyChildPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     session.cancel()
     let verifyWasCancelled = session.finish()
     _ = verifySem.wait(timeout: .now() + 3)
-    precondition(verifyWasCancelled, "verification session did not mark cancellation")
-    precondition(verifyOutput == nil, "cancelled verification kept late output")
-    precondition(!FileManager.default.fileExists(atPath: session.permitURL.path),
+    try require(verifyWasCancelled, "verification session did not mark cancellation")
+    try require(verifyOutput == nil, "cancelled verification kept late output")
+    try require(!FileManager.default.fileExists(atPath: session.permitURL.path),
                  "cancelled verification kept permit file")
-    precondition(waitUntilGone(verifyChildValue, timeout: 2),
+    try require(waitUntilGone(verifyChildValue, timeout: 2),
                  "verification descendant pid \(verifyChildValue) survived cancel")
 
     // 13b. Swift Handle → Python 信号处理 + 线程池 → 独立进程组忽略 TERM 替身：
@@ -2266,7 +2257,7 @@ do {
             time.sleep(0.1)
     """#)
     guard let pyHandle = ProcessRunner.launch(executable: "/usr/bin/python3", arguments: [pyGroupScript, pyChildPid]) else {
-        preconditionFailure("python cancel fixture failed to launch")
+        throw WorkerSelfTestFailure(message: "python cancel fixture failed to launch")
     }
     let pyWaitSem = DispatchSemaphore(value: 0)
     var pyWaitOutput: ProcessRunner.Output? = nil
@@ -2274,20 +2265,20 @@ do {
         pyWaitOutput = pyHandle.wait(timeout: 10)
         pyWaitSem.signal()
     }
-    precondition(waitForFile(pyChildPid, timeout: 3), "python cancel fixture child did not start")
+    try require(waitForFile(pyChildPid, timeout: 3), "python cancel fixture child did not start")
     let pyChildValue = Int32(((try? String(contentsOfFile: pyChildPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-    precondition(pyChildValue > 0, "python cancel fixture pid missing")
+    try require(pyChildValue > 0, "python cancel fixture pid missing")
     let pyCancelStart = Date()
     pyHandle.cancel()
     let pyCancelElapsed = Date().timeIntervalSince(pyCancelStart)
-    precondition(pyCancelElapsed < 0.1, "normal cancel must stay async: \(pyCancelElapsed)s")
-    precondition(pyWaitSem.wait(timeout: .now() + 3) == .success, "cancelled python wait did not return")
-    precondition(pyWaitOutput == nil, "cancelled python wait kept output")
+    try require(pyCancelElapsed < 0.1, "normal cancel must stay async: \(pyCancelElapsed)s")
+    try require(pyWaitSem.wait(timeout: .now() + 3) == .success, "cancelled python wait did not return")
+    try require(pyWaitOutput == nil, "cancelled python wait kept output")
     Thread.sleep(forTimeInterval: 0.4)
     let pyChildAlive = !(kill(pyChildValue, 0) != 0 && errno == ESRCH)
     if pyChildAlive { _ = Darwin.kill(pyChildValue, SIGKILL) }
-    precondition(!pyChildAlive, "python descendant pid \(pyChildValue) survived cancel wait + 400ms")
+    try require(!pyChildAlive, "python descendant pid \(pyChildValue) survived cancel wait + 400ms")
 
     // 13c. 验证会话已撤销时注册失败仍执行 cancel+wait 回收整个进程组。
     let rejectPid = dir.appendingPathComponent("verify-reject.pid").path
@@ -2298,15 +2289,15 @@ do {
     """)
     let rejectSession = try VerificationSession()
     guard let rejectHandle = ProcessRunner.launch(executable: rejectScript, arguments: []) else {
-        preconditionFailure("reject fixture failed to launch")
+        throw WorkerSelfTestFailure(message: "reject fixture failed to launch")
     }
-    precondition(waitForFile(rejectPid, timeout: 2), "reject fixture did not start")
+    try require(waitForFile(rejectPid, timeout: 2), "reject fixture did not start")
     let rejectPidValue = Int32(((try? String(contentsOfFile: rejectPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-    precondition(rejectPidValue > 0, "reject fixture pid missing")
+    try require(rejectPidValue > 0, "reject fixture pid missing")
     rejectSession.cancel()
-    precondition(!rejectSession.adopt(rejectHandle), "cancelled verification session adopted handle")
-    precondition(waitUntilGone(rejectPidValue, timeout: 2),
+    try require(!rejectSession.adopt(rejectHandle), "cancelled verification session adopted handle")
+    try require(waitUntilGone(rejectPidValue, timeout: 2),
                  "rejected verification handle pid \(rejectPidValue) survived cancel+wait")
 
     // 13d. 故意超预算：清理在后台异步进行，cancelAndWait 只按单调截止时间有界返回。
@@ -2318,20 +2309,20 @@ do {
     while :; do /bin/sleep 1; done
     """)
     guard let overBudgetHandle = ProcessRunner.launch(executable: overBudgetScript, arguments: []) else {
-        preconditionFailure("over-budget fixture failed to launch")
+        throw WorkerSelfTestFailure(message: "over-budget fixture failed to launch")
     }
-    precondition(waitForFile(overBudgetPid, timeout: 2), "over-budget fixture did not start")
+    try require(waitForFile(overBudgetPid, timeout: 2), "over-budget fixture did not start")
     let overBudgetPidValue = Int32(((try? String(contentsOfFile: overBudgetPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-    precondition(overBudgetPidValue > 0, "over-budget fixture pid missing")
+    try require(overBudgetPidValue > 0, "over-budget fixture pid missing")
     let overBudgetStart = Date()
     let overBudgetDone = overBudgetHandle.cancelAndWait(timeout: 0.1)
     let overBudgetElapsed = Date().timeIntervalSince(overBudgetStart)
-    precondition(!overBudgetDone, "over-budget cleanup unexpectedly completed within 0.1s")
-    precondition(overBudgetElapsed < 0.3,
+    try require(!overBudgetDone, "over-budget cleanup unexpectedly completed within 0.1s")
+    try require(overBudgetElapsed < 0.3,
                  "cancelAndWait blocked caller past budget: \(overBudgetElapsed)s")
-    precondition(overBudgetHandle.waitForCleanup(timeout: 3), "over-budget cleanup did not finish")
-    precondition(waitUntilGone(overBudgetPidValue, timeout: 2),
+    try require(overBudgetHandle.waitForCleanup(timeout: 3), "over-budget cleanup did not finish")
+    try require(waitUntilGone(overBudgetPidValue, timeout: 2),
                  "over-budget pid \(overBudgetPidValue) survived async cleanup")
     print(String(format: "exit-cleanup over-budget timeout=0.100s elapsed=%.3fs done_within_budget=NO final_gone=YES",
                  overBudgetElapsed))
@@ -2348,12 +2339,12 @@ do {
     for idx in 0..<3 {
         let multiPidPath = dir.appendingPathComponent("multi-\(idx).pid").path
         guard let multiHandle = ProcessRunner.launch(executable: multiScript, arguments: [multiPidPath]) else {
-            preconditionFailure("multi-handle fixture failed to launch")
+            throw WorkerSelfTestFailure(message: "multi-handle fixture failed to launch")
         }
-        precondition(waitForFile(multiPidPath, timeout: 2), "multi-handle fixture did not start")
+        try require(waitForFile(multiPidPath, timeout: 2), "multi-handle fixture did not start")
         let multiPid = Int32(((try? String(contentsOfFile: multiPidPath, encoding: .utf8)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        precondition(multiPid > 0, "multi-handle fixture pid missing")
+        try require(multiPid > 0, "multi-handle fixture pid missing")
         multiHandles.append(multiHandle)
         multiPids.append(multiPid)
     }
@@ -2362,14 +2353,14 @@ do {
     let multiStart = Date()
     let multiAllDone = ProcessRunner.waitForCleanup(of: multiHandles, until: sharedDeadline)
     let multiElapsed = Date().timeIntervalSince(multiStart)
-    precondition(!multiAllDone, "multi-handle cleanup unexpectedly completed within 0.2s")
-    precondition(multiElapsed < 0.45,
+    try require(!multiAllDone, "multi-handle cleanup unexpectedly completed within 0.2s")
+    try require(multiElapsed < 0.45,
                  "multi-handle wait repeated per-handle budget: \(multiElapsed)s for \(multiHandles.count) handles")
     for handle in multiHandles {
-        precondition(handle.waitForCleanup(timeout: 3), "multi-handle async cleanup did not finish")
+        try require(handle.waitForCleanup(timeout: 3), "multi-handle async cleanup did not finish")
     }
     for multiPid in multiPids {
-        precondition(waitUntilGone(multiPid, timeout: 2),
+        try require(waitUntilGone(multiPid, timeout: 2),
                      "multi-handle pid \(multiPid) survived async cleanup")
     }
     print(String(format: "exit-cleanup multi-handle count=%d budget=0.200s elapsed=%.3fs shared_bounded=YES all_gone=YES",
@@ -2393,22 +2384,22 @@ do {
         runnerGroupResult = runnerGroup.run(manual: false, path: "", recover: false)
         runnerSem.signal()
     }
-    precondition(waitForFile(runnerParentPid, timeout: 2), "runner group parent did not start")
-    precondition(waitForFile(runnerChildPid, timeout: 2), "runner group child did not start")
+    try require(waitForFile(runnerParentPid, timeout: 2), "runner group parent did not start")
+    try require(waitForFile(runnerChildPid, timeout: 2), "runner group child did not start")
     let runnerParentValue = Int32(((try? String(contentsOfFile: runnerParentPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     let runnerChildValue = Int32(((try? String(contentsOfFile: runnerChildPid, encoding: .utf8)) ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
     runnerGroup.terminate()
     _ = runnerSem.wait(timeout: .now() + 3)
-    precondition(runnerGroupResult == nil, "cancelled single-shot should return nil")
-    precondition(runnerGroup.isIdle, "cancelled single-shot kept active state")
+    try require(runnerGroupResult == nil, "cancelled single-shot should return nil")
+    try require(runnerGroup.isIdle, "cancelled single-shot kept active state")
     if runnerParentValue > 0 {
-        precondition(waitUntilGone(runnerParentValue, timeout: 2),
+        try require(waitUntilGone(runnerParentValue, timeout: 2),
                      "single-shot parent pid \(runnerParentValue) survived terminate")
     }
     if runnerChildValue > 0 {
-        precondition(waitUntilGone(runnerChildValue, timeout: 2),
+        try require(waitUntilGone(runnerChildValue, timeout: 2),
                      "single-shot descendant pid \(runnerChildValue) survived terminate")
     }
     runnerGroupWorker.shutdown()
@@ -2422,24 +2413,24 @@ do {
     menuApp.selfTestSetup()
     let openMenu = menuApp.selfTestOpenMenu(with: oldMenuPayload)
     let beforeMenuText = QuotaBarApp.selfTestMenuTexts(openMenu)
-    precondition(beforeMenuText.contains("Cursor 12%") && beforeMenuText.contains("设置 Settings"),
+    try require(beforeMenuText.contains("Cursor 12%") && beforeMenuText.contains("设置 Settings"),
                  "initial open menu missing values or settings entry: \(beforeMenuText)")
     menuApp.selfTestApplyCached(prunedMenuPayload)
     let prunedMenuText = QuotaBarApp.selfTestMenuTexts(openMenu)
-    precondition(prunedMenuText.contains("DeepSeek ¥12.00"), "open menu not refreshed after window expiry")
-    precondition(!prunedMenuText.contains("Cursor 12%"), "expired value remained in open menu")
-    precondition(prunedMenuText.contains("设置 Settings"), "settings entry lost after window expiry")
+    try require(prunedMenuText.contains("DeepSeek ¥12.00"), "open menu not refreshed after window expiry")
+    try require(!prunedMenuText.contains("Cursor 12%"), "expired value remained in open menu")
+    try require(prunedMenuText.contains("设置 Settings"), "settings entry lost after window expiry")
     menuApp.selfTestApplyCached(nil)
-    precondition(menuApp.selfTestPayloadValue == nil, "cache dual failure reused old payload")
+    try require(menuApp.selfTestPayloadValue == nil, "cache dual failure reused old payload")
     if case .error = menuApp.selfTestBarContent {
         // expected hidden-number error state
     } else {
-        preconditionFailure("cache dual failure did not hide numbers")
+        throw WorkerSelfTestFailure(message: "cache dual failure did not hide numbers")
     }
     let hiddenMenu = menuApp.selfTestOpenMenuValue() ?? openMenu
     let hiddenMenuText = QuotaBarApp.selfTestMenuTexts(hiddenMenu)
-    precondition(hiddenMenuText.contains("设置 Settings"), "settings entry missing after hiding numbers")
-    precondition(!hiddenMenuText.contains("DeepSeek ¥12.00") && !hiddenMenuText.contains("Cursor 12%"),
+    try require(hiddenMenuText.contains("设置 Settings"), "settings entry missing after hiding numbers")
+    try require(!hiddenMenuText.contains("DeepSeek ¥12.00") && !hiddenMenuText.contains("Cursor 12%"),
                  "old values reused after cache dual failure: \(hiddenMenuText)")
     menuApp.selfTestShutdown()
 
@@ -2450,8 +2441,8 @@ do {
     var recoveredGate = SessionGate()
     recoveredGate.observe(["kCGSSessionOnConsoleKey": true])
     recoveredGate.online = true
-    precondition(!lateWasCancelled && recoveredGate.allowed)
-    precondition(!verificationResultAllowed(lateSession, wasCancelled: lateWasCancelled, gate: recoveredGate),
+    try require(!lateWasCancelled && recoveredGate.allowed)
+    try require(!verificationResultAllowed(lateSession, wasCancelled: lateWasCancelled, gate: recoveredGate),
                  "finished-then-revoked verification result must not be adopted after recovery")
 
     // 17. 设置 agy 验证优先走常驻 worker；随后刷新复用同一 worker 进程上下文。
@@ -2473,28 +2464,28 @@ do {
         "cmd": "verify", "kind": "agy", "secret": "", "permit": agySession.permitURL.path
     ])
     let agyVerifyOutcome = agyWorker.tryRequestUnlessBusy(agyVerifyRequest, timeout: 3)
-    precondition(!agyVerifyOutcome.busy && agyVerifyOutcome.data != nil,
+    try require(!agyVerifyOutcome.busy && agyVerifyOutcome.data != nil,
                  "agy verify did not use resident worker")
     let agyRefreshRequest = Data(#"{"cmd":"refresh","manual":false,"codexPermit":"","recoverCodex":false}"#.utf8)
     let agyRefreshOutcome = agyWorker.tryRequestUnlessBusy(agyRefreshRequest, timeout: 3)
-    precondition(!agyRefreshOutcome.busy && agyRefreshOutcome.data != nil,
+    try require(!agyRefreshOutcome.busy && agyRefreshOutcome.data != nil,
                  "agy refresh did not reuse resident worker")
-    precondition(!agySession.finish(), "fresh agy session should not be cancelled")
+    try require(!agySession.finish(), "fresh agy session should not be cancelled")
     let agyWorkerLines = ((try? String(contentsOfFile: agyWorkerLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").map(String.init)
-    precondition(agyWorkerLines.count == 2, "agy verify/refresh command count wrong: \(agyWorkerLines)")
+    try require(agyWorkerLines.count == 2, "agy verify/refresh command count wrong: \(agyWorkerLines)")
     let agyVerifyFields = agyWorkerLines[0].split(separator: " ", maxSplits: 1).map(String.init)
     let agyRefreshFields = agyWorkerLines[1].split(separator: " ", maxSplits: 1).map(String.init)
-    precondition(agyVerifyFields.count == 2 && agyRefreshFields.count == 2
+    try require(agyVerifyFields.count == 2 && agyRefreshFields.count == 2
                  && agyVerifyFields[0] == agyRefreshFields[0],
                  "agy verify and refresh did not share resident worker context: \(agyWorkerLines)")
     let agyVerifyJSON = try JSONSerialization.jsonObject(with: Data(agyVerifyFields[1].utf8)) as? [String: Any]
     let agyRefreshJSON = try JSONSerialization.jsonObject(with: Data(agyRefreshFields[1].utf8)) as? [String: Any]
-    precondition(agyVerifyJSON?["cmd"] as? String == "verify"
+    try require(agyVerifyJSON?["cmd"] as? String == "verify"
                  && agyVerifyJSON?["kind"] as? String == "agy"
                  && agyVerifyJSON?["permit"] as? String == agySession.permitURL.path,
                  "agy verify request payload wrong: \(agyVerifyFields)")
-    precondition(agyRefreshJSON?["cmd"] as? String == "refresh",
+    try require(agyRefreshJSON?["cmd"] as? String == "refresh",
                  "agy refresh request payload wrong: \(agyRefreshFields)")
     agyWorker.shutdown()
 
@@ -2512,22 +2503,22 @@ do {
         "cmd": "verify", "kind": "agy", "secret": "", "permit": eofVerifySession.permitURL.path
     ])
     let eofVerifyOutcome = eofVerifyWorker.tryRequestUnlessBusy(eofVerifyRequest, timeout: 3)
-    precondition(!eofVerifyOutcome.busy && eofVerifyOutcome.data == nil, "EOF verify should return no data")
-    precondition(eofVerifyWorker.didSendLastRequest, "EOF verify request should be marked sent")
-    precondition(!verificationFallbackAllowed(session: eofVerifySession, worker: eofVerifyWorker),
+    try require(!eofVerifyOutcome.busy && eofVerifyOutcome.data == nil, "EOF verify should return no data")
+    try require(eofVerifyWorker.didSendLastRequest, "EOF verify request should be marked sent")
+    try require(!verificationFallbackAllowed(session: eofVerifySession, worker: eofVerifyWorker),
                  "EOF-sent verify must not fall back to single-shot")
     let eofVerifyLines = ((try? String(contentsOfFile: eofVerifyLog, encoding: .utf8)) ?? "")
         .split(separator: "\n").count
-    precondition(eofVerifyLines == 1, "EOF verify resent: \(eofVerifyLines)")
+    try require(eofVerifyLines == 1, "EOF verify resent: \(eofVerifyLines)")
     eofVerifyWorker.shutdown()
 
     // 17c. worker 未能启动（验证帧未写出）时才允许回退单次进程。
     let unsentWorker = ReportWorker(scriptPath: dir.appendingPathComponent("missing-verify-worker.sh").path)
     let unsentSession = try VerificationSession()
     let unsentOutcome = unsentWorker.tryRequestUnlessBusy(eofVerifyRequest, timeout: 1)
-    precondition(!unsentOutcome.busy && unsentOutcome.data == nil)
-    precondition(!unsentWorker.didSendLastRequest)
-    precondition(verificationFallbackAllowed(session: unsentSession, worker: unsentWorker),
+    try require(!unsentOutcome.busy && unsentOutcome.data == nil)
+    try require(!unsentWorker.didSendLastRequest)
+    try require(verificationFallbackAllowed(session: unsentSession, worker: unsentWorker),
                  "unsent verify should be allowed to fall back")
     unsentWorker.shutdown()
 
@@ -2552,7 +2543,7 @@ do {
         while :; do /bin/sleep 1; done
         """)
         let hostPermit = dir.appendingPathComponent("\(runTag).permit").path
-        precondition(FileManager.default.createFile(atPath: hostPermit, contents: nil))
+        try require(FileManager.default.createFile(atPath: hostPermit, contents: nil))
         let hostProcess = Process()
         hostProcess.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).standardizedFileURL
         var hostEnv = ProcessInfo.processInfo.environment
@@ -2575,12 +2566,12 @@ do {
             hostProcess.terminate()
             Thread.sleep(forTimeInterval: 0.2)
             if hostProcess.isRunning { _ = Darwin.kill(hostProcess.processIdentifier, SIGKILL) }
-            preconditionFailure("\(runTag) host exit exceeded external observer timeout")
+            throw WorkerSelfTestFailure(message: "\(runTag) host exit exceeded external observer timeout")
         }
         let hostElapsed = Date().timeIntervalSince(hostStart)
-        precondition(hostProcess.terminationStatus == 0,
+        try require(hostProcess.terminationStatus == 0,
                      "host exit status \(hostProcess.terminationStatus)")
-        precondition(!FileManager.default.fileExists(atPath: hostPermit),
+        try require(!FileManager.default.fileExists(atPath: hostPermit),
                      "host exit kept refresh permit")
         func readPid(_ path: String) -> Int32 {
             Int32(((try? String(contentsOfFile: path, encoding: .utf8)) ?? "")
@@ -2590,18 +2581,18 @@ do {
         let hostChildValue = readPid(hostChildPid)
         let hostVerifyValue1 = readPid(hostVerifyPid1)
         let hostVerifyValue2 = readPid(hostVerifyPid2)
-        precondition(hostParentValue > 0, "\(runTag) parent pid missing")
-        precondition(hostChildValue > 0, "\(runTag) child pid missing")
-        precondition(hostVerifyValue1 > 0, "\(runTag) verify pid 1 missing")
-        precondition(hostVerifyValue2 > 0, "\(runTag) verify pid 2 missing")
+        try require(hostParentValue > 0, "\(runTag) parent pid missing")
+        try require(hostChildValue > 0, "\(runTag) child pid missing")
+        try require(hostVerifyValue1 > 0, "\(runTag) verify pid 1 missing")
+        try require(hostVerifyValue2 > 0, "\(runTag) verify pid 2 missing")
         // 测试宿主此时已真正退出，由外部观察者带超时检查全部父子 PID。
-        precondition(waitUntilGone(hostParentValue, timeout: 2),
+        try require(waitUntilGone(hostParentValue, timeout: 2),
                      "\(runTag) parent pid \(hostParentValue) survived host exit")
-        precondition(waitUntilGone(hostChildValue, timeout: 2),
+        try require(waitUntilGone(hostChildValue, timeout: 2),
                      "\(runTag) child pid \(hostChildValue) survived host exit")
-        precondition(waitUntilGone(hostVerifyValue1, timeout: 2),
+        try require(waitUntilGone(hostVerifyValue1, timeout: 2),
                      "\(runTag) verify pid \(hostVerifyValue1) survived host exit")
-        precondition(waitUntilGone(hostVerifyValue2, timeout: 2),
+        try require(waitUntilGone(hostVerifyValue2, timeout: 2),
                      "\(runTag) verify pid \(hostVerifyValue2) survived host exit")
         print(String(format: "exit-cleanup host-run=%d host_exit=%.3fs parent_gone=YES child_gone=YES verify_gone=YES",
                      hostRun, hostElapsed))

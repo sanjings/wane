@@ -281,6 +281,36 @@ enum ProcessRunner {
         _ = Darwin.kill(-pgid, sig)
     }
 
+    /// 同步回收整个进程组：先 SIGTERM，按截止时间确认退出，否则 SIGKILL 并回收。
+    static func terminateGroupWithGrace(_ pgid: pid_t, grace: TimeInterval = 0.2) {
+        guard pgid > 0 else { return }
+        var status: Int32 = 0
+        if waitpid(pgid, &status, WNOHANG) == pgid { return }
+        if errno == ECHILD { return }
+        if !groupAlive(pgid) { return }
+        signalGroup(pgid, SIGTERM)
+        let deadline = monotonicDeadline(after: grace)
+        while monotonicNow() < deadline {
+            let r = waitpid(pgid, &status, WNOHANG)
+            if r == pgid || r < 0 { return }
+            if !groupAlive(pgid) { return }
+            let remaining = deadline - monotonicNow()
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(0.01, remaining))
+        }
+        signalGroup(pgid, SIGKILL)
+        let reapDeadline = monotonicDeadline(after: 1.0)
+        while monotonicNow() < reapDeadline {
+            let r = waitpid(pgid, &status, WNOHANG)
+            if r == pgid || r < 0 { return }
+            let remaining = reapDeadline - monotonicNow()
+            if remaining <= 0 { break }
+            Thread.sleep(forTimeInterval: min(0.01, remaining))
+        }
+        _ = Darwin.kill(pgid, SIGKILL)
+        _ = waitpid(pgid, &status, 0)
+    }
+
     /// 覆盖内层信号处理 + 进程组清理 0.1+0.2 秒预算，避免外层抢先用 SIGKILL 中断内层回收。
     static let groupTermGrace: TimeInterval = 0.5
 
