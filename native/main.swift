@@ -37,9 +37,9 @@ private final class ReportWorker {
     private let script: String
     private let requestLock = NSLock()
     private let stateLock = NSLock()
-    private var process: Process?
-    private var inPipe: Pipe?
-    private var outPipe: Pipe?
+    private var processID: pid_t = 0
+    private var inFD: Int32 = -1
+    private var outFD: Int32 = -1
     private var buffer = Data()
     private var terminated = false
     private var cancelReadFD: Int32 = -1
@@ -106,19 +106,39 @@ private final class ReportWorker {
         return (performLocked(jsonLine, timeout: timeout), false)
     }
 
-    /// 立即中断正在进行的读写并终止子进程，不等待 requestLock。
+    /// 立即中断正在进行的读写并终止子进程组，不等待 requestLock。
     func shutdown() {
         stateLock.lock()
         terminated = true
-        let proc = process
-        process = nil
+        let pid = processID
+        processID = 0
+        let inDescriptor = inFD
+        inFD = -1
+        let outDescriptor = outFD
+        outFD = -1
         let wfd = cancelWriteFD
         stateLock.unlock()
         if wfd >= 0 {
             var byte: UInt8 = 1
             _ = Darwin.write(wfd, &byte, 1)
         }
-        if let proc, proc.isRunning { proc.terminate() }
+        if inDescriptor >= 0 { Darwin.close(inDescriptor) }
+        if outDescriptor >= 0 { Darwin.close(outDescriptor) }
+        if pid > 0 {
+            DispatchQueue.global(qos: .utility).async {
+                Darwin.kill(-pid, SIGTERM)
+                let deadline = Date().addingTimeInterval(0.2)
+                while Date() < deadline {
+                    var status: Int32 = 0
+                    let r = waitpid(pid, &status, WNOHANG)
+                    if r == pid || r < 0 { return }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                Darwin.kill(-pid, SIGKILL)
+                var status: Int32 = 0
+                _ = waitpid(pid, &status, 0)
+            }
+        }
     }
 
     var isTerminated: Bool {
@@ -133,15 +153,18 @@ private final class ReportWorker {
         if frame.last != 0x0A { frame.append(0x0A) }
 
         guard !isTerminated else { return nil }
-        guard ensureRunningLocked(), let inH = inPipe?.fileHandleForWriting, let outH = outPipe?.fileHandleForReading else {
-            return nil
-        }
+        guard ensureRunningLocked() else { return nil }
+        stateLock.lock()
+        let inDescriptor = inFD
+        let outDescriptor = outFD
+        stateLock.unlock()
+        guard inDescriptor >= 0, outDescriptor >= 0 else { return nil }
         lastRequestSent = true
-        guard writeAll(fd: inH.fileDescriptor, data: frame) else {
+        guard writeAll(fd: inDescriptor, data: frame) else {
             stopIOLocked()
             return nil
         }
-        switch readLineLocked(fd: outH.fileDescriptor, deadline: deadline) {
+        switch readLineLocked(fd: outDescriptor, deadline: deadline) {
         case .line(let data):
             return data
         case .eof:
@@ -159,35 +182,80 @@ private final class ReportWorker {
 
     private func ensureRunningLocked() -> Bool {
         stateLock.lock()
-        let running = (process?.isRunning == true) && !terminated
+        let running = (processID > 0 && Darwin.kill(processID, 0) == 0) && !terminated
         stateLock.unlock()
-        if running && inPipe != nil && outPipe != nil { return true }
+        if running && inFD >= 0 && outFD >= 0 { return true }
 
         stopIOLocked()
         guard !isTerminated else { return false }
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: script)
-        p.arguments = ["--worker"]
-        let newIn = Pipe(), newOut = Pipe()
-        p.standardInput = newIn
-        p.standardOutput = newOut
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return false }
+        guard let inPipe = makePipe(), let outPipe = makePipe() else { return false }
+
+        var actions: posix_spawn_file_actions_t?
+        var attr: posix_spawnattr_t?
+        guard posix_spawn_file_actions_init(&actions) == 0,
+              posix_spawnattr_init(&attr) == 0 else {
+            Darwin.close(inPipe.read); Darwin.close(inPipe.write)
+            Darwin.close(outPipe.read); Darwin.close(outPipe.write)
+            return false
+        }
+        defer {
+            posix_spawn_file_actions_destroy(&actions)
+            posix_spawnattr_destroy(&attr)
+        }
+
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&attr, 0)
+
+        posix_spawn_file_actions_adddup2(&actions, inPipe.read, STDIN_FILENO)
+        posix_spawn_file_actions_addclose(&actions, inPipe.read)
+        posix_spawn_file_actions_addclose(&actions, inPipe.write)
+        posix_spawn_file_actions_adddup2(&actions, outPipe.write, STDOUT_FILENO)
+        posix_spawn_file_actions_addclose(&actions, outPipe.read)
+        posix_spawn_file_actions_addclose(&actions, outPipe.write)
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+
+        let argvStrings = [script, "--worker"]
+        var cargs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        defer { for ptr in cargs { free(ptr) } }
+
+        var pid: pid_t = 0
+        let spawnResult = posix_spawn(&pid, script, &actions, &attr, &cargs, environ)
+
+        Darwin.close(inPipe.read)
+        Darwin.close(outPipe.write)
+
+        guard spawnResult == 0 else {
+            Darwin.close(inPipe.write)
+            Darwin.close(outPipe.read)
+            return false
+        }
 
         stateLock.lock()
         if terminated {
             stateLock.unlock()
-            if p.isRunning { p.terminate() }
+            Darwin.kill(-pid, SIGKILL)
+            var status: Int32 = 0
+            _ = waitpid(pid, &status, 0)
+            Darwin.close(inPipe.write)
+            Darwin.close(outPipe.read)
             return false
         }
-        process = p
+        processID = pid
+        inFD = inPipe.write
+        outFD = outPipe.read
         stateLock.unlock()
 
-        inPipe = newIn
-        outPipe = newOut
         buffer.removeAll(keepingCapacity: true)
         return true
+    }
+
+    private func makePipe() -> (read: Int32, write: Int32)? {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return nil }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+        return (fds[0], fds[1])
     }
 
     private enum ReadOutcome { case line(Data), eof, timeout, cancelled }
@@ -253,16 +321,32 @@ private final class ReportWorker {
     }
 
     private func stopIOLocked() {
-        if let inH = inPipe?.fileHandleForWriting { try? inH.close() }
-        if let outH = outPipe?.fileHandleForReading { try? outH.close() }
-        inPipe = nil
-        outPipe = nil
-        buffer.removeAll(keepingCapacity: false)
         stateLock.lock()
-        let proc = process
-        process = nil
+        let inDescriptor = inFD
+        inFD = -1
+        let outDescriptor = outFD
+        outFD = -1
+        let pid = processID
+        processID = 0
         stateLock.unlock()
-        if let proc, proc.isRunning { proc.terminate() }
+        if inDescriptor >= 0 { Darwin.close(inDescriptor) }
+        if outDescriptor >= 0 { Darwin.close(outDescriptor) }
+        buffer.removeAll(keepingCapacity: false)
+        if pid > 0 {
+            DispatchQueue.global(qos: .utility).async {
+                Darwin.kill(-pid, SIGTERM)
+                let deadline = Date().addingTimeInterval(0.2)
+                while Date() < deadline {
+                    var status: Int32 = 0
+                    let r = waitpid(pid, &status, WNOHANG)
+                    if r == pid || r < 0 { return }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                Darwin.kill(-pid, SIGKILL)
+                var status: Int32 = 0
+                _ = waitpid(pid, &status, 0)
+            }
+        }
     }
 }
 
@@ -656,7 +740,7 @@ private struct SessionGate {
 }
 
 final class QuotaBarApp: NSObject, NSApplicationDelegate {
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private let barView = QuotaBarView()
     private let worker = ReportWorker(scriptPath: scriptPath)
     private var timer: Timer?
@@ -683,7 +767,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
+        if let button = statusItem?.button {
             barView.frame = button.bounds
             button.addSubview(barView)
             barView.onClick = { [weak self] in self?.handleClick() }
@@ -1123,7 +1207,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
 
     private func setContent(_ content: QuotaBarContent) {
         barView.content = content
-        statusItem.length = barView.intrinsicContentSize.width
+        statusItem?.length = barView.intrinsicContentSize.width
         barView.syncFrameToWindow()
     }
 
@@ -1138,14 +1222,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             let menu = NSMenu()
             menu.autoenablesItems = false
             self.configureMenu(menu, payload: self.payload)
-            self.statusItem.menu = menu
+            self.statusItem?.menu = menu
             self.openMenu = menu
             if self.gate.asleep { self.gate.asleep = false }
             self.refreshGateState()
             if self.gate.allowed { self.refresh() }
-            self.statusItem.button?.performClick(nil)
+            self.statusItem?.button?.performClick(nil)
             self.openMenu = nil
-            self.statusItem.menu = nil
+            self.statusItem?.menu = nil
             self.isMenuOpening = false
         }
     }
@@ -1573,9 +1657,8 @@ fileprivate extension QuotaBarApp {
     }
 
     func selfTestSetup() {
+        // 测试环境不创建真实 NSStatusItem，避免在系统设置「菜单栏」里留下 worker-test 条目。
         _ = NSApplication.shared
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.addSubview(barView)
     }
 
     var selfTestPayloadValue: Payload? { payload }
@@ -1585,7 +1668,7 @@ fileprivate extension QuotaBarApp {
         self.payload = payload
         let menu = NSMenu()
         configureMenu(menu, payload: payload)
-        statusItem.menu = menu
+        statusItem?.menu = menu
         openMenu = menu
         return menu
     }
@@ -1666,10 +1749,19 @@ if ProcessInfo.processInfo.environment["WANE_EXIT_CLEANUP_HOST"] == "1" {
     hostApp.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
     exit(0)
 }
+enum WorkerSelfTestCleanup {
+    static var dir: String?
+}
+func workerSelfTestAtExitCleanup() {
+    if let dir = WorkerSelfTestCleanup.dir { try? FileManager.default.removeItem(atPath: dir) }
+}
 do {
     let base = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
     let dir = URL(fileURLWithPath: base).appendingPathComponent("wane-worker-test-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    // 崩溃/异常退出时也尽力清理临时目录。
+    WorkerSelfTestCleanup.dir = dir.path
+    atexit(workerSelfTestAtExitCleanup)
     defer { try? FileManager.default.removeItem(at: dir) }
 
     func writeScript(_ name: String, _ body: String) throws -> String {
