@@ -285,14 +285,12 @@ enum ProcessRunner {
     static func terminateGroupWithGrace(_ pgid: pid_t, grace: TimeInterval = 0.2) {
         guard pgid > 0 else { return }
         var status: Int32 = 0
-        if waitpid(pgid, &status, WNOHANG) == pgid { return }
-        if errno == ECHILD { return }
+        _ = waitpid(pgid, &status, WNOHANG)
         if !groupAlive(pgid) { return }
         signalGroup(pgid, SIGTERM)
         let deadline = monotonicDeadline(after: grace)
         while monotonicNow() < deadline {
-            let r = waitpid(pgid, &status, WNOHANG)
-            if r == pgid || r < 0 { return }
+            _ = waitpid(pgid, &status, WNOHANG)
             if !groupAlive(pgid) { return }
             let remaining = deadline - monotonicNow()
             if remaining <= 0 { break }
@@ -301,8 +299,8 @@ enum ProcessRunner {
         signalGroup(pgid, SIGKILL)
         let reapDeadline = monotonicDeadline(after: 1.0)
         while monotonicNow() < reapDeadline {
-            let r = waitpid(pgid, &status, WNOHANG)
-            if r == pgid || r < 0 { return }
+            _ = waitpid(pgid, &status, WNOHANG)
+            if !groupAlive(pgid) { return }
             let remaining = reapDeadline - monotonicNow()
             if remaining <= 0 { break }
             Thread.sleep(forTimeInterval: min(0.01, remaining))
