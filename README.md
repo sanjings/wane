@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/wane-lockup-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/wane-lockup-light.png">
+  <img alt="Wane" src="docs/wane-lockup-light.png">
+</picture>
+
 # Wane
 
 ![Wane 菜单栏与下拉详情预览](docs/preview.png)
