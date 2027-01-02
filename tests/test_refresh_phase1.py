@@ -3062,6 +3062,222 @@ class CodexEofTest(Phase1Base):
         self.assertEqual(out["codexStatus"], "暂时离线")
 
 
+class ResetRefreshTest(Phase1Base):
+    def _only(self, key, **extra):
+        cfg = {
+            "cursor": {"enabled": False},
+            "codex": {"enabled": False},
+            "claude": {"enabled": False, "mode": "statusline"},
+            "deepseek": {"enabled": False},
+            "agy": {"enabled": False},
+            "commandcode": {"enabled": False},
+        }
+        cfg[key] = dict({"enabled": True, "menu": True, "detail": True}, **extra)
+        return cfg
+
+    def test_agy_raw_buckets_reset_refill_and_cross_restart_identity(self):
+        self.reset_state(self._only("agy"))
+        past = BASE_NOW - 50
+        self.agy_json = json.dumps({
+            "status": "SUCCESS",
+            "command": {"data": {"groups": [{"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.75, "reset_time": _iso(past)},
+                {"id": "gemini-weekly", "remaining_fraction": 0.55, "reset_time": _iso(BASE_NOW + 86400)},
+            ]}]}},
+        })
+        self.set_now(0)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        buckets = {b["id"]: b for b in state["agy"]["buckets"]}
+        self.assertEqual(buckets["gemini-5h"]["resetsAt"], int(past))
+        self.assertEqual(buckets["gemini-5h"]["usedPct"], 25.0)
+        self.assertEqual({c["label"]: c["value"] for c in out["columns"]}["Antigravity"],
+                         "--\u200a/\u200a45%")
+        text = json.dumps(out, ensure_ascii=False)
+        self.assertIn("已重置，稍后自动更新", text)
+        self.assertNotIn("25.0%", text)
+        # 60s 后仍在 TTL 内，但跨重置点定向补刷一次，并写入目标 resetsAt
+        self.set_now(60)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["agy"]["resetRefreshedAt"], int(past))
+        # 同一重置点高水位拦截，不再重复请求
+        self.set_now(120)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertEqual(report.load_state()["guardrails"]["agy"]["resetRefreshedAt"], int(past))
+        # 跨重启：磁盘仍保留原始桶，但新进程未亲自采样前不展示也不触发补刷
+        self.restart_ctx()
+        cached = report.cached_payload(self.ctx, now=self.now + 10)
+        ctext = json.dumps(cached, ensure_ascii=False)
+        self.assertNotIn("Antigravity", ctext)
+        self.assertNotIn("45%", ctext)
+        self.assertNotIn("已重置", ctext)
+        self.assertIn("gemini-5h", [b["id"] for b in report.load_state()["agy"]["buckets"]])
+        self.set_now(130)
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertNotIn("Antigravity", json.dumps(out, ensure_ascii=False))
+
+    def test_cursor_pre_reset_align_and_fresh_ttl_reset_refill(self):
+        self.reset_state(self._only("cursor"))
+        self.set_now(0)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        state = report.load_state()
+        state["cursor"]["grok"]["resetsAt"] = BASE_NOW + 690
+        report.save_state(state)
+        # TTL 到期但 Grok 将在 90s 后重置且缓存仍活跃：连续 2 个 tick 顺延，重置后 30s 的首个 tick 抓取
+        for offset in (600, 660):
+            self.set_now(offset)
+            before = self.snapshot_counts()
+            self.refresh()
+            self.assertEqual(self.snapshot_counts(), before, offset)
+        self.set_now(720)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        self.assertEqual(self.snapshot_counts()["cursor_grok"], before["cursor_grok"] + 1)
+        self.assertEqual(report.load_state()["guardrails"]["cursor"]["resetRefreshedAt"],
+                         BASE_NOW + 690)
+        # 重置点落在 TTL 内：fresh TTL 仍按 60s 下限定向补刷一次
+        state = report.load_state()
+        state["cursor"]["cycleEnd"] = int((BASE_NOW + 1000) * 1000)
+        report.save_state(state)
+        self.set_now(1030)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        self.assertEqual(report.load_state()["guardrails"]["cursor"]["resetRefreshedAt"],
+                         BASE_NOW + 1000)
+
+    def test_reset_refresh_intercepted_by_lock_circuit_backoff_and_revoke(self):
+        self.reset_state(self._only("cursor"))
+        self.set_now(0)
+        self.refresh()
+        base_state = json.loads(json.dumps(report.load_state()))
+
+        def stage(guard=None):
+            st = json.loads(json.dumps(base_state))
+            st["cursor"]["cycleEnd"] = int((BASE_NOW + 100) * 1000)
+            st.pop("lastErrors", None)
+            if guard is None:
+                st.pop("guardrails", None)
+            else:
+                st["guardrails"] = {"cursor": guard}
+            report.save_state(st)
+
+        # 锁屏/无许可：不请求，resetRefreshedAt 回滚
+        stage()
+        self.set_now(130)
+        before = self.snapshot_counts()
+        out = self.refresh(permit=False)
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertNotIn("resetRefreshedAt",
+                         report.load_state().get("guardrails", {}).get("cursor", {}))
+        self.assertIn("已重置，稍后自动更新", json.dumps(out, ensure_ascii=False))
+
+        # 401 熔断：不请求，不写 resetRefreshedAt
+        cid = report.cred_id(self.secrets[report.CURSOR_TOKEN_SERVICE])
+        stage({"circuit": {"status": 401, "credId": cid, "error": "Cursor token 已失效", "ts": self.now}})
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertNotIn("resetRefreshedAt",
+                         report.load_state().get("guardrails", {}).get("cursor", {}))
+
+        # 429 退避：不请求，不写 resetRefreshedAt，且不显示自动更新提示
+        stage({"backoff": {"count": 1, "until": self.now + 600, "error": "HTTP 429", "ts": self.now}})
+        before = self.snapshot_counts()
+        out = self.refresh()
+        self.assertEqual(self.snapshot_counts(), before)
+        self.assertNotIn("resetRefreshedAt",
+                         report.load_state().get("guardrails", {}).get("cursor", {}))
+        self.assertNotIn("稍后自动更新", json.dumps(out, ensure_ascii=False))
+
+        # 采集途中撤权：回滚 resetRefreshedAt
+        stage()
+        self.set_now(131)
+        self.revoke_on = "cursor"
+        before = self.snapshot_counts()
+        self.refresh()
+        self.revoke_on = None
+        self.permit.touch()
+        self.assertEqual(self.snapshot_counts()["cursor_main"], before["cursor_main"] + 1)
+        self.assertNotIn("resetRefreshedAt",
+                         report.load_state().get("guardrails", {}).get("cursor", {}))
+
+    def test_commandcode_reset_refill_under_fresh_ttl_honors_60s_floor(self):
+        self.reset_state(self._only("commandcode"))
+        self.set_now(0)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["cc_credits"], before["cc_credits"] + 1)
+        state = report.load_state()
+        state["commandcode"]["fiveHour"]["resetsAt"] = BASE_NOW + 100
+        report.save_state(state)
+        self.set_now(70)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts(), before)
+        self.set_now(129)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts(), before)
+        self.set_now(130)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.snapshot_counts()["cc_credits"], before["cc_credits"] + 1)
+        self.assertEqual(self.snapshot_counts()["cc_subs"], before["cc_subs"] + 1)
+        self.assertEqual(report.load_state()["guardrails"]["commandcode"]["resetRefreshedAt"],
+                         BASE_NOW + 100)
+
+    def test_agy_dual_expired_buckets_high_water_prevents_ping_pong_and_lag_loop(self):
+        self.reset_state(self._only("agy"))
+        past1 = BASE_NOW - 100
+        past2 = BASE_NOW - 60
+        self.agy_json = json.dumps({
+            "status": "SUCCESS",
+            "command": {"data": {"groups": [{"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.75, "reset_time": _iso(past1)},
+                {"id": "gemini-weekly", "remaining_fraction": 0.55, "reset_time": _iso(past2)},
+            ]}]}},
+        })
+        self.set_now(0)
+        out = self.refresh()
+        state = report.load_state()
+        self.assertEqual({b["id"]: b["resetsAt"] for b in state["agy"]["buckets"]},
+                         {"gemini-5h": int(past1), "gemini-weekly": int(past2)})
+        self.assertEqual({c["label"]: c["value"] for c in out["columns"]}["Antigravity"], "--")
+        self.assertEqual(json.dumps(out, ensure_ascii=False).count("已重置，稍后自动更新"), 1)
+        self.set_now(60)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["agy"]["resetRefreshedAt"], int(past2))
+        # 上游仍返回旧重置点：后续 tick 不重复补刷
+        for offset in (120, 180, 240):
+            self.set_now(offset)
+            before = self.snapshot_counts()
+            self.refresh()
+            self.assertEqual(self.snapshot_counts(), before)
+        # TTL 到期后只走正常 TTL 刷新，高水位保持不变
+        self.set_now(360)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        state = report.load_state()
+        self.assertEqual(state["guardrails"]["agy"]["resetRefreshedAt"], int(past2))
+
+
 def run():
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=1).run(suite)

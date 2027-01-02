@@ -53,7 +53,9 @@ extension SettingsFormLayout {
         }
         try expectSections()
         try expectCopy()
+        try expectAnchors()
         try expectCloseBehavior()
+        try expectOnboardingGuideDecision()
         try expectQuitAndActionRow()
         try expectHeightFitsLaptop()
         try expectProperties()
@@ -145,9 +147,20 @@ extension SettingsFormLayout {
         if advancedRows.first != .advancedHint || advancedRows.last != .configPath {
             throw SettingsFormLayoutTestFailure(description: "高级区应以短说明开头，配置路径放在最后")
         }
-        if notificationSection?.rows.contains(.notificationHelp) != true
+        if notificationSection?.rows != [.notifications, .notificationsDeplete,
+                                         .notificationsResetRecovery, .notificationsAuthExpired,
+                                         .notificationHelp]
             || updateSection?.rows.contains(.updateHelp) != true {
-            throw SettingsFormLayoutTestFailure(description: "通知和更新的短说明应跟在对应开关后面")
+            throw SettingsFormLayoutTestFailure(description: "通知子项顺序或更新的短说明位置不对")
+        }
+        if notificationsEnabledTitle != "开启额度预警通知"
+            || notificationsDepleteTitle != "即将耗尽提醒"
+            || notificationsDepleteLeadTitles != ["15 分钟", "30 分钟", "60 分钟"]
+            || notificationsResetRecoveryTitle != "满额重置恢复提醒"
+            || notificationsResetRecoveryHelp != "仅在额度用尽后迎来窗口重置时提醒一次"
+            || notificationsAuthExpiredTitle != "登录过期提醒"
+            || notificationChildrenIndent != 20 || notificationSubHelpIndent != 12 {
+            throw SettingsFormLayoutTestFailure(description: "通知子控件文案或缩进基准不对")
         }
         guard let credSection = sections.first(where: { $0.title == "凭据与充值" }) else {
             throw SettingsFormLayoutTestFailure(description: "缺少「凭据与充值」分区")
@@ -197,7 +210,7 @@ extension SettingsFormLayout {
     }
 
     private static func expectCopy() throws {
-        let expectedNotification = "达到预警、危险，或余额低于阈值时各提醒一次。同一重置周期不重复。关掉后不再发送。"
+        let expectedNotification = "达到预警、危险、即将耗尽、满额重置恢复或登录过期时各提醒一次。同一重置周期不重复。关掉后不再发送。"
         let expectedCredential = "密钥仅写入本机钥匙串，不保存在配置文件中；更换后会立即校验并刷新，无需点击「应用」。"
         let expectedCommandcode = "API Key 获取路径：commandcode.ai → Studio → API Keys。只存本机钥匙串，不读取命令行登录文件。"
         let expectedUpdate = "默认只在菜单提示，点一下打开 Release 页面。勾选并保存后，确认过才会安装，配置和缓存会保留。"
@@ -221,6 +234,48 @@ extension SettingsFormLayout {
         }
     }
 
+    private static func expectAnchors() throws {
+        let expected: [SourceID: Row] = [
+            .codex: .source(.codex),
+            .claude: .source(.claude),
+            .agy: .source(.agy),
+            .cursor: .credential(.cursor),
+            .deepseek: .credential(.deepseek),
+            .commandcode: .credential(.commandcode),
+        ]
+        let allRows = sections.flatMap(\.rows)
+        for source in SourceID.allCases {
+            let row = settingsAnchorRow(for: source)
+            if expected[source] != row {
+                throw SettingsFormLayoutTestFailure(description: "\(source.rawValue) 的「去设置…」锚点行不对：\(row)")
+            }
+            if allRows.filter({ $0 == row }).count != 1 {
+                throw SettingsFormLayoutTestFailure(description: "\(source.rawValue) 的锚点行必须在设置窗里唯一出现")
+            }
+            if settingsAnchorRow(forSourceRaw: source.rawValue) != row {
+                throw SettingsFormLayoutTestFailure(description: "按源 rawValue 映射锚点行失败：\(source.rawValue)")
+            }
+        }
+        if settingsAnchorRow(forSourceRaw: "unknown") != nil {
+            throw SettingsFormLayoutTestFailure(description: "未知来源不应映射到锚点行")
+        }
+        if anchorHighlightDuration != 1.9 || anchorScrollDuration <= 0 || anchorHighlightCornerRadius != 6 {
+            throw SettingsFormLayoutTestFailure(description: "锚点高亮/滚动参数应保持约 1.9s 与 6pt 圆角")
+        }
+        if anchorScrollOrigin(targetY: 300, targetHeight: 40, viewportHeight: 400, contentHeight: 1200) != 120 {
+            throw SettingsFormLayoutTestFailure(description: "目标行应居中滚动")
+        }
+        if anchorScrollOrigin(targetY: 50, targetHeight: 40, viewportHeight: 400, contentHeight: 1200) != 0 {
+            throw SettingsFormLayoutTestFailure(description: "顶部目标不应滚过文档起点")
+        }
+        if anchorScrollOrigin(targetY: 1100, targetHeight: 40, viewportHeight: 400, contentHeight: 1200) != 800 {
+            throw SettingsFormLayoutTestFailure(description: "底部目标不应滚过文档末尾")
+        }
+        if anchorScrollOrigin(targetY: 200, targetHeight: 20, viewportHeight: 100, contentHeight: 300) != 160 {
+            throw SettingsFormLayoutTestFailure(description: "视口小于目标边距时应保持 20pt 顶部留白")
+        }
+    }
+
     private static func expectCloseBehavior() throws {
         if shouldCloseWindow(after: .apply, succeeded: true)
             || shouldCloseWindow(after: .apply, succeeded: false)
@@ -229,6 +284,24 @@ extension SettingsFormLayout {
         }
         if !shouldCloseWindow(after: .saveAndClose, succeeded: true) {
             throw SettingsFormLayoutTestFailure(description: "「保存并关闭」只在写入成功后关闭")
+        }
+    }
+
+    private static func expectOnboardingGuideDecision() throws {
+        // 升级老用户：未完成引导但已有可配置数据源 → 锚点定位，不重播引导。
+        if shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: false, autoShow: true)
+            || shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: false, autoShow: false) {
+            throw SettingsFormLayoutTestFailure(description: "升级老用户点击「去设置…」不应自动弹出引导")
+        }
+        // 纯新用户：全部数据源未配置且未完成引导 → 自动弹出引导。
+        if !shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: true, autoShow: true) {
+            throw SettingsFormLayoutTestFailure(description: "纯新用户应自动弹出引导")
+        }
+        // 已完成/跳过引导、或非自动引导场景 → 不自动弹出。
+        if shouldPlayOnboardingGuide(isFinished: true, allSourcesUnconfigured: true, autoShow: false)
+            || shouldPlayOnboardingGuide(isFinished: true, allSourcesUnconfigured: false, autoShow: true)
+            || shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: true, autoShow: false) {
+            throw SettingsFormLayoutTestFailure(description: "已完成引导或非自动引导场景不应重播引导")
         }
     }
 

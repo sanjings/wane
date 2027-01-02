@@ -42,6 +42,13 @@ Cursor 这一列的颜色看当前显示出来的百分比里较高的那一格�
 
 点击菜单栏项可展开详情：额度进度条、重置倒计时、Claude 的模型周额度（接口有才出现）、Grok Bot 的一周额度、Antigravity 各额度桶、DeepSeek 充值/赠送拆分、Command Code 的 5 小时 / 周额度与月度额度或月度余额（月度 Form A 在订阅 active 且周期结束时间为有效未来时间时显示月结时间与倒计时）。菜单底部的「用量面板」列出 ChatGPT、Claude、Cursor、DeepSeek 的官方页面。有本地历史且样本足够时，仅提前耗尽和确认用尽两种结论会各自单独显示一行：提前耗尽显示次级文字「预计还能用 …」，确认用尽显示中性文字「额度已用尽」；不再显示趋势曲线或端点，也不再显示「本窗口够用」。样本不足、计费窗口已重置、余额未下降或没有估算结论时整行收起，不留空白或图形栏。数据源互相独立，只配自己要用的即可。没配 Cursor token、未启用 Claude statusLine、本机未登录 Codex，或本机没有已登录的官方 Antigravity 时，对应那一列会显示「不可用」或读取失败，其余照常，这不是安装失败。
 
+## v0.5.3 更新
+
+- **智能额度生命周期提醒**：设置「通知」新增三项子开关（默认开启，总开关关闭时置灰禁用）——即将耗尽提醒（提前量 15 / 30 / 60 分钟，默认 30 分钟）、满额重置恢复提醒、登录过期提醒。即将耗尽按有效非降级数据的预计耗尽时间触发，并与同一轮的 50% / 80% 静态预警合并，只弹一条；满额重置恢复只针对滚动额度窗口（不含 DeepSeek 余额与 Command Code 月度），跨周期恢复可用时提醒一次，休眠超过 24 小时后恢复静默清账；登录过期仅在曾成功或已配置凭据的启用源遇到 401/403 熔断 / 暂停时提醒，未配置、断网、429 或 5xx 不会误报。
+- **刷新反馈与真实时效页脚**：手动点「手动刷新」后立即显示「正在刷新…」，自动刷新加 150ms 防闪烁；10 秒手动冷却期内再次点击直接返回，不发起任何请求，展开的菜单在冷却到期时原地恢复为可点击状态。底部单行页脚改为当日 `HH:MM`、跨自然日 `MM/dd HH:MM`（不含秒）：有启用主动源时只取主动源最近成功时间，不被 Claude `statusLine` 覆盖；仅启用 Claude 时显示 `Claude 同步于 <时间> · 重新读取`；`manual` 档显示 `仅手动 · 上次更新 <时间> · 手动刷新`，跨天省去「上次更新」以严守 `340pt` 宽度与 `31.5pt` 右留白。
+- **窗口跨重置点自动补刷**：`auto` / `eco` 档在滚动窗口已到重置点且缓存仍停在过期值时，复用现有 60 秒定时器仅对该源自动补刷一次（`agy` / `cursor` / `commandcode` 严守 `>= 60s`，`codex` 严守 `>= 300s` 且临期 `<= 90s` 时顺延对齐）；`manual` 档绝不后台请求，Claude 保持纯被动。过期窗口在拿到新值前继续显示 `--`，不伪造 `0.0%`，详情区块合示「已重置，稍后自动更新」/「已重置，待手动刷新」/「已重置，待 Claude Code 下次对话同步」。
+- **数据源恢复入口收口**：Claude 区分未启用 statusLine、已串接待首问、活跃与过期四态；六源未就绪 / 登录过期空态统一保留主操作「去设置…」并自动滚动定位到对应行（不强播新手引导）；Cursor token 距到期 `>= 7 天` 时收起详情常驻的「更换 token」，只在不足 7 天或过期时展示。
+
 ## v0.5.1 更新
 
 - 全局刷新频率改为三档预设：`auto`（自动，推荐）、`eco`（节能）、`manual`（仅手动），Claude statusLine 为纯被动源不受影响；切换三档时按新档位生效，不会强行覆盖存量单源自定义秒数。
@@ -73,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 | 参数 | 环境变量 | 说明 |
 |---|---|---|
 | `--install-dir DIR` | `WANE_INSTALL_DIR` | 安装目录，默认 `~/Applications/Wane` |
-| `--version VERSION` | `WANE_VERSION` | 指定正式版本，如 `0.5.2` 或 `v0.5.2`；默认最新正式 Release |
+| `--version VERSION` | `WANE_VERSION` | 指定正式版本，如 `0.5.3` 或 `v0.5.3`；默认最新正式 Release |
 | `--zip FILE` | `WANE_ZIP` | 使用本地 zip 替代在线下载，默认找同名 `.sha256` |
 | `--sha256 FILE` | `WANE_SHA256` | 指定本地校验文件，配合 `--zip` 使用 |
 | `--no-open` | `WANE_NO_OPEN=1` | 安装后不自动打开 `Wane.app` |
@@ -82,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --install-dir "$HOME/Applications/Wane"
-curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --zip ./Wane-0.5.2-macos.zip
+curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.sh | bash -s -- --zip ./Wane-0.5.3-macos.zip
 ```
 
 ### 手动安装（备选）
@@ -92,7 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/sanjings/wane/main/scripts/install.
 zip 里是 ad-hoc 签名的 `Wane.app`，以及同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json`，还有 `INSTALL.txt`。菜单栏程序负责显示和系统通知，取数仍由这些脚本完成。`lib/notify.py` 决定这一轮要不要发额度预警。`lib/release_check.py` 用来询问有没有新版本；设置里打开「允许立即安装」后，也用它下载并校验安装包。按下面的顺序安装即可；zip 里的 `INSTALL.txt` 是同一套说明的短版。
 
 1. **下载 zip**。在上面的 Release 页面下载 `Wane-<版本>-macos.zip`。同页的 `.sha256` 是 `shasum -a 256` 的结果，用来核对文件，可以不做。
-2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.5.2-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
+2. **解压，整份目录留在一起**。解压后得到一个文件夹，例如 `Wane-0.5.3-macos/`。这个文件夹可以整体放到任意位置，包括「应用程序」下面的子文件夹。**不要只把 `Wane.app` 拖进「应用程序」**。`.app` 必须和同层的 `quota.1m.sh`、`lib/report.py`、`lib/notify.py`、`lib/release_check.py`、`config.json` 留在同一目录；只拷走 `.app` 时，菜单没有数据。删掉 `lib/notify.py` 时额度仍在，只是不再发越线通知。删掉 `lib/release_check.py` 时额度仍在，只是不再提示新版本。
 3. **先看 `INSTALL.txt`**。解压目录里的这份短说明覆盖同一套安装位置与打开方式：实际路径、Gatekeeper、菜单栏无 Dock、配置文件，以及开机自启加哪一份。
 4. **去掉隔离属性**。这个包是 `codesign --sign -` 的 ad-hoc 签名，没有 Apple Developer ID，也没有公证。从浏览器下载后 Gatekeeper 会拦截，常见提示是「无法验证开发者」或「已损坏」。在解压目录打开「终端」，执行：
 
@@ -225,7 +232,7 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 
 从菜单栏下拉打开「设置 Settings」，或直接编辑同目录的 `config.json`（改完无需重启，下一次刷新自动生效）。这个文件只在本机，不进仓库；仓库里的 `config.example.json` 是同一份默认值，打安装包时会放成 `config.json`。
 
-首次打开设置，或所有数据源都未配置时，设置窗顶部会显示分步配置引导：先说明「Wane 显示在菜单栏，不占用 Dock。」，再逐个数据源说明「为什么需要」「怎么获得」「填入后立即验证」，每一步都可以跳过。首次引导不预告或承诺默认开机自启，也不显示待批准、开启失败等主动操作反馈；这些只在设置顶部「开机时启动」该行就近显示。全部跳过或完成配置后引导不再自动出现，之后可用窗口顶部的「重新打开配置引导」再看；已配置用户不重播引导。引导状态只记在本机偏好设置里，不写入 `config.json`，也不改变钥匙串读写与取数逻辑。下拉详情里未配置或配置无效的数据源会多一行「去设置…」，点开即进入设置里的配置引导。
+首次打开设置且所有数据源都未配置时（纯新用户），设置窗顶部会显示分步配置引导：先说明「Wane 显示在菜单栏，不占用 Dock。」，再逐个数据源说明「为什么需要」「怎么获得」「填入后立即验证」，每一步都可以跳过。首次引导不预告或承诺默认开机自启，也不显示待批准、开启失败等主动操作反馈；这些只在设置顶部「开机时启动」该行就近显示。全部跳过或完成配置后引导不再自动出现，之后可用窗口顶部的「重新打开配置引导」再看；已配置用户不重播引导。引导状态只记在本机偏好设置里，不写入 `config.json`，也不改变钥匙串读写与取数逻辑。下拉详情里未配置或配置无效的数据源会多一行「去设置…」：已完成或跳过引导、或已有任意数据源配置的老用户点击后直达设置里对应行并高亮定位，不会重播引导；只有全部数据源均未配置且未完成引导的新用户才会自动弹出引导。Cursor / DeepSeek 未配置或登录过期空态只保留单行主操作（「配置 Cursor token」/「配置 DeepSeek 密钥」），不重复追加「去设置…」。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -250,12 +257,20 @@ Grok Bot 算在 Cursor 这一次取数里：周额度请求失败，或账号没
 | `display.sourceOrder` | `["codex", "claude", "agy", "cursor", "deepseek", "commandcode"]` | 数据源顺序：ChatGPT、Claude、Antigravity、Cursor、DeepSeek、Command Code。设置里拖动手柄调整，点「应用」或「保存并关闭」后写入。菜单栏多列、下拉详情和「用量面板」子菜单都按这个顺序；用量面板没有 Antigravity。Grok Bot 仍在 Cursor 块内。缺省或非法项按这个默认顺序补全；旧配置没有 `commandcode` 时自动补在末尾 |
 | `thresholds.warn` | `50.0` | 用量达到该百分比转为琥珀色，并作为额度通知的预警线 |
 | `thresholds.danger` | `80.0` | 用量达到该百分比转为红色，并作为额度通知的危险线 |
-| `notifications.enabled` | `true` | 为 true 时，ChatGPT 与 Claude 的 5 小时和周额度、Claude 下拉里的模型周额度和额外用量、Cursor 的合计、两个模型池和 Grok Bot、Antigravity 各额度桶的已用百分比、DeepSeek 余额、Command Code 的 5 小时和周额度达到上面的阈值（或 Command Code 官方标记为超限）时，各发一条本机系统通知。Command Code 月度额度/余额不发通知，也不做趋势预测；月度 Form A 的月结时间仅作展示。同一阈值在同一重置周期只发一次；掉下去又在 30 分钟内回来不重复发。把阈值调低后，下一轮刷新按新阈值再判断。`false` 则不发。通知失败不影响菜单栏取数。Claude 不另设开关或阈值 |
+| `notifications.enabled` | `true` | 通知总开关（设置中显示为「开启额度预警通知」）。为 true 时，ChatGPT 与 Claude 的 5 小时和周额度、Claude 下拉里的模型周额度和额外用量、Cursor 的合计、两个模型池和 Grok Bot、Antigravity 各额度桶的已用百分比、DeepSeek 余额、Command Code 的 5 小时和周额度达到上面的阈值（或 Command Code 官方标记为超限）时，各发一条本机系统通知；同时启用下方三项生命周期提醒。Command Code 月度额度/余额不发通知，也不做趋势预测；月度 Form A 的月结时间仅作展示。同一阈值在同一重置周期只发一次；掉下去又在 30 分钟内回来不重复发。把阈值调低后，下一轮刷新按新阈值再判断。`false` 时全部静默并清空满额重置恢复账本，设置子项置灰。通知失败不影响菜单栏取数。Claude 不另设开关或阈值 |
+| `notifications.deplete` | `true` | 即将耗尽提醒。对有效非降级数据（`stale=false`、无错误）里预计耗尽且未满 100% 的窗口，当 `0 < secondsToExhaust <= depleteLeadMinutes * 60` 时发一条；同周期（`±300s`）去重。若同一轮也命中 50% / 80% 静态预警，只投递即将耗尽提醒并同步记下静态线，不连弹；通知投递失败会一并回滚。 |
+| `notifications.depleteLeadMinutes` | `30` | 即将耗尽提前量，可选 `15` / `30` / `60` 分钟；缺失、非数字或其它值统一按 `30` 分钟处理。 |
+| `notifications.resetRecovery` | `true` | 满额重置恢复提醒。仅跟踪曾达到 `pct >= 100%` 或 `exceeded == true` 的滚动窗口（不含 DeepSeek 余额与 Command Code 月度）；窗口跨周期恢复可用时发一条并清除满额标记。超过 24 小时或时钟回拨的旧标记先静默清理，不补发；关闭此开关或总开关会清空满额账本。 |
+| `notifications.authExpired` | `true` | 登录过期提醒。仅对曾成功取数或已配置凭据的启用源，在遇到 401 / 403 熔断或登录暂停时发一条；未配置、断网、429、5xx 等不会触发。 |
 | `update.auto` | `false` | 为 true 时，菜单里的新版本可以下载、校验，确认后替换当前 Release 目录。默认关闭，只打开 Release 页面 |
 
 **刷新节奏**：App 每 60 秒调用一次取数脚本；启动和打开菜单先展示有效的同身份本地缓存，只向已到期的数据源发起查询。一字不差的旧值不会在窗口重置后继续显示：过期窗口按窗口分别隐藏。设置里的「刷新频率」提供三档：`auto`（自动，推荐）默认周期为 Codex、Antigravity（agy）、DeepSeek、Command Code 每 300 秒，Cursor / Grok Bot 共用 600 秒；`eco`（节能）普通主动源每 600 秒，Cursor / Grok Bot 每 1200 秒；`manual`（仅手动）关闭所有主动取数源的自动定时查询，启动和打开菜单只展示有效缓存，点「手动刷新」仍会触发。显式 `display.cacheSeconds.fetch` 或单源自定义秒数优先保留，在设置里主动切换三档时改按新档位生效；Codex 取值夹在 300–600 秒。Claude statusLine 是纯被动源，不受三档自动轮询开关影响。Grok Bot 跟 Cursor 双池放在同一次结果里，共用这一档周期。Antigravity 到点才运行官方命令（优先 `agy usage --json`，仅在明确旧版不支持时回退 `agy --print /usage --output-format json`），超时 30 秒。ChatGPT 按上次尝试计时，网络失败时保留有效快照并按周期延长重试间隔。Command Code 关闭或没有 Key 时零网络请求。
 
+**窗口跨重置点自动补刷**：`auto` / `eco` 档会识别已到重置点、但缓存仍停在过期窗口的活跃滚动源，复用现有 60 秒定时器仅对该源自动补刷一次（`agy` / `cursor` / `commandcode` 至少间隔 60 秒，`codex` 严守 300 秒下限；常规周期到期但有窗口将在 90 秒内重置时顺延到重置点后 30 秒的首个 tick 抓取）。每个重置点（`±300s`）最多自动补刷一次，失败或上游时钟滞后不会死循环；401/403 熔断、429 退避、锁屏、休眠、断网均照常拦截。`manual` 档绝不后台请求，Claude 是纯被动源。过期窗口在拿到新值前保持 `--`，详情里合示一行 12pt 次级提示（`已重置，稍后自动更新` / `已重置，待手动刷新` / `已重置，待 Claude Code 下次对话同步`）。
+
 **手动刷新**：点「手动刷新」时只跳过普通缓存 TTL，立即重取已启用的数据源；401/403 暂停、429 退避和网络失败等待等更严保护仍然生效。为避免误触引发风控，网络类数据源有 10 秒防连点：10 秒内再次手动刷新只显示已有结果、不重复发请求。
+
+**刷新反馈与页脚时效**：手动点「手动刷新」后底部立即显示不可点的「正在刷新…」；自动刷新延迟 150ms 才显示刷新态，全缓存或快速完成时不闪烁。10 秒防连点窗口内，主线程直接忽略再次点击，零 IPC、零网络，展开的菜单底部显示不可点的「已是最新（<时间>） · 稍后再试」，冷却到期时通过 `.common` 定时器在展开菜单里原地恢复可点击。底部单行页脚按五类状态生成：`上次更新 HH:MM · 手动刷新`（当日）、`上次更新 MM/dd HH:MM · 手动刷新`（跨自然日）、`仅手动 · 上次更新 HH:MM · 手动刷新`（跨天压缩为 `仅手动 · MM/dd HH:MM · 手动刷新`，省去「上次更新」）、`<...> · 正在刷新…`、`已是最新（<时间>） · 稍后再试`；仅启用 Claude 时显示 `Claude 同步于 <时间> · 重新读取`。存在启用主动源时，底部时间只取主动源最近成功时间，不被 Claude `statusLine` 覆盖。所有状态保持单行、`340pt` 宽度与 `31.5pt` 右留白，页脚仍保留「设置 Settings」。
 
 **防风控机制**：为避免在凭据失效、风控拦截或限流期间高频重打未公开接口，程序内置五项保护：
 
@@ -353,7 +368,7 @@ urllib 默认 `Python-urllib/...` User-Agent 会被 Cloudflare 返回 HTTP 403�
 
 本机需要已登录的官方 Antigravity CLI（命令名是 `agy`）。官方安装包放在 `~/.local/bin`，Homebrew 放在 `/opt/homebrew/bin` 或 `/usr/local/bin`。菜单栏作为登录项启动时，PATH 里没有这些目录，程序会按这个顺序自己找。菜单栏默认每 5 分钟优先执行官方 `agy usage --json`；仅当本地帮助明确表明是旧版不支持该子命令时，才回退原官方命令 `agy --print /usage --output-format json`。失败后不在同一次刷新里改跑第二条命令，直到下一次到期重试。登录和向 Google 的请求都发生在这个官方命令里，本程序不读 OAuth，也不自己发请求。`/usage` 不返回套餐名。
 
-菜单栏是 Gemini 5 小时和 Gemini 7 天的已用百分比，颜色看这两格里较高的一格。详情里再列出 Argon 每周额度，以及 Claude 和 GPT 共用的 5 小时、7 天。不认识的额度桶不显示。没登录时这个命令会打出登录链接并干等，程序看到后马上结束它，链接不留下，这一列显示未登录。没装官方命令，或 30 秒内没有返回时，这一列显示不可用，其余照常。没装时下一分钟再查；其余失败按周期延长重试，所以登录后最多等下一次到期才会出数。默认两处都关，在设置里分开勾选「菜单栏」和「详情」。
+菜单栏是 Gemini 5 小时和 Gemini 7 天的已用百分比，颜色看这两格里较高的一格。详情里再列出 Argon 每周额度，以及 Claude 和 GPT 共用的 5 小时、7 天。不认识的额度桶不显示。没登录时这个命令会打出登录链接并干等，程序看到后马上结束它，链接不留下，这一列显示未登录。没装官方命令，或 30 秒内没有返回时，这一列显示不可用，其余照常。没装时下一分钟再查；其余失败按周期延长重试，所以登录后最多等下一次到期才会出数。默认两处都关，在设置里分开勾选「菜单栏」和「详情」。源状态文件保留原始额度桶，仅在展示层裁剪过期窗口，以便窗口重置后自动补刷与满额恢复提醒。
 
 ### 配置 DeepSeek 密钥
 
@@ -389,7 +404,7 @@ DeepSeek 的 Key **不会过期**，配置一次长期有效。
 1. 先在本机安装并登录官方 Claude Code。
 2. 在 Wane 设置 →「数据源 → Claude」中点击「启用并串接」。
 3. Wane 仅在你显式启用后修改 `~/.claude/settings.json`：写入前先以 `0600` 权限备份原配置，保留原有顶层键、文件权限及 `statusLine` 中除 `command` 外的字段（如 `padding`），并原样透传原有 `statusLine` 脚本的输入输出与退出码；原文件为非标准 JSON 时拒写。
-4. 切到此模式后立即停止 `claude.ai` 轮询，仅被动接收 Claude Code 传入的字段（不落盘工作目录、会话记录路径或环境变量）。首次 API 响应前、单窗缺失或窗口过期显示 `--`；上游实时明确返回已用 `0` 时显示 `0.0%`（不带重置时间）。
+4. 切到此模式后立即停止 `claude.ai` 轮询，仅被动接收 Claude Code 传入的字段（不落盘工作目录、会话记录路径或环境变量）。Claude 只读区分四态：未串接或配置被外部改动显示 `Claude · 未启用 statusLine` +「去设置…」；已串接待首问显示 `--` 与「在 Claude Code 对话一次后自动同步」；已收到数据且窗口活跃按窗口显示（上游实时明确返回已用 `0` 时显示 `0.0%`，不带重置时间）；快照窗口已过期仍显示 `--` 并走「已重置，待 Claude Code 下次对话同步」提示。
 5. 点击「关闭并还原」时，先校验当前 `~/.claude/settings.json` 中的配置未被外部修改再无损还原；若检测到外部修改，保留用户当前配置并提示，不自动覆盖。
 6. 若本机钥匙串中仍有旧的 `sessionKey`，Wane 不会自动删除，可在设置中通过次级按钮「移除旧密钥」确认后手动清除。
 
@@ -414,7 +429,7 @@ Cursor 的额度查询需要你的**订阅登录态**（Bearer token）。它只
 **① 在菜单栏里配置（推荐）** —— 下拉菜单点「配置 Cursor token」，弹窗里粘贴后保存。
 弹窗内还有「从剪贴板填入」，可以先复制再点它。保存前会**先验证**：
 通过才写入 Keychain（服务名 `cursor-access-token`，账户名是当前用户），失败只提示原因、不覆盖原有可用 token。
-配置成功后，有效期和更换合成一行，整行可点：「Token 有效至 … · 更换 token」。换账号时不必去终端删条目。
+配置成功后，正常有效期（剩余 `>= 7 天`）时详情不常驻更换行；剩余不足 7 天或已过期时才展示：「Token N 天后过期 … · 更换 token」或「Token 已过期 … · 更换 token」，整行可点更换。换账号时不必去终端删条目；也可随时到设置窗「凭据与充值 → Cursor」更换。
 
 **② 命令行配置**：
 
@@ -484,7 +499,7 @@ open "$PROJ/native/Wane.app"
 
 接口返回了 401：token 到期（约 2 个月）或在 Cursor 里重新登录过。点「配置 Cursor token」更新。
 保存前会先验证，通过后用 `security add-generic-password -U` 覆盖原来那条（服务名 `cursor-access-token`）。
-额度数字还在时，点「Token 有效至 … · 更换 token」这一整行。接口已经 401 时，点「配置 Cursor token」。
+额度数字还在、token 剩余不足 7 天或已过期时，点「Token N 天后过期 … · 更换 token」/「Token 已过期 … · 更换 token」这一整行；正常有效期（`>= 7 天`）不会常驻这行，可到设置窗「凭据与充值 → Cursor」随时更换。接口已经 401 时，点「配置 Cursor token」。
 
 **ChatGPT 显示 `--`**
 
@@ -542,7 +557,7 @@ ChatGPT 部分停在旧值属正常（见上文「ChatGPT 数据的边界」）�
 
 **没有弹出额度通知**
 
-先看设置里「超过阈值时发出系统通知」是否开着，以及用量是否到了预警、危险或低余额。第一次会先说明用途，再出现系统的通知权限对话框；若当时选了不允许，到「系统设置 → 通知 → Wane」打开。同一阈值在同一次重置周期里只发一次。把阈值调低并保存后，下一轮刷新会再发。通知发不出去时，菜单栏数字仍会更新。
+先看设置里「开启额度预警通知」总开关，以及对应子项（即将耗尽提醒、满额重置恢复提醒、登录过期提醒）是否开着，再看用量是否达到预警、危险、低余额、即将耗尽阈值或出现已登录源过期。第一次会先说明用途，再出现系统的通知权限对话框；若当时选了不允许，到「系统设置 → 通知 → Wane」打开。同一阈值 / 即将耗尽提醒在同一重置周期只发一次；与 50% / 80% 静态线同轮命中时只发即将耗尽一条；满额重置恢复只在跨周期恢复可用时发一次；登录过期只在已配置或曾成功的源遇到 401/403 时提醒。把阈值或提前量调低并保存后，下一轮刷新按新设置判断。通知发不出去时，菜单栏数字仍会更新。
 
 ---
 
@@ -560,7 +575,7 @@ ChatGPT 部分停在旧值属正常（见上文「ChatGPT 数据的边界」）�
   │   ├── cursor-token.sh      # 交互式配置 Cursor token 到 Keychain（含验证）
   │   └── install.sh           # 一行安装脚本：从 Release 下载、校验并安装到 ~/Applications/Wane/
   ├── cache/state.json         # 运行时缓存（失败时降级显示用，git 忽略）
-  ├── cache/notify-ledger.json # 已发过的额度通知（git 忽略，不含凭证）
+  ├── cache/notify-ledger.json # 已发过的额度通知与满额恢复账本（git 忽略，不含凭证）
   ├── cache/history/           # 按数据源分开的本地用量历史（git 忽略）
   │   └── <数据源>.json         #   每源独立；容量上限与 7 天过期清理
   ├── native/                  # 原生 App
@@ -637,7 +652,7 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `ubuntu-latest` 和 `macos-latest` 两个 runner 上跑。`push` 到任意分支，以及目标为 `main` 的 `pull_request`，都会触发这两个任务。
 
 - `ubuntu-latest`：Python 编译检查（`py_compile`）、shell 语法检查（`bash -n`），以及 macOS 应用源文件和 `Info.plist` 的结构检查。
-- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`AutoStart`、`QuotaBarView`）和 `lib/release_check.py`、`lib/release_workflow_test.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
+- `macos-latest`：在干净检出上按「快速开始」先生成 `native/AppIcon.icns`，再执行 `bash native/build.sh` 真实编译并校验 `Wane.app`；随后运行全部 Swift 自测（`MenuDetailLayout`、`SettingsConfig`、`SettingsFormLayout`、`OnboardingGuide`、`AutoStart`、`QuotaBarView`、`QuotaNotifier`）和 `lib/release_check.py`、`lib/release_workflow_test.py`、`lib/report.py`、`lib/notify.py` 的 Python 自测。
 
 发布拆成两条仅支持手动触发的工作流：[`.github/workflows/release.yml`](.github/workflows/release.yml) 负责构建候选 Draft Release，[`.github/workflows/release-publish.yml`](.github/workflows/release-publish.yml) 负责在人工审批后晋升正式 Release。它们不替代上面的 CI 检查；推送版本 tag 不会触发构建或发布。
 
@@ -647,15 +662,15 @@ security delete-generic-password -s commandcode-api-key   # 若配置过 Command
 
 发布分为手动构建候选和独立手动发布两步。两条工作流都只支持 `workflow_dispatch`，推送标签不会自动构建、覆盖或发布 Release。
 
-构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.5.2`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
+构建候选：在 GitHub Actions 手动运行 `Release Candidate`（`.github/workflows/release.yml`），输入 `main` 上的完整 40 位提交 SHA 与版本 tag。tag 形如 `v0.5.3`；带连字符的 tag（如 `v0.2.0-rc.1`）会标成预发布，其版本元数据为 `0.2.0`。
 
 工作流会校验提交在 `main` 历史中、两项 CI 检查在该提交成功、`native/Info.plist` 的 `CFBundleShortVersionString` / `CFBundleVersion` 与 tag 版本一致，以及同名标签或 Release（含 Draft）不存在。通过后从指定提交执行 `bash native/package.sh`，生成 zip 与 `.sha256`，创建绑定该提交的未公开 Draft Release。它不推送标签，也不覆盖已有标签或 Release；重复触发同名标签会被拒绝。
 
 本地打出同一个 zip：
 
 ```bash
-APP_VERSION=0.5.2 bash native/package.sh
-# 产物：dist/Wane-0.5.2-macos.zip 与同名的 .sha256
+APP_VERSION=0.5.3 bash native/package.sh
+# 产物：dist/Wane-0.5.3-macos.zip 与同名的 .sha256
 ```
 
 `package.sh` 把 `.app` 写到临时目录，不覆盖 `native/Wane.app`。日常改完 Swift 仍用 `bash native/build.sh`。

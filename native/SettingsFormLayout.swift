@@ -22,6 +22,10 @@ enum SettingsFormLayout {
     static let referenceDockHeight: Double = 64
 
     static let advancedStartsCollapsed = true
+    static let anchorHighlightDuration: TimeInterval = 1.9
+    static let anchorHighlightCornerRadius: Double = 6
+    static let anchorScrollDuration: TimeInterval = 0.3
+    static let anchorTopMarginMin: Double = 20
 
     static let applyTitle = "应用"
     static let saveAndCloseTitle = "保存并关闭"
@@ -101,7 +105,16 @@ enum SettingsFormLayout {
         isInstallingUpdate ? .ignore : .quitWithoutSaving
     }
 
-    static let notificationHelp = "达到预警、危险，或余额低于阈值时各提醒一次。同一重置周期不重复。关掉后不再发送。"
+    static let notificationsEnabledTitle = "开启额度预警通知"
+    static let notificationsDepleteTitle = "即将耗尽提醒"
+    static let notificationsDepleteLeadPrefix = "提前"
+    static let notificationsDepleteLeadTitles = ["15 分钟", "30 分钟", "60 分钟"]
+    static let notificationsResetRecoveryTitle = "满额重置恢复提醒"
+    static let notificationsResetRecoveryHelp = "仅在额度用尽后迎来窗口重置时提醒一次"
+    static let notificationsAuthExpiredTitle = "登录过期提醒"
+    static let notificationChildrenIndent: Double = 20
+    static let notificationSubHelpIndent: Double = 12
+    static let notificationHelp = "达到预警、危险、即将耗尽、满额重置恢复或登录过期时各提醒一次。同一重置周期不重复。关掉后不再发送。"
     static let credentialHelp = "密钥仅写入本机钥匙串，不保存在配置文件中；更换后会立即校验并刷新，无需点击「应用」。"
     static let commandcodeHelp = "API Key 获取路径：commandcode.ai → Studio → API Keys。只存本机钥匙串，不读取命令行登录文件。"
     static let updateHelp = "默认只在菜单提示，点一下打开 Release 页面。勾选并保存后，确认过才会安装，配置和缓存会保留。"
@@ -270,6 +283,9 @@ enum SettingsFormLayout {
         case commandcodeHelp
         case credentialHelp
         case notifications
+        case notificationsDeplete
+        case notificationsResetRecovery
+        case notificationsAuthExpired
         case notificationHelp
         case warn
         case danger
@@ -302,7 +318,11 @@ enum SettingsFormLayout {
             advanced: false,
             rows: [.credential(.cursor), .credential(.deepseek),
                    .credential(.commandcode), .commandcodeHelp, .credentialHelp]),
-        Section(title: "通知", advanced: false, rows: [.notifications, .notificationHelp]),
+        Section(
+            title: "通知",
+            advanced: false,
+            rows: [.notifications, .notificationsDeplete, .notificationsResetRecovery,
+                   .notificationsAuthExpired, .notificationHelp]),
         Section(title: "阈值", advanced: false, rows: [.warn, .danger, .lowBalance]),
         Section(title: "更新", advanced: false, rows: [.autoUpdate, .updateHelp, .checkUpdate, .updateStatus]),
         Section(title: "显示", advanced: false, rows: [.refreshPreset, .showBars, .barWidth]),
@@ -316,6 +336,12 @@ enum SettingsFormLayout {
     enum SaveAction: Equatable {
         case apply
         case saveAndClose
+    }
+
+    /// 设置窗打开时只有全部数据源未配置且未完成引导的纯新用户才自动弹出引导；
+    /// 已完成/跳过引导、已有任意已配置数据源或非自动引导场景，都直接定位到对应配置行。
+    static func shouldPlayOnboardingGuide(isFinished: Bool, allSourcesUnconfigured: Bool, autoShow: Bool) -> Bool {
+        !isFinished && allSourcesUnconfigured && autoShow
     }
 
     /// 只有「保存并关闭」并且写入成功时才关窗口。校验失败或「应用」都不关。
@@ -338,6 +364,36 @@ enum SettingsFormLayout {
         return min(natural, maxContentHeight(visibleHeight: visibleHeight))
     }
 
+    /// 菜单「去设置…」锚点：ChatGPT/Claude/Antigravity 定位数据源行，Cursor/DeepSeek/Command Code 定位凭据行。
+    static func settingsAnchorRow(for source: SourceID) -> Row {
+        switch source {
+        case .codex: return .source(.codex)
+        case .claude: return .source(.claude)
+        case .agy: return .source(.agy)
+        case .cursor: return .credential(.cursor)
+        case .deepseek: return .credential(.deepseek)
+        case .commandcode: return .credential(.commandcode)
+        }
+    }
+
+    static func settingsAnchorRow(forSourceRaw raw: String) -> Row? {
+        guard let source = SourceID(rawValue: raw) else { return nil }
+        return settingsAnchorRow(for: source)
+    }
+
+    /// 将目标行滚动到视口内并尽量居中，顶部至少留 20pt，底部不超过文档末尾。
+    static func anchorScrollOrigin(
+        targetY: Double,
+        targetHeight: Double,
+        viewportHeight: Double,
+        contentHeight: Double
+    ) -> Double {
+        let margin = max(anchorTopMarginMin, (viewportHeight - targetHeight) / 2)
+        let desired = targetY - margin
+        let maxY = max(0, contentHeight - viewportHeight)
+        return min(max(0, desired), maxY)
+    }
+
     static func fieldLabel(for row: Row) -> String {
         switch row {
         case .warn: return "预警"
@@ -350,8 +406,9 @@ enum SettingsFormLayout {
         case .cacheFetch: return "网络缓存（秒）"
         case .refreshPreset: return "刷新频率"
         case .configPath: return "配置文件"
-        case .source, .credential, .commandcodeHelp, .credentialHelp, .notifications, .notificationHelp, .showBars,
-             .autoUpdate, .updateHelp, .checkUpdate, .updateStatus, .advancedHint:
+        case .source, .credential, .commandcodeHelp, .credentialHelp, .notifications, .notificationHelp,
+             .notificationsDeplete, .notificationsResetRecovery, .notificationsAuthExpired,
+             .showBars, .autoUpdate, .updateHelp, .checkUpdate, .updateStatus, .advancedHint:
             return ""
         }
     }

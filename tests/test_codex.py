@@ -322,6 +322,83 @@ class CodexTest(unittest.TestCase):
             proc.wait(timeout=3)
         self.check_tree()
 
+    def test_reset_refill_floor_alignment_and_failure_retention(self):
+        self.cfg["display"] = {"cacheSeconds": {"fetch": 600}}
+        self.tick()
+        t0 = self.now
+        state = report.load_state()
+        self.assertTrue(state["guardrails"]["codex"].get("hadSuccess"))
+        self.assertNotIn("resetRefreshedAt", state["guardrails"]["codex"])
+
+        # TTL 到期但窗口将在 90s 内重置且缓存活跃：连续 2 个 tick 顺延，reset+30s 后首个 tick 抓取
+        state["codex"]["primaryResetsAt"] = t0 + 690
+        report.save_state(state)
+        n0 = len(self.frames())
+        self.tick(600)
+        self.assertEqual(len(self.frames()), n0, "first near-reset tick should defer")
+        self.tick(60)
+        self.assertEqual(len(self.frames()), n0, "second near-reset tick should defer")
+        self.tick(60)
+        self.assertEqual(len(self.frames()), n0 + 3)
+        st = report.load_state()
+        self.assertEqual(st["guardrails"]["codex"]["resetRefreshedAt"], t0 + 690)
+        self.assertTrue(st["guardrails"]["codex"]["hadSuccess"])
+
+        # 300s 硬下限：即使窗口已过重置点 30s，距上次尝试不足 300s 仍拦截
+        t1 = self.now
+        state = report.load_state()
+        state["guardrails"]["codex"].pop("resetRefreshedAt", None)
+        state["codex"]["primaryResetsAt"] = t1 + 100
+        report.save_state(state)
+        n1 = len(self.frames())
+        self.tick(130)
+        self.assertEqual(len(self.frames()), n1, "300s floor must block early reset refill")
+        self.tick(190)
+        self.assertEqual(len(self.frames()), n1 + 3)
+        self.assertEqual(report.load_state()["guardrails"]["codex"]["resetRefreshedAt"], t1 + 100)
+
+        # 上游失败仍保留 resetRefreshedAt，防同一重置点死循环
+        t2 = self.now
+        state = report.load_state()
+        state["codex"]["primaryResetsAt"] = t2 + 400
+        report.save_state(state)
+        n2 = len(self.frames())
+        self.tick(430, mode="offline")
+        st = report.load_state()
+        self.assertEqual(st["guardrails"]["codex"]["resetRefreshedAt"], t2 + 400)
+        self.assertTrue(st["guardrails"]["codex"]["hadSuccess"])
+        self.assertIn("failure", st["guardrails"]["codex"])
+        self.assertGreater(len(self.frames()), n2)
+        n3 = len(self.frames())
+        self.tick(60)
+        self.assertEqual(len(self.frames()), n3)
+        self.assertEqual(report.load_state()["guardrails"]["codex"]["resetRefreshedAt"], t2 + 400)
+
+    def test_reset_refresh_rolls_back_when_revoked_mid_fetch(self):
+        self.cfg["display"] = {"cacheSeconds": {"fetch": 600}}
+        self.tick()
+        t0 = self.now
+        state = report.load_state()
+        state["codex"]["primaryResetsAt"] = t0 + 10
+        report.save_state(state)
+        n0 = len(self.frames())
+        self.tick(310, mode="lock")
+        self.assertEqual(len(self.frames()), n0 + 1)
+        st = report.load_state()
+        self.assertNotIn("resetRefreshedAt", st["guardrails"]["codex"])
+        self.assertEqual(st["guardrails"]["codex"].get("attempt"), t0)
+
+    def test_had_success_marks_successful_sampling_and_survives_auth_pause(self):
+        self.tick()
+        state = report.load_state()
+        self.assertTrue(state["guardrails"]["codex"].get("hadSuccess"))
+        out = self.tick(900, 401)
+        self.assertEqual(out["columns"][0]["value"], "--")
+        state = report.load_state()
+        self.assertNotIn("codex", state)
+        self.assertIn("paused", state["guardrails"]["codex"])
+        self.assertTrue(state["guardrails"]["codex"].get("hadSuccess"))
+
 
 def run():
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(CodexTest)

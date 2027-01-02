@@ -138,9 +138,20 @@ private func deepseekRow(_ total: Double, tone: String) -> [String: Any] {
     ]
 }
 
+private func todayAt(hour: Int, minute: Int) -> Double {
+    let calendar = Calendar.current
+    var components = calendar.dateComponents([.year, .month, .day], from: Date())
+    components.hour = hour
+    components.minute = minute
+    components.second = 0
+    components.timeZone = TimeZone.current
+    return calendar.date(from: components)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+}
+
 /// 完全合成的演示 payload。数值只用于展示，不来自任何真实账户。
 private func syntheticPayload() -> [String: Any] {
     let thinSpace = "\u{200A}"
+    let footerUpdatedAt = todayAt(hour: 9, minute: 41)
     let columns: [[String: Any]] = [
         ["label": "ChatGPT", "value": "42%\(thinSpace)/\(thinSpace)18%", "color": "#3B82F6"],
         ["label": "Claude", "value": "28%\(thinSpace)/\(thinSpace)46%", "color": "#3B82F6"],
@@ -179,8 +190,9 @@ private func syntheticPayload() -> [String: Any] {
     menu.append([
         "kind": "item",
         "refresh": true,
+        "footerRole": "refresh",
         "segments": [
-            segment("上次更新 09:41:00", tone: "secondary"),
+            segment("上次更新 09:41", tone: "secondary"),
             segment(" · 手动刷新"),
         ],
     ])
@@ -191,6 +203,14 @@ private func syntheticPayload() -> [String: Any] {
         "menu": menu,
         "alerts": [Any](),
         "notificationsEnabled": true,
+        "notifyWindows": [Any](),
+        "notifyResetRecovery": true,
+        "manualCooldownUntil": 0,
+        "activeUpdatedAt": footerUpdatedAt,
+        "claudeUpdatedAt": NSNull(),
+        "refreshPreset": "auto",
+        "hasActiveSources": true,
+        "footer": ["footerRole": "refresh"],
     ]
 }
 
@@ -352,7 +372,13 @@ private enum CommandCodeShots {
                 "sourceOrder": ["codex", "claude", "agy", "cursor", "deepseek", "commandcode"],
             ],
             "thresholds": ["warn": 50.0, "danger": 80.0],
-            "notifications": ["enabled": true],
+            "notifications": [
+                "enabled": true,
+                "deplete": true,
+                "depleteLeadMinutes": 30,
+                "resetRecovery": true,
+                "authExpired": true,
+            ],
         ]
         let file = dir.appendingPathComponent("config.json")
         let data = try! JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
@@ -424,6 +450,7 @@ private enum CommandCodeShots {
     }
 
     private static func commandCodeDetailPayload() -> [String: Any] {
+        let footerUpdatedAt = todayAt(hour: 9, minute: 41)
         let menu: [[String: Any]] = [
             sectionTitle("Command Code"),
             metricRow("5小时额度", 0.0, tone: "ok"),
@@ -435,8 +462,9 @@ private enum CommandCodeShots {
             [
                 "kind": "item",
                 "refresh": true,
+                "footerRole": "refresh",
                 "segments": [
-                    segment("上次更新 09:41:00", tone: "secondary"),
+                    segment("上次更新 09:41", tone: "secondary"),
                     segment(" · 手动刷新"),
                 ],
             ],
@@ -447,6 +475,14 @@ private enum CommandCodeShots {
             "menu": menu,
             "alerts": [Any](),
             "notificationsEnabled": true,
+            "notifyWindows": [Any](),
+            "notifyResetRecovery": true,
+            "manualCooldownUntil": 0,
+            "activeUpdatedAt": footerUpdatedAt,
+            "claudeUpdatedAt": NSNull(),
+            "refreshPreset": "auto",
+            "hasActiveSources": true,
+            "footer": ["footerRole": "refresh"],
         ]
     }
 

@@ -17,6 +17,20 @@ enum ConfigStoreError: LocalizedError {
 enum ConfigStore {
     static let defaultCacheFetchSeconds = 300
     static let minimumCacheFetchSeconds = 60
+    static let depleteLeadMinutesOptions = [15, 30, 60]
+    static let defaultDepleteLeadMinutes = 30
+
+    static func normalizeDepleteLeadMinutes(_ value: Any?) -> Int {
+        guard let number = value as? NSNumber, !isBool(number), number.doubleValue.isFinite else {
+            return defaultDepleteLeadMinutes
+        }
+        let doubleValue = number.doubleValue
+        guard doubleValue == doubleValue.rounded(), abs(doubleValue) <= Double(Int.max) else {
+            return defaultDepleteLeadMinutes
+        }
+        let intValue = Int(doubleValue)
+        return depleteLeadMinutesOptions.contains(intValue) ? intValue : defaultDepleteLeadMinutes
+    }
 
     static func configPath(besideScript scriptPath: String) -> String? {
         guard scriptPath.contains("/") else { return nil }
@@ -141,6 +155,10 @@ enum ConfigStore {
         var notificationsEnabled: Bool
         var sourceOrder: [SettingsFormLayout.SourceID]
         var refreshPreset: RefreshPreset = .auto
+        var notificationsDeplete: Bool = true
+        var notificationsDepleteLeadMinutes: Int = 30
+        var notificationsResetRecovery: Bool = true
+        var notificationsAuthExpired: Bool = true
 
         func places(for source: SettingsFormLayout.SourceID) -> SourcePlaces {
             places[source] ?? SourcePlaces(menu: Self.defaultOn(source), detail: Self.defaultOn(source))
@@ -186,6 +204,7 @@ enum ConfigStore {
             let display = root["display"] as? NSDictionary
             let cache = display?["cacheSeconds"] as? NSDictionary
             let thresholds = root["thresholds"] as? NSDictionary
+            let notifications = root["notifications"] as? NSDictionary
             let clamped = ConfigStore.clampCacheFetch(ConfigStore.readNumber(cache?["fetch"], default: defaultCacheFetchSeconds))
             return Form(
                 places: map,
@@ -201,9 +220,13 @@ enum ConfigStore {
                 warn: ConfigStore.readNumber(thresholds?["warn"], default: 50),
                 danger: ConfigStore.readNumber(thresholds?["danger"], default: 80),
                 autoUpdate: ConfigStore.readBool((root["update"] as? NSDictionary)?["auto"], default: false),
-                notificationsEnabled: ConfigStore.readBool((root["notifications"] as? NSDictionary)?["enabled"], default: true),
+                notificationsEnabled: ConfigStore.readBool(notifications?["enabled"], default: true),
                 sourceOrder: SettingsFormLayout.normalizeSourceOrder((display?["sourceOrder"] as? [Any])?.compactMap { $0 as? String }),
                 refreshPreset: ConfigStore.RefreshPreset.parse((root["refreshPreset"] as? String) ?? (display?["refreshPreset"] as? String)),
+                notificationsDeplete: ConfigStore.readBool(notifications?["deplete"], default: true),
+                notificationsDepleteLeadMinutes: ConfigStore.normalizeDepleteLeadMinutes(notifications?["depleteLeadMinutes"]),
+                notificationsResetRecovery: ConfigStore.readBool(notifications?["resetRecovery"], default: true),
+                notificationsAuthExpired: ConfigStore.readBool(notifications?["authExpired"], default: true),
         )
         }
 	
@@ -261,7 +284,12 @@ enum ConfigStore {
             thresholds["warn"] = warn
             thresholds["danger"] = danger
             ConfigStore.child("update", in: root)["auto"] = autoUpdate
-            ConfigStore.child("notifications", in: root)["enabled"] = notificationsEnabled
+            let notifications = ConfigStore.child("notifications", in: root)
+            notifications["enabled"] = notificationsEnabled
+            notifications["deplete"] = notificationsDeplete
+            notifications["depleteLeadMinutes"] = notificationsDepleteLeadMinutes
+            notifications["resetRecovery"] = notificationsResetRecovery
+            notifications["authExpired"] = notificationsAuthExpired
             root["refreshPreset"] = refreshPreset.rawValue
         }
     }

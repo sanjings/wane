@@ -226,6 +226,11 @@ jobs:
           swiftc -parse-as-library -o "$tmp/quota-bar-view-test" \
             native/QuotaBarView.swift native/QuotaBarViewSelfTest.swift
           "$tmp/quota-bar-view-test"
+          swiftc -parse-as-library -o "$tmp/quota-notifier-test" \
+            native/UpdateCheck.swift native/SettingsConfig.swift native/SettingsFormLayout.swift \
+            native/QuotaNotifier.swift native/QuotaNotifierSelfTest.swift \
+            -framework Cocoa -framework UserNotifications
+          "$tmp/quota-notifier-test"
 
           swiftc -D WORKER_SELFTEST -o "$tmp/worker-test" \
             native/main.swift native/MenuDetailLayout.swift native/QuotaBarView.swift \

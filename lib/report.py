@@ -47,6 +47,11 @@ COMMANDCODE_PLAN_MONTHLY_CREDITS = {
     "individual-max": 150.0, "individual-ultra": 300.0, "teams-pro": 40.0,
 }
 COMMANDCODE_WINDOWS = (("fiveHour", "5小时额度"), ("weekly", "周额度"))
+CODEX_MANUAL_RECOVERY_STATUSES = (
+    "未安装 Codex", "未登录 Codex", "已安装，待登录", "登录已过期", "请重新登录 Codex",
+)
+CLAUDE_WAITING_FIRST_SYNC_HINT = "在 Claude Code 对话一次后自动同步"
+CLAUDE_RESET_WAITING_HINT = "已重置，待 Claude Code 下次对话同步"
 SOURCE_ORDER_DEFAULT = ("codex", "claude", "agy", "cursor", "deepseek", "commandcode")
 AGY_TIMEOUT = 30
 AGY_PROBE_TIMEOUT = 5
@@ -89,8 +94,15 @@ DEFAULT_CONFIG = {
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
     "display": {"cacheSeconds": {}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
     "thresholds": {"warn": 50.0, "danger": 80.0},
-    "notifications": {"enabled": True},
+    "notifications": {
+        "enabled": True,
+        "deplete": True,
+        "depleteLeadMinutes": 30,
+        "resetRecovery": True,
+        "authExpired": True,
+    },
 }
+VALID_DEPLETE_LEAD_MINUTES = (15, 30, 60)
 COLOR = {"ok": "#0969DA", "warn": "#FFA500", "danger": "#FF1111", "muted": "#888780", "title": "#444441"}
 LABEL_TAB = 15
 PERCENT_RIGHT = 168
@@ -349,6 +361,16 @@ def normalize_config(user_cfg):
     cfg["claude"] = cl
     cl["mode"] = CLAUDE_MODE_STATUSLINE
     cfg["refreshPreset"] = preset
+    notif = cfg["notifications"] if isinstance(cfg.get("notifications"), dict) else dict(DEFAULT_CONFIG["notifications"])
+    cfg["notifications"] = notif
+    for key in ("enabled", "deplete", "resetRecovery", "authExpired"):
+        if not isinstance(notif.get(key), bool):
+            notif[key] = DEFAULT_CONFIG["notifications"][key]
+    lead = _finite_number(notif.get("depleteLeadMinutes"))
+    if lead is None or lead != int(lead) or int(lead) not in VALID_DEPLETE_LEAD_MINUTES:
+        notif["depleteLeadMinutes"] = 30
+    else:
+        notif["depleteLeadMinutes"] = int(lead)
     return cfg
 
 
@@ -551,13 +573,18 @@ def claude_mode(cfg):
     return CLAUDE_MODE_STATUSLINE
 
 
-def load_claude_statusline_data(now=None):
+def load_claude_statusline_state(now=None):
     try:
         from . import claude_statusline
     except ImportError:
         import claude_statusline
     paths = claude_statusline.resolve_paths(cache_dir=CACHE_DIR)
-    return claude_statusline.load_validated_snapshot(paths=paths, now=now)
+    return claude_statusline.inspect_snapshot_state(paths=paths, now=now)
+
+
+def load_claude_statusline_data(now=None):
+    info = load_claude_statusline_state(now=now)
+    return info.get("snapshot") if info.get("state") == "active" else None
 
 
 def commandcode_service_name(cfg):
@@ -1597,24 +1624,40 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
     last = _finite_number(guard.get("attempt"))
     due = last is None or now - last >= ttl
     # Only reuse a snapshot observed by this worker. A restart loses login continuity.
-    cached = codex_visible(state.get("codex"), now)
-    if not ctx or not cached or ctx.codex_ts != cached.get("ts") or paused:
-        cached = None
+    raw_codex = state.get("codex") if isinstance(state.get("codex"), dict) else None
+    ctx_trusted = bool(ctx and raw_codex and ctx.codex_ts == raw_codex.get("ts") and not paused)
+    cached = codex_visible(raw_codex, now) if ctx_trusted else None
+    raw_for_schedule = raw_codex if ctx_trusted else None
     error = errors.get("codex")
     if paused and not limited:
         error = paused
     if waiting_failure and not error:
         error = waiting_failure["error"]
+    schedule = {"reset_due": False, "align_defer": False, "reset_refreshed_at": None, "clear_refreshed": False}
+    if not manual and not recover:
+        schedule = evaluate_reset_schedule(
+            "codex", raw_for_schedule, now, ttl, guard, refresh_preset(cfg), 300, last)
+        if schedule.get("clear_refreshed") and "resetRefreshedAt" in guard:
+            guard.pop("resetRefreshedAt", None)
+            save_state(state)
+    reset_due = bool(schedule.get("reset_due"))
+    align_defer = bool(schedule.get("align_defer"))
     throttle = manual_throttled(guard, now) or ((manual or recover) and manual_throttled(state, now))
-    if limited or waiting_failure or (paused and not recover) or not allowed() or _stopping or (
-            throttle if manual or recover else not due):
+    auto_blocked = ((not due) or align_defer) and not reset_due
+    if limited or waiting_failure or (paused and not recover) or not allowed() or _stopping or throttle or (
+            not manual and not recover and auto_blocked):
         return cached, error, bool(error and cached), False
 
     prev_attempt = guard.get("attempt")
     prev_manual = guard.get("manualTs")
+    prev_reset = guard.get("resetRefreshedAt")
+    reset_marked = False
     guard["attempt"] = now
     if manual or recover:
         guard["manualTs"] = now
+    if reset_due and schedule.get("reset_refreshed_at") is not None:
+        guard["resetRefreshedAt"] = max(_finite_number(prev_reset) or 0.0, float(schedule["reset_refreshed_at"]))
+        reset_marked = True
     if not save_state(state):
         return cached, paused or "暂时离线", bool(cached), False
     limited_429 = False
@@ -1630,6 +1673,11 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
                 guard.pop("manualTs", None)
             else:
                 guard["manualTs"] = prev_manual
+        if reset_marked:
+            if prev_reset is None:
+                guard.pop("resetRefreshedAt", None)
+            else:
+                guard["resetRefreshedAt"] = prev_reset
         save_state(state)
         return cached, error, bool(error and cached), False
     try:
@@ -1647,6 +1695,8 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
         if _stopping or not allowed():
             return rollback_cancelled()
         error = str(exc)
+        if not (isinstance(guard.get("paused"), str) and guard.get("paused")):
+            guard["pausedAt"] = now
         guard["paused"] = error
         guard.pop("backoff", None)
         _clear_failure(state, "codex")
@@ -1680,6 +1730,7 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
     else:
         guard.pop("paused", None)
         guard.pop("backoff", None)
+        guard["hadSuccess"] = True
         _clear_failure(state, "codex")
         errors.pop("codex", None)
         state["codex"] = snapshot
@@ -1751,7 +1802,12 @@ def parse_agy_usage(stdout, now=None):
     buckets = [found[bid] for bid, _ in AGY_LABELS if bid in found]
     if not buckets:
         raise RuntimeError("没有返回额度")
-    return apply_agy_reset({"ts": time.time(), "buckets": buckets}, now_val)
+    for bucket in buckets:
+        try:
+            bucket["resetsAt"] = int(bucket.get("resetsAt") or 0)
+        except (TypeError, ValueError):
+            bucket["resetsAt"] = 0
+    return {"ts": time.time(), "buckets": buckets}
 
 
 _AGY_CAPABILITY_MEMO = {}
@@ -2366,8 +2422,8 @@ def build_trends(cfg, data_by_source, now, history_dir=None):
         if not isinstance(data, dict) or data.get("error"):
             continue
         try:
-            _, detail = source_places(cfg, source, default=(source not in ("agy", "commandcode")))
-            if not detail:
+            menu, detail = source_places(cfg, source, default=(source not in ("agy", "commandcode")))
+            if not (menu or detail):
                 continue
             metrics = collect_history_metrics(source, data, now)
             if not metrics:
@@ -2547,14 +2603,20 @@ def _read_paused(state, key):
     return paused if isinstance(paused, str) and paused else None
 
 
-def _set_paused(state, key, error):
-    _guardrails_entry(state, key, create=True)["paused"] = str(error)
+def _set_paused(state, key, error, now=None):
+    entry = _guardrails_entry(state, key, create=True)
+    was_paused = entry.get("paused") if isinstance(entry.get("paused"), str) and entry.get("paused") else None
+    entry["paused"] = str(error)
+    now_val = _finite_number(now)
+    if now_val is not None and (not was_paused or _finite_number(entry.get("pausedAt")) is None):
+        entry["pausedAt"] = now_val
 
 
 def _clear_paused(state, key):
     e = _guardrails_entry(state, key)
     if e is not None:
         e.pop("paused", None)
+        e.pop("pausedAt", None)
         _cleanup_guardrails(state, key)
 
 
@@ -2661,6 +2723,122 @@ def _merge_partial_data(key, partial, fallback, now, failed=()):
     return out
 
 
+def _source_window_resets(key, raw):
+    """Return {window_id: resetsAt_seconds} for windows present in a raw snapshot."""
+    out = {}
+    if not isinstance(raw, dict) or raw.get("error"):
+        return out
+    if key == "codex":
+        if raw.get("source") != "app-server-v1":
+            return out
+        for name in ("primary", "secondary"):
+            if _finite_number(raw.get(name + "Pct")) is None:
+                continue
+            r = _finite_number(raw.get(name + "ResetsAt"))
+            if r is not None and r > 0:
+                out[name] = r
+    elif key == "agy":
+        for bucket in raw.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            bid = bucket.get("id")
+            if not isinstance(bid, str) or not bid or _finite_number(bucket.get("usedPct")) is None:
+                continue
+            r = _finite_number(bucket.get("resetsAt"))
+            if r is not None and r > 0:
+                out[bid] = r
+    elif key == "cursor":
+        if (_finite_number(raw.get("modelsPct")) is not None
+                and _finite_number(raw.get("otherPct")) is not None):
+            r = _timestamp_seconds(raw.get("cycleEnd"))
+            if r is not None and r > 0:
+                out["main"] = r
+        grok = raw.get("grok")
+        if isinstance(grok, dict) and _finite_number(grok.get("pct")) is not None:
+            r = _timestamp_seconds(grok.get("resetsAt"))
+            if r is not None and r > 0:
+                out["grok"] = r
+    elif key == "commandcode":
+        for name, _label in COMMANDCODE_WINDOWS:
+            w = raw.get(name)
+            if isinstance(w, dict) and _finite_number(w.get("pct")) is not None:
+                r = _timestamp_seconds(w.get("resetsAt"))
+                if r is not None and r > 0:
+                    out[name] = r
+        monthly = raw.get("monthly")
+        if (isinstance(monthly, dict) and monthly.get("kind") == "percent"
+                and _finite_number(monthly.get("pct")) is not None):
+            r = _timestamp_seconds(monthly.get("resetsAt"))
+            if r is not None and r > 0:
+                out["monthly"] = r
+    elif key == "claude":
+        for name in ("session", "week"):
+            w = raw.get(name)
+            if isinstance(w, dict) and _finite_number(w.get("pct")) is not None:
+                r = _timestamp_seconds(w.get("resetsAt"))
+                if r is not None and r > 0:
+                    out[name] = r
+    return out
+
+
+def evaluate_reset_schedule(key, raw, now, ttl, guard, preset, min_interval, last_ts):
+    """Pure decision for cross-reset refresh and pre-reset alignment.
+
+    Returns a dict with:
+      reset_due: bool            # an expired window needs one targeted fetch
+      target: float | None       # max eligible expired resetsAt
+      reset_refreshed_at: float | None  # monotonic value to persist before fetch
+      align_defer: bool          # defer TTL-due fetch until after a near reset
+      clear_refreshed: bool      # stored resetRefreshedAt invalidated by clock rollback
+    """
+    out = {
+        "reset_due": False,
+        "target": None,
+        "reset_refreshed_at": None,
+        "align_defer": False,
+        "clear_refreshed": False,
+    }
+    now_val = _finite_number(now)
+    if now_val is None:
+        return out
+    guard = guard if isinstance(guard, dict) else {}
+    prev = _finite_number(guard.get("resetRefreshedAt"))
+    if prev is not None and prev > now_val + 86400.0:
+        prev = None
+        out["clear_refreshed"] = True
+    if key in ("claude", "deepseek") or normalize_refresh_preset(preset) == "manual":
+        return out
+    windows = list(_source_window_resets(key, raw).values())
+    if not windows:
+        return out
+    required_gap = 300.0 if key == "codex" else 60.0
+    given_gap = _finite_number(min_interval)
+    if given_gap is not None and given_gap > required_gap:
+        required_gap = given_gap
+    last = _finite_number(last_ts)
+    interval_ok = last is None or (now_val - last) >= required_gap
+    prev_threshold = (prev or 0.0) + 300.0
+    due_targets = []
+    near_reset = False
+    for r in windows:
+        if 0.0 < (r - now_val) <= 90.0:
+            near_reset = True
+        elapsed = now_val - r
+        if 30.0 <= elapsed <= 86400.0 and r > prev_threshold:
+            due_targets.append(r)
+    if due_targets and interval_ok:
+        target = max(due_targets)
+        out["reset_due"] = True
+        out["target"] = target
+        out["reset_refreshed_at"] = max(prev or 0.0, target)
+        return out
+    ttl_val = _finite_number(ttl)
+    ttl_due = ttl_val is None or last is None or (now_val - last) >= ttl_val
+    if ttl_due and near_reset and visible_source_data(key, raw, now_val) is not None:
+        out["align_defer"] = True
+    return out
+
+
 def _failure_fallback(key, fallback, now):
     if not isinstance(fallback, dict) or fallback.get("error"):
         return fallback
@@ -2671,7 +2849,7 @@ def _failure_fallback(key, fallback, now):
 
 def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=None,
                     manual=False, now=None, skip_fetch=False, last_error=None,
-                    recover=False, ttl=None):
+                    recover=False, ttl=None, reset_due=False):
     if not enabled:
         return None, None, False, False
     now_val = time.time() if now is None else float(now)
@@ -2741,11 +2919,29 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
     if (manual or recover) and manual_throttled(guard, now_val):
         return fallback, None, False, False
 
-    if fresh and not manual and not recover:
+    if fresh and not manual and not recover and not reset_due:
         return fallback, None, False, False
 
     previous_manual = guard.get("manualTs")
     marked_manual = False
+    previous_reset = guard.get("resetRefreshedAt")
+    reset_marked = False
+    if reset_due:
+        target = None
+        if isinstance(reset_due, bool):
+            prev_num = _finite_number(previous_reset)
+            threshold = (prev_num or 0.0) + 300.0
+            candidates = [
+                r for r in _source_window_resets(key, cached).values()
+                if 30.0 <= (now_val - r) <= 86400.0 and r > threshold
+            ]
+            if candidates:
+                target = max(candidates)
+        else:
+            target = _finite_number(reset_due)
+        if target is not None:
+            guard["resetRefreshedAt"] = max(_finite_number(previous_reset) or 0.0, target)
+            reset_marked = True
     def undo_manual():
         if marked_manual:
             if previous_manual is None:
@@ -2753,6 +2949,12 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             else:
                 guard["manualTs"] = previous_manual
             _cleanup_guardrails(state, key)
+    def undo_reset():
+        if reset_marked:
+            if previous_reset is None:
+                guard.pop("resetRefreshedAt", None)
+            else:
+                guard["resetRefreshedAt"] = previous_reset
     try:
         _check_refresh_allowed()
         if manual or recover:
@@ -2762,13 +2964,17 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         # 采集完成后再复核一次：中途撤权/断网/退出取得的迟到结果不得落盘。
         _check_refresh_allowed()
     except RefreshCancelled:
+        undo_reset()
         undo_manual()
         return fallback, None, False, False
     except InterruptedError:
+        undo_reset()
+        undo_manual()
         fb = _failure_fallback(key, fallback, now_val)
         return (fb, last_error, bool(last_error and fb), False) if fb else (None, last_error, False, False)
     except PartialFailure as exc:
         if not _refresh_allowed():
+            undo_reset()
             undo_manual()
             return fallback, None, False, False
         status = getattr(exc, "status", None)
@@ -2799,6 +3005,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         return (fb, str(exc), True, False) if fb else (None, str(exc), False, False)
     except CredentialError as exc:
         if not _refresh_allowed():
+            undo_reset()
             undo_manual()
             return fallback, None, False, False
         status = getattr(exc, "status", None)
@@ -2806,7 +3013,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             if key == "agy":
                 _clear_backoff(state, key)
                 _clear_failure(state, key)
-                _set_paused(state, key, str(exc))
+                _set_paused(state, key, str(exc), now_val)
             elif current_cid:
                 _set_circuit(state, key, status, current_cid, str(exc), now_val)
             _clear_backoff(state, key)
@@ -2815,12 +3022,13 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         if key == "agy":
             _clear_backoff(state, key)
             _clear_failure(state, key)
-            _set_paused(state, key, str(exc))
+            _set_paused(state, key, str(exc), now_val)
         else:
             _clear_failure(state, key)
         return None, str(exc), False, True
     except Exception as exc:
         if not _refresh_allowed():
+            undo_reset()
             undo_manual()
             return fallback, None, False, False
         status = getattr(exc, "status", None)
@@ -3038,20 +3246,175 @@ def _col_source_id(col):
     return {"ChatGPT": "codex", "Claude": "claude", "Antigravity": "agy", "Cursor": "cursor", "DeepSeek": "deepseek", "CommandCode": "commandcode", "Command Code": "commandcode"}.get(lbl)
 
 
+def build_notify_windows(cfg, data_by_source, stale_flags, now):
+    """构造满额重置恢复提醒可用的滚动窗口（排除 DeepSeek 余额与 Command Code 月度）。"""
+    import notify
+    windows = []
+    data = data_by_source if isinstance(data_by_source, dict) else {}
+    stale = stale_flags if isinstance(stale_flags, dict) else {}
+    now_val = _finite_number(now)
+    now_val = time.time() if now_val is None else now_val
+
+    def add(key, source, metric, pct_val, cycle_raw, exceeded=False):
+        pct_num = _finite_number(pct_val)
+        if pct_num is None:
+            return
+        cycle = "" if cycle_raw in (None, "") else notify.cycle_token(cycle_raw)
+        windows.append({
+            "key": key,
+            "source": source,
+            "metric": metric,
+            "pct": float(pct_num),
+            "exceeded": bool(exceeded),
+            "cycle": cycle,
+        })
+
+    codex = data.get("codex")
+    if not stale.get("codex") and isinstance(codex, dict) and not codex.get("error"):
+        for key, label, sk in (
+            ("codex.primary", "5小时额度", "primary"),
+            ("codex.secondary", "周额度", "secondary"),
+        ):
+            add(key, "ChatGPT", label, codex.get(sk + "Pct"), codex.get(sk + "ResetsAt"))
+
+    claude = data.get("claude")
+    if not stale.get("claude") and isinstance(claude, dict) and not claude.get("error"):
+        for key, label in (("session", "5小时额度"), ("week", "周额度"), ("extra", "额外用量")):
+            window = claude.get(key)
+            if isinstance(window, dict):
+                add("claude." + key, "Claude", label, window.get("pct"), window.get("resetsAt"),
+                    exceeded=window.get("exceeded") is True)
+        for model in claude.get("models") or []:
+            if not isinstance(model, dict):
+                continue
+            add(model.get("key") or "claude.model", "Claude", model.get("label") or "模型",
+                model.get("pct"), model.get("resetsAt"), exceeded=model.get("exceeded") is True)
+
+    agy = data.get("agy")
+    if not stale.get("agy") and isinstance(agy, dict) and not agy.get("error"):
+        for bucket in agy.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            bid = str(bucket.get("id") or "额度")
+            add("agy." + bid, "Antigravity", str(bucket.get("label") or bid),
+                bucket.get("usedPct"), bucket.get("resetsAt"), exceeded=bucket.get("exceeded") is True)
+
+    cursor = data.get("cursor")
+    if not stale.get("cursor") and isinstance(cursor, dict) and not cursor.get("error"):
+        has_main = (_finite_number(cursor.get("modelsPct")) is not None
+                    and _finite_number(cursor.get("otherPct")) is not None)
+        cycle_end = cursor.get("cycleEnd")
+        if has_main:
+            if _finite_number(cursor.get("totalPct")) is not None:
+                add("cursor.total", "Cursor", "合计", cursor.get("totalPct"), cycle_end)
+            add("cursor.models", "Cursor", "Cursor Models", cursor.get("modelsPct"), cycle_end)
+            add("cursor.other", "Cursor", "Others Models", cursor.get("otherPct"), cycle_end)
+        grok = cursor.get("grok")
+        if isinstance(grok, dict):
+            add("cursor.grok", "Cursor", "Grok Bot", grok.get("pct"), grok.get("resetsAt"),
+                exceeded=grok.get("exceeded") is True)
+
+    commandcode = data.get("commandcode")
+    if not stale.get("commandcode") and isinstance(commandcode, dict) and not commandcode.get("error"):
+        for key, label in COMMANDCODE_WINDOWS:
+            window = commandcode_active_window(commandcode.get(key), now_val)
+            if window is not None:
+                add("commandcode." + key, "Command Code", label, window["pct"],
+                    window.get("resetsAt"), exceeded=window.get("exceeded") is True)
+    return windows
+
+
+def _manual_cooldown_until(now, guardrails, state=None, extra_manual_ts=None):
+    stamps = []
+    now_val = _finite_number(now)
+
+    def take(value):
+        num = _finite_number(value)
+        if num is not None and (now_val is None or 0 <= now_val - num):
+            stamps.append(num)
+
+    if isinstance(state, dict):
+        take(state.get("manualTs"))
+    take(extra_manual_ts)
+    if isinstance(guardrails, dict):
+        for entry in guardrails.values():
+            if isinstance(entry, dict):
+                take(entry.get("manualTs"))
+    if not stamps:
+        return 0.0
+    return max(stamps) + float(MANUAL_THROTTLE_SECONDS)
+
+
+def _footer_time_label(ts, now, with_date=True):
+    stamp = _finite_number(ts)
+    if stamp is None or stamp <= 0:
+        return None
+    dt = datetime.fromtimestamp(stamp)
+    now_dt = datetime.fromtimestamp(now)
+    if with_date and dt.date() != now_dt.date():
+        return dt.strftime("%m/%d %H:%M")
+    return dt.strftime("%H:%M")
+
+
+def _footer_segments(ts, now, has_active, preset, claude_enabled=False):
+    label = _footer_time_label(ts, now)
+    if label is None:
+        return [{"text": "暂无数据", "tone": "secondary"}, {"text": " · 手动刷新"}]
+    if has_active:
+        if preset == "manual":
+            same_day = datetime.fromtimestamp(ts).date() == datetime.fromtimestamp(now).date()
+            prefix = ("仅手动 · 上次更新 %s" % label) if same_day else ("仅手动 · %s" % label)
+        else:
+            prefix = "上次更新 %s" % label
+        return [{"text": prefix, "tone": "secondary"}, {"text": " · 手动刷新"}]
+    if claude_enabled:
+        return [{"text": "Claude 同步于 %s" % label, "tone": "secondary"}, {"text": " · 重新读取"}]
+    return [{"text": "暂无数据", "tone": "secondary"}, {"text": " · 手动刷新"}]
+
+
 def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err, deepseek_stale,
                   codex, codex_err, codex_stale, claude=None, claude_err=None, claude_stale=False,
                   agy=None, agy_err=None, agy_stale=False, credentials=None, trends=None,
-                  commandcode=None, commandcode_err=None, commandcode_stale=False):
+                  commandcode=None, commandcode_err=None, commandcode_stale=False,
+                  reset_raw=None, guardrails=None, claude_state=None,
+                  state=None, agy_last_success_at=None, cred_ids=None):
     now = time.time()
+    if guardrails is None and isinstance(state, dict) and isinstance(state.get("guardrails"), dict):
+        guardrails = state.get("guardrails")
+    if agy_last_success_at is None and isinstance(state, dict):
+        agy_last_success_at = state.get("agyLastSuccessAt")
     warn, danger = float(cfg["thresholds"]["warn"]), float(cfg["thresholds"]["danger"])
     low_bal = float(cfg["deepseek"]["lowBalanceThreshold"])
     width, show_bars = int(cfg["display"]["barWidth"]), bool(cfg["display"]["showBars"])
     places = {k: source_places(cfg, k, default=(k not in ("agy", "commandcode"))) for k in SOURCE_ORDER_DEFAULT}
+    raw_inputs = {
+        "codex": codex, "claude": claude, "cursor": cursor, "deepseek": deepseek,
+        "agy": agy, "commandcode": commandcode,
+    }
+    if isinstance(reset_raw, dict):
+        for k, v in reset_raw.items():
+            if k in raw_inputs and isinstance(v, dict):
+                raw_inputs[k] = v
     codex = codex_visible(codex, now)
     cursor = visible_source_data("cursor", cursor, now)
     claude = visible_source_data("claude", claude, now)
     agy = visible_source_data("agy", agy, now)
     commandcode = visible_source_data("commandcode", commandcode, now)
+    expired_maps = {}
+    for _src in ("codex", "claude", "agy", "cursor", "commandcode"):
+        _resets = _source_window_resets(_src, raw_inputs.get(_src))
+        expired_maps[_src] = {k: r for k, r in _resets.items() if r <= now}
+    if isinstance(claude_state, dict):
+        _claude_state_name = claude_state.get("state")
+        _claude_expired = [w for w in (claude_state.get("expiredWindows") or []) if w in ("session", "week")]
+        if _claude_state_name == "active" and _claude_expired:
+            for w in _claude_expired:
+                expired_maps["claude"].setdefault(w, 0.0)
+        elif _claude_state_name == "expired":
+            for w in (_claude_expired or ["session", "week"]):
+                expired_maps["claude"].setdefault(w, 0.0)
+        elif _claude_state_name in ("disabled", "waiting_first_sync"):
+            expired_maps["claude"] = {}
     cc_windows = commandcode_active_windows(commandcode, now)
     cc_err = commandcode_err or (commandcode.get("error") if isinstance(commandcode, dict) else None)
     ds_low, ds_unavail = deepseek_balance_state(deepseek, low_bal)
@@ -3083,8 +3446,12 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             if valid:
                 value = "\u200a/\u200a".join("--" if v is None else "%d%%" % int(round(v)) for v in values)
                 add_col("Antigravity", value, level(max(valid), warn, danger))
+            elif expired_maps["agy"]:
+                add_col("Antigravity", "--", "muted")
         elif agy_err:
             add_col("Antigravity", "--", "danger")
+        elif expired_maps["agy"]:
+            add_col("Antigravity", "--", "muted")
     if places["cursor"][0]:
         if cursor:
             has_main = _finite_number(cursor.get("modelsPct")) is not None and _finite_number(cursor.get("otherPct")) is not None
@@ -3101,8 +3468,12 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                 lv = max(lv, float(gp)) if lv is not None else float(gp)
             if lv is not None:
                 add_col("Cursor / Grok Bot" if gp is not None else "Cursor", val, level(lv, warn, danger))
+            elif expired_maps["cursor"]:
+                add_col("Cursor", "--", "muted")
         elif cursor_err:
             add_col("Cursor", "--", "danger")
+        elif expired_maps["cursor"]:
+            add_col("Cursor", "--", "muted")
     if places["deepseek"][0]:
         if deepseek and deepseek.get("total"):
             add_col("DeepSeek", "%s%s" % (currency_symbol(deepseek.get("currency")), deepseek["total"]), "danger" if (ds_low or ds_unavail) else "ok")
@@ -3117,7 +3488,9 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             value = "\u200a/\u200a".join("--" if v is None else "%d%%" % int(round(v)) for v in values)
             add_col("CommandCode", value, tone)
         elif commandcode or cc_err:
-            add_col("CommandCode", "--", "danger")
+            add_col("CommandCode", "--", "danger" if cc_err else "muted")
+        elif expired_maps["commandcode"]:
+            add_col("CommandCode", "--", "muted")
 
     order = source_order(cfg)
     rank = {k: i for i, k in enumerate(order)}
@@ -3144,6 +3517,37 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         return e
     def note(title, tone="secondary"):
         return item(title, tone=tone, style="note", size=12, tabs=[LABEL_TAB])
+    _preset_now = refresh_preset(cfg)
+    _guard_map = guardrails if isinstance(guardrails, dict) else {}
+    def reset_hint_text(source):
+        if not expired_maps.get(source):
+            return None
+        if source == "claude":
+            return CLAUDE_RESET_WAITING_HINT
+        if _preset_now == "manual":
+            return "已重置，待手动刷新"
+        g = _guard_map.get(source) if isinstance(_guard_map, dict) else None
+        if isinstance(g, dict) and g:
+            if isinstance(g.get("circuit"), dict):
+                return None
+            paused_msg = g.get("paused")
+            if isinstance(paused_msg, str) and paused_msg:
+                return None
+            gstate = {"guardrails": {source: g}}
+            if _backoff_active(_read_backoff(gstate, source), now):
+                return None
+            if _failure_active(_read_failure(gstate, source), now):
+                return None
+        return "已重置，稍后自动更新"
+    def insert_reset_hint(blk, source, last_expired_idx):
+        hint = reset_hint_text(source)
+        if not hint:
+            return
+        row = note("\t" + hint)
+        if last_expired_idx is None:
+            blk.append(row)
+        else:
+            blk.insert(last_expired_idx + 1, row)
     def reset_row(resets_at, label="重置时间"):
         return note("\t%s  %s · %s" % (label, fmt_clock(resets_at), countdown(resets_at * 1000, with_minutes=False)))
     stale_flags = {
@@ -3182,62 +3586,112 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     if places["codex"][1]:
         blk = blocks["codex"]
         blk.extend([sep, section_title("ChatGPT")])
-        if codex_err or not codex:
+        exp_codex = expired_maps["codex"]
+        show_codex_windows = bool(codex) or bool(exp_codex)
+        codex_manual_recovery = str(codex_err or "") in CODEX_MANUAL_RECOVERY_STATUSES
+        if codex_err or not show_codex_windows:
             line = codex_status
             if codex:
                 stamp = datetime.fromtimestamp(codex["ts"])
                 line += " · 快照于 " + stamp.strftime("%H:%M" if stamp.date() == datetime.fromtimestamp(time.time()).date() else "%m/%d %H:%M")
             blk.append(note(line))
+            if codex_manual_recovery:
+                blk.append(item("去设置…", action="open-settings", source="codex"))
+        last_expired_idx = None
         for key, label in (("primary", "5小时额度"), ("secondary", "周额度")):
             if codex and key + "Pct" in codex:
                 append_window(blk, "codex", key, label, codex[key + "Pct"], codex.get(key + "ResetsAt") or 0, suppress_trend=codex_stale)
-            elif codex:
+                if key in exp_codex:
+                    last_expired_idx = len(blk) - 1
+            elif show_codex_windows:
                 blk.append(note("\t" + label + "  --"))
+                if key in exp_codex:
+                    last_expired_idx = len(blk) - 1
+        insert_reset_hint(blk, "codex", last_expired_idx)
 
     if places["claude"][1]:
         blk = blocks["claude"]
         if claude_mode(cfg) == CLAUDE_MODE_STATUSLINE:
-            blk.extend([sep, section_title("Claude")])
-            for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
-                w = claude.get(k) if isinstance(claude, dict) and not claude.get("error") else None
-                pct = _window_pct(w)
-                if pct is not None:
-                    append_window(blk, "claude", k, lbl, pct, w.get("resetsAt") or 0)
-                else:
+            claude_state_name = claude_state.get("state") if isinstance(claude_state, dict) else None
+            if claude_state_name == "disabled":
+                blk.append(sep)
+                blk.append({"kind": "item", "style": "title", "segments": [
+                    {"text": "Claude", "tone": "title", "emphasis": "semibold"},
+                    {"text": " · 未启用 statusLine", "tone": "secondary"},
+                ]})
+                blk.append(item("去设置…", action="open-settings", source="claude"))
+            elif claude_state_name == "waiting_first_sync":
+                blk.extend([sep, section_title("Claude")])
+                blk.append(note("\t5小时额度  --"))
+                blk.append(note("\t周额度  --"))
+                blk.append(note("\t" + CLAUDE_WAITING_FIRST_SYNC_HINT))
+            elif claude_state_name == "expired":
+                blk.extend([sep, section_title("Claude")])
+                claude_expired = [w for w in (claude_state.get("expiredWindows") or []) if w in ("session", "week")]
+                ordered = [(k, lbl) for k, lbl in (("session", "5小时额度"), ("week", "周额度"))
+                           if k in claude_expired]
+                if not ordered:
+                    ordered = [("session", "5小时额度"), ("week", "周额度")]
+                for _, lbl in ordered:
                     blk.append(note("\t" + lbl + "  --"))
+                blk.append(note("\t" + CLAUDE_RESET_WAITING_HINT))
+            else:
+                blk.extend([sep, section_title("Claude")])
+                exp_claude = expired_maps["claude"]
+                last_expired_idx = None
+                for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
+                    w = claude.get(k) if isinstance(claude, dict) and not claude.get("error") else None
+                    pct = _window_pct(w)
+                    if pct is not None:
+                        append_window(blk, "claude", k, lbl, pct, w.get("resetsAt") or 0)
+                    else:
+                        blk.append(note("\t" + lbl + "  --"))
+                    if k in exp_claude:
+                        last_expired_idx = len(blk) - 1
+                insert_reset_hint(blk, "claude", last_expired_idx)
         # 旧 sessionKey 渠道已下线：仅 statusLine 被动路径
 
     if places["agy"][1]:
         blk = blocks["agy"]
-        if agy and agy.get("buckets"):
+        exp_agy = expired_maps["agy"]
+        if (agy and agy.get("buckets")) or exp_agy:
             blk.extend([sep, section_title("Antigravity")])
-            by_id = {b.get("id"): b for b in agy["buckets"] if isinstance(b, dict) and b.get("id")}
+            by_id = {b.get("id"): b for b in (agy or {}).get("buckets") or [] if isinstance(b, dict) and b.get("id")}
+            active_ids = set(by_id) | set(exp_agy)
             paired_active = {
                 bid
                 for pair in (("gemini-5h", "gemini-weekly"), ("3p-5h", "3p-weekly"))
-                if any(k in by_id for k in pair)
+                if any(k in active_ids for k in pair)
                 for bid in pair
             }
             rendered = set()
+            last_expired_idx = None
             for bid, label in AGY_LABELS:
                 b = by_id.get(bid)
                 if b is not None:
                     append_window(blk, "agy", _agy_bucket_series_key(b), b["label"], b["usedPct"], b.get("resetsAt") or 0)
                     rendered.add(bid)
-                elif bid in paired_active:
+                    if bid in exp_agy:
+                        last_expired_idx = len(blk) - 1
+                elif bid in active_ids or bid in paired_active:
                     blk.append(note("\t" + label + "  --"))
                     rendered.add(bid)
-            for b in agy["buckets"]:
+                    if bid in exp_agy:
+                        last_expired_idx = len(blk) - 1
+            for b in (agy or {}).get("buckets") or []:
                 if isinstance(b, dict) and b.get("id") not in rendered:
                     append_window(blk, "agy", _agy_bucket_series_key(b), b["label"], b["usedPct"], b.get("resetsAt") or 0)
+            insert_reset_hint(blk, "agy", last_expired_idx)
         elif agy_err:
             blk.extend([sep] + empty_rows("Antigravity 不可用", agy_err, AGY_SETUP_HINT, source="agy"))
 
     if places["cursor"][1]:
         blk = blocks["cursor"]
-        if cursor:
+        exp_cursor = expired_maps["cursor"]
+        if cursor or exp_cursor:
             blk.append(sep)
-            has_main = _finite_number(cursor.get("modelsPct")) is not None and _finite_number(cursor.get("otherPct")) is not None
+            has_main = _finite_number((cursor or {}).get("modelsPct")) is not None and _finite_number((cursor or {}).get("otherPct")) is not None
+            last_expired_idx = None
             if has_main:
                 total_pct = cursor.get("totalPct")
                 if total_pct is None:
@@ -3259,32 +3713,41 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                     start_s = _timestamp_seconds(cursor.get("cycleStart")) or 0
                     blk.append(note("\t计费周期  %s → %s" % (fmt_clock(start_s), fmt_clock(end_s))))
                     blk.append(note("\t重置倒计时  %s" % countdown(end_s * 1000)))
-            grok = cursor.get("grok")
+            elif "main" in exp_cursor:
+                blk.append(section_title(read_cursor_plan_label()))
+                blk.append(note("\tCursor Models  --"))
+                blk.append(note("\tOthers Models  --"))
+                last_expired_idx = len(blk) - 1
+            grok = cursor.get("grok") if isinstance(cursor, dict) else None
             if isinstance(grok, dict) and grok.get("pct") is not None and _window_live(grok, now):
                 append_window(blk, "cursor", "grok", "Grok Bot", float(grok["pct"]), _timestamp_seconds(grok.get("resetsAt")) or 0)
-            exp = cursor.get("tokenExp")
-            segs = []
+                if "grok" in exp_cursor:
+                    last_expired_idx = len(blk) - 1
+            elif "grok" in exp_cursor:
+                blk.append(note("\tGrok Bot  --"))
+                last_expired_idx = len(blk) - 1
+            token_src = cursor if isinstance(cursor, dict) else raw_inputs.get("cursor")
+            exp = token_src.get("tokenExp") if isinstance(token_src, dict) else None
             if exp:
                 left, txt = exp - time.time(), fmt_clock(exp)
                 if left <= 0:
-                    st_txt, st_tone = "Token 已过期  %s" % txt, "danger"
+                    segs = [{"text": "\tToken 已过期  %s" % txt, "tone": "danger"}, {"text": " · 更换 token"}]
                 elif left < 7 * 86400:
-                    st_txt, st_tone = "Token %d 天后过期  %s" % (left // 86400, txt), "warn"
+                    segs = [{"text": "\tToken %d 天后过期  %s" % (left // 86400, txt), "tone": "warn"}, {"text": " · 更换 token"}]
                 else:
-                    st_txt, st_tone = "Token 有效至  %s" % txt, "secondary"
-                segs = [{"text": "\t" + st_txt, "tone": st_tone}, {"text": " · 更换 token"}]
-            else:
-                segs = [{"text": "\t更换 token"}]
-            blk.append({"kind": "item", "action": "configure-cursor-token", "style": "note", "size": 12, "tabs": [LABEL_TAB], "segments": segs})
+                    segs = []
+                if segs:
+                    blk.append({"kind": "item", "action": "configure-cursor-token", "style": "note", "size": 12, "tabs": [LABEL_TAB], "segments": segs})
+            insert_reset_hint(blk, "cursor", last_expired_idx)
         elif cursor_err:
-            blk.extend([sep] + empty_rows("Cursor 不可用", cursor_err, "配置 Cursor token", action="configure-cursor-token", source="cursor"))
+            blk.extend([sep] + empty_rows("Cursor 不可用", cursor_err, "配置 Cursor token", action="configure-cursor-token"))
 
     if places["deepseek"][1]:
         blk = blocks["deepseek"]
         blk.append(sep)
         ds_err = deepseek_err or (deepseek or {}).get("error") or (None if deepseek else "读取失败")
         if ds_err:
-            blk.extend(empty_rows("DeepSeek 不可用", ds_err, "配置 DeepSeek 密钥", action="configure-deepseek-key", service=cfg["deepseek"]["keychainService"], source="deepseek"))
+            blk.extend(empty_rows("DeepSeek 不可用", ds_err, "配置 DeepSeek 密钥", action="configure-deepseek-key", service=cfg["deepseek"]["keychainService"]))
         else:
             sym = currency_symbol(deepseek.get("currency"))
             amt_tone = "danger" if ds_unavail else ("warn" if ds_low else "ok")
@@ -3303,6 +3766,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
 
     if places["commandcode"][1]:
         blk = blocks["commandcode"]
+        exp_cc = expired_maps["commandcode"]
         monthly = commandcode.get("monthly") if isinstance(commandcode, dict) else None
         m_row = None
         if isinstance(monthly, dict) and monthly.get("kind") == "percent" and _finite_number(monthly.get("pct")) is not None:
@@ -3312,7 +3776,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             m_row = {"kind": "item", "style": "metric", "tabs": [LABEL_TAB], "tabsRight": [PERCENT_RIGHT], "segments": [
                 {"text": "\t月度余额", "tone": "label"}, {"text": "\t%s" % format_credits(monthly["remaining"]), "tone": "label", "tabular": True},
             ]}
-        if not cc_windows and m_row is None:
+        if not cc_windows and m_row is None and not exp_cc:
             if cc_err:
                 blk.append(sep)
                 if "未配置" in cc_err or "密钥为空" in cc_err:
@@ -3326,19 +3790,28 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                 blk.extend([sep] + empty_rows("Command Code 不可用", "没有可展示的额度", source="commandcode"))
         else:
             blk.extend([sep, section_title("Command Code")])
-            if cc_windows:
+            last_expired_idx = None
+            if cc_windows or any(k in exp_cc for k, _ in COMMANDCODE_WINDOWS):
                 cc_by_key = {k: w for k, _, w in cc_windows}
                 for k, lbl in COMMANDCODE_WINDOWS:
                     w = cc_by_key.get(k)
                     if w is not None:
                         append_window(blk, "commandcode", k, lbl, w["pct"], _finite_number(w.get("resetsAt")) or 0, forced_tone=("danger" if w["exceeded"] else level(w["pct"], warn, danger)), suppress_trend=commandcode_trend_suppressed(w))
+                        if k in exp_cc:
+                            last_expired_idx = len(blk) - 1
                     else:
                         blk.append(note("\t" + lbl + "  --"))
+                        if k in exp_cc:
+                            last_expired_idx = len(blk) - 1
             if m_row is not None:
                 blk.append(m_row)
                 m_reset = _finite_number(monthly.get("resetsAt")) if (isinstance(monthly, dict) and monthly.get("kind") == "percent") else None
                 if m_reset and m_reset > now:
                     blk.append(reset_row(m_reset, label="月结时间"))
+            elif "monthly" in exp_cc:
+                blk.append(note("\t月度额度  --"))
+                last_expired_idx = len(blk) - 1
+            insert_reset_hint(blk, "commandcode", last_expired_idx)
 
     menu = [row for k in order for row in blocks[k]] + [sep]
     sources_map = {
@@ -3351,32 +3824,64 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     if any(st and any(places[k]) for k, (_, st) in sources_map.items() if k != "codex"):
         menu.append(item("数据为缓存值（刷新失败）", tone="warn", style="note", size=12))
     shown = {k: (d if (places[k][0] or places[k][1]) else None) for k, (d, _) in sources_map.items()}
-    data_ts = latest_ts(*shown.values())
-    updated_text = ("上次更新 %s" % datetime.fromtimestamp(data_ts).strftime("%H:%M:%S")) if data_ts is not None else "暂无数据"
-    menu.append({"kind": "item", "refresh": True, "segments": [{"text": updated_text, "tone": "secondary"}, {"text": " · 手动刷新"}]})
+    active_keys = tuple(k for k in SOURCE_ORDER_DEFAULT if k != "claude")
+    has_active_sources = any(places[k][0] or places[k][1] for k in active_keys)
+    claude_enabled = places["claude"][0] or places["claude"][1]
+    active_updated_at = latest_ts(*(shown.get(k) for k in active_keys)) if has_active_sources else None
+    claude_updated_at = None
+    if claude_enabled:
+        for candidate in (raw_inputs.get("claude"), shown.get("claude")):
+            if isinstance(candidate, dict) and not candidate.get("error"):
+                ts_val = _finite_number(candidate.get("ts"))
+                if ts_val is not None and ts_val > 0:
+                    claude_updated_at = ts_val
+                    break
+    primary_ts = active_updated_at if has_active_sources else claude_updated_at
+    footer_segments = _footer_segments(primary_ts, now, has_active_sources, _preset_now, claude_enabled)
+    menu.append({
+        "kind": "item", "refresh": True, "footerRole": "refresh",
+        "segments": footer_segments,
+    })
+    notify_windows = build_notify_windows(cfg, shown, stale_flags, now)
+    manual_cooldown_until = _manual_cooldown_until(now, _guard_map, state=state)
 
-    notify_on, alert_list = True, []
+    if credentials is None:
+        credential_state = state if isinstance(state, dict) else ({"guardrails": _guard_map} if _guard_map else None)
+        credentials = build_credential_states(
+            cfg, cursor=cursor, cursor_err=cursor_err, deepseek=deepseek, deepseek_err=deepseek_err,
+            claude=claude, claude_err=claude_err, commandcode=commandcode, commandcode_err=commandcode_err,
+            cred_ids=cred_ids, state=credential_state,
+        )
+
+    notify_on, alert_list, notify_reset_recovery = True, [], True
     try:
         import notify
         notify_on = notify.notifications_enabled(cfg)
+        notify_reset_recovery = notify.notification_settings(cfg)["resetRecovery"]
         alert_cursor = None if cursor_stale or cursor_err else shown["cursor"]
         alert_deepseek = None if deepseek_stale or deepseek_err else shown["deepseek"]
         alert_claude = None if claude_stale or claude_err else shown["claude"]
         alert_agy = None if agy_stale or agy_err else shown["agy"]
         alert_commandcode = None if commandcode_stale or commandcode_err else shown["commandcode"]
         alert_codex = None if codex_stale or codex_err else shown["codex"]
-        alert_list = notify.collect_alerts(cfg, alert_cursor, alert_deepseek, alert_codex, level, alert_claude, alert_agy, alert_commandcode)
+        alert_list = notify.collect_alerts(
+            cfg, alert_cursor, alert_deepseek, alert_codex, level, alert_claude, alert_agy, alert_commandcode,
+            trends=trends,
+            guardrails=_guard_map,
+            credentials=credentials,
+            agy_last_success_at=agy_last_success_at,
+        )
     except Exception:
         alert_list = []
 
-    if credentials is None:
-        credentials = build_credential_states(
-            cfg, cursor=cursor, cursor_err=cursor_err, deepseek=deepseek, deepseek_err=deepseek_err,
-            claude=claude, claude_err=claude_err, commandcode=commandcode, commandcode_err=commandcode_err,
-        )
     return {
         "codexStatus": codex_status, "updatedAtEpoch": time.time(), "stale": stale, "columns": columns, "menu": menu,
         "sourceOrder": order, "notificationsEnabled": notify_on, "alerts": alert_list, "credentials": credentials,
+        "notifyWindows": notify_windows, "notifyResetRecovery": notify_reset_recovery,
+        "manualCooldownUntil": manual_cooldown_until,
+        "activeUpdatedAt": active_updated_at, "claudeUpdatedAt": claude_updated_at,
+        "refreshPreset": _preset_now, "hasActiveSources": has_active_sources,
+        "footer": {"footerRole": "refresh"},
     }
 
 
@@ -3600,16 +4105,21 @@ def _refresh(manual, ctx, recover_codex, allowed):
     cache_hits = {k: False for k in SOURCE_ORDER_DEFAULT}
     fetched_ok = {k: False for k in SOURCE_ORDER_DEFAULT}
     fetched_raw = {}
+    claude_status_info = {}
     sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in guarded_keys}
 
     def run_one(k):
         if k == "claude" and claude_is_sl:
-            snap = load_claude_statusline_data(now=now)
+            info = load_claude_statusline_state(now=now)
+            claude_status_info.clear()
+            claude_status_info.update(info)
+            snap = info.get("snapshot") if info.get("state") == "active" else None
             fetched_ok["claude"] = bool(snap)
             return snap, None, False, False
         if k in net_keys or k == "agy":
             ttl_k = source_fetch_seconds(cfg, k)
-            cache_hits[k] = bool(enabled[k] and not skip_net and not manual_net and fresh_map[k] and cached(k) is not None)
+            raw_k = cached(k)
+            cache_hits[k] = bool(enabled[k] and not skip_net and not manual_net and fresh_map[k] and raw_k is not None)
 
             def wrapped_fetch():
                 data = fetchers[k]()
@@ -3620,10 +4130,27 @@ def _refresh(manual, ctx, recover_codex, allowed):
 
             if k == "agy" and not enabled[k]:
                 return None, None, False, False
+            schedule_raw = raw_k
+            if k in net_keys and isinstance(schedule_raw, dict):
+                cid = cred_snapshot.get(k)
+                if schedule_raw.get("credId") != cid:
+                    schedule_raw = None
+            guard_box = sub_states[k].setdefault("guardrails", {})
+            guard_k = guard_box.get(k) if isinstance(guard_box.get(k), dict) else {}
+            schedule = evaluate_reset_schedule(
+                k, schedule_raw, now, ttl_k, guard_k, refresh_preset(cfg),
+                300 if k == "codex" else 60,
+                schedule_raw.get("ts") if isinstance(schedule_raw, dict) else None)
+            if schedule.get("clear_refreshed") and isinstance(guard_box.get(k), dict):
+                guard_box[k].pop("resetRefreshedAt", None)
+            allow_reset = (not manual_net) and (not skip_net)
+            eff_fresh = fresh_map[k] or (bool(schedule.get("align_defer")) and allow_reset)
+            reset_due_arg = schedule.get("target") if (schedule.get("reset_due") and allow_reset) else False
             result = resolve_guarded(
-                k, enabled[k], wrapped_fetch, cached(k), fresh_map[k], sub_states[k],
+                k, enabled[k], wrapped_fetch, raw_k, eff_fresh, sub_states[k],
                 current_cid=cred_snapshot[k] if k in net_keys and enabled[k] else None,
                 manual=manual_net, skip_fetch=skip_net, last_error=last_errors.get(k), now=now, ttl=ttl_k,
+                reset_due=reset_due_arg,
             )
             if k == "agy" and ctx is not None:
                 data_k, err_k, stale_k, drop_k = result
@@ -3692,7 +4219,6 @@ def _refresh(manual, ctx, recover_codex, allowed):
         state["manualTs"] = now
 
     data_map = {k: results[k][0] for k in SOURCE_ORDER_DEFAULT}
-    data_map["agy"] = apply_agy_reset(data_map["agy"])
 
     for k in SOURCE_ORDER_DEFAULT:
         d, drop = data_map[k], results[k][3]
@@ -3700,18 +4226,36 @@ def _refresh(manual, ctx, recover_codex, allowed):
             continue
         if drop:
             state.pop(k, None)
+        elif k == "agy":
+            if (d is not None and not d.get("error")
+                    and results["agy"][1] is None and not results["agy"][2]):
+                state["agy"] = d
+                _record_agy_success(state, d)
+            elif d is None and results[k][1]:
+                state.pop("agy", None)
+        elif k in ("cursor", "commandcode") and d is not None and not d.get("error"):
+            # 失败降级不得覆盖原快照（避免丢失过期窗口的原始 resetsAt）；仅成功或部分失败带来新 ts 时写回。
+            old_snapshot = state.get(k) if isinstance(state.get(k), dict) else None
+            old_ts = _finite_number(old_snapshot.get("ts")) if old_snapshot is not None else None
+            new_ts = _finite_number(d.get("ts"))
+            success = results[k][1] is None and not results[k][2]
+            partial_new_ts = (
+                results[k][1] is not None and results[k][2]
+                and new_ts is not None and (old_ts is None or new_ts > old_ts)
+            )
+            if success or partial_new_ts:
+                state[k] = d
         elif d is not None and not d.get("error"):
             state[k] = d
-            if (k == "agy" and results["agy"][1] is None
-                    and not results["agy"][2] and not drop):
-                _record_agy_success(state, d)
         elif d is None and results[k][1] and k in ("cursor", "commandcode", "claude", "agy"):
             state.pop(k, None)
 
     err_entries = [
-        (k, data_map[k], results[k][1], results[k][2], fresh_map[k] and not manual_net, cred_snapshot[k])
+        (k, data_map[k], results[k][1], results[k][2],
+         fresh_map[k] and not manual_net and not fetched_ok[k], cred_snapshot[k])
         for k in net_keys
-    ] + [("agy", data_map["agy"], results["agy"][1], results["agy"][2], fresh_map["agy"] and not manual_net)]
+    ] + [("agy", data_map["agy"], results["agy"][1], results["agy"][2],
+          fresh_map["agy"] and not manual_net and not fetched_ok["agy"])]
     update_last_errors(last_errors, err_entries, skip_network=skip_net)
     if last_errors:
         state["lastErrors"] = last_errors
@@ -3744,6 +4288,24 @@ def _refresh(manual, ctx, recover_codex, allowed):
         commandcode=data_map["commandcode"], commandcode_err=results["commandcode"][1],
         cred_ids=cred_snapshot, state=state,
     )
+    reset_raw = {}
+    raw_codex_state = state.get("codex") if isinstance(state.get("codex"), dict) else None
+    if (raw_codex_state and ctx is not None
+            and raw_codex_state.get("source") == "app-server-v1"
+            and getattr(ctx, "codex_ts", None) == raw_codex_state.get("ts")):
+        reset_raw["codex"] = raw_codex_state
+    for k in ("cursor", "commandcode"):
+        raw_state = state.get(k) if isinstance(state.get(k), dict) else None
+        if raw_state is not None and cred_snapshot.get(k) and raw_state.get("credId") == cred_snapshot.get(k):
+            reset_raw[k] = raw_state
+    raw_agy_state = state.get("agy") if isinstance(state.get("agy"), dict) else None
+    if (raw_agy_state is not None and ctx is not None
+            and getattr(ctx, "agy_ts", None) == raw_agy_state.get("ts")
+            and not (state.get("guardrails") or {}).get("agy", {}).get("paused")):
+        reset_raw["agy"] = raw_agy_state
+    raw_claude = claude_status_info.get("raw") if isinstance(claude_status_info, dict) else None
+    if isinstance(raw_claude, dict):
+        reset_raw["claude"] = raw_claude
     return build_payload(
         cfg,
         data_map["cursor"], results["cursor"][1], results["cursor"][2],
@@ -3753,6 +4315,9 @@ def _refresh(manual, ctx, recover_codex, allowed):
         data_map["agy"], results["agy"][1], results["agy"][2],
         commandcode=data_map["commandcode"], commandcode_err=results["commandcode"][1], commandcode_stale=results["commandcode"][2],
         credentials=credentials, trends=trends,
+        reset_raw=reset_raw, guardrails=state.get("guardrails") or {},
+        claude_state=claude_status_info or None,
+        state=state,
     )
 
 
@@ -3770,6 +4335,8 @@ def cached_payload(ctx=None, now=None):
     err_map = {k: None for k in SOURCE_ORDER_DEFAULT}
     stale_map = {k: False for k in SOURCE_ORDER_DEFAULT}
     data_map = {k: None for k in SOURCE_ORDER_DEFAULT}
+    reset_raw = {}
+    claude_status_info = {}
 
     def guard_for(key):
         g = state.get("guardrails") if isinstance(state.get("guardrails"), dict) else {}
@@ -3778,15 +4345,18 @@ def cached_payload(ctx=None, now=None):
     # Codex 仍要求本进程内观察过的快照，磁盘旧值不能跨重启认账号。
     if enabled["codex"]:
         raw_codex = state.get("codex") if isinstance(state.get("codex"), dict) else None
-        codex_snapshot = codex_visible(raw_codex, now_val) if isinstance(raw_codex, dict) else None
         ctx_ts = getattr(ctx, "codex_ts", None) if ctx is not None else None
-        if not ctx or not codex_snapshot or ctx_ts != codex_snapshot.get("ts"):
-            codex_snapshot = None
+        ctx_trusted = bool(ctx and isinstance(raw_codex, dict)
+                           and raw_codex.get("source") == "app-server-v1"
+                           and ctx_ts == raw_codex.get("ts"))
+        codex_snapshot = codex_visible(raw_codex, now_val) if ctx_trusted else None
         cg = guard_for("codex")
         if cg.get("paused"):
             codex_snapshot = None
             err_map["codex"] = str(cg.get("paused"))
         else:
+            if ctx_trusted:
+                reset_raw["codex"] = raw_codex
             codex_err = last_errors.get("codex")
             if codex_err:
                 err_map["codex"] = str(codex_err)
@@ -3802,7 +4372,12 @@ def cached_payload(ctx=None, now=None):
         data_map["codex"] = codex_snapshot
 
     if enabled["claude"] and claude_is_sl:
-        data_map["claude"] = visible_source_data("claude", load_claude_statusline_data(now=now_val), now_val)
+        claude_status_info = load_claude_statusline_state(now=now_val)
+        info_snap = claude_status_info.get("snapshot") if claude_status_info.get("state") == "active" else None
+        data_map["claude"] = visible_source_data("claude", info_snap, now_val)
+        raw_claude = claude_status_info.get("raw")
+        if isinstance(raw_claude, dict):
+            reset_raw["claude"] = raw_claude
 
     for k in net_keys:
         if not enabled[k]:
@@ -3825,6 +4400,8 @@ def cached_payload(ctx=None, now=None):
         visible = visible_source_data(k, raw, now_val)
         if visible is not None:
             data_map[k] = visible
+        if k in ("cursor", "commandcode"):
+            reset_raw[k] = raw
         backoff = _read_backoff(guard_state, k)
         failure = _read_failure(guard_state, k)
         le = read_last_error(last_errors.get(k), cid)
@@ -3848,7 +4425,10 @@ def cached_payload(ctx=None, now=None):
         if paused:
             visible = None
         else:
-            visible = visible_source_data("agy", raw, now_val) if (raw and ctx is not None and ctx_ts == raw.get("ts")) else None
+            ctx_ok = bool(raw and ctx is not None and ctx_ts == raw.get("ts"))
+            if ctx_ok:
+                reset_raw["agy"] = raw
+            visible = visible_source_data("agy", raw, now_val) if ctx_ok else None
         if visible is not None:
             data_map["agy"] = visible
         backoff = _read_backoff(guard_state, "agy")
@@ -3891,6 +4471,9 @@ def cached_payload(ctx=None, now=None):
         data_map["agy"], err_map["agy"], stale_map["agy"],
         commandcode=data_map["commandcode"], commandcode_err=err_map["commandcode"], commandcode_stale=stale_map["commandcode"],
         credentials=credentials, trends=trends,
+        reset_raw=reset_raw, guardrails=state.get("guardrails") or {},
+        claude_state=claude_status_info or None,
+        state=state,
     )
 
 

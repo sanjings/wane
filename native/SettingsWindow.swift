@@ -65,7 +65,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private var sourceOrderList: SourceOrderListView?
+    private var sourceRows: [SettingsFormLayout.SourceID: SourceSettingsRow] = [:]
     private var credentialRows: [SettingsFormLayout.CredentialKind: CredentialSettingsRow] = [:]
+    private var pendingAnchorSource: OnboardingGuide.Source?
+    private weak var highlightedAnchorView: NSView?
     private var activeServices: [SettingsFormLayout.CredentialKind: String] = [
         .deepseek: SettingsFormLayout.CredentialKind.deepseek.defaultService,
         .claude: SettingsFormLayout.CredentialKind.claude.defaultService,
@@ -118,7 +121,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             existing.applyAutoStart(existing.autoStartPresentation())
             existing.setInstallingUpdate(isInstallingUpdate())
-            if let source = initialGuideSource { existing.presentGuide(focus: source) }
+            if let source = initialGuideSource { existing.handleMenuFocus(source) }
             return
         }
         let ctrl = SettingsWindowController(
@@ -191,7 +194,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        if !didScrollToStart { didScrollToStart = true; scrollToStart() }
+        window?.layoutIfNeeded()
+        if let source = pendingAnchorSource {
+            pendingAnchorSource = nil
+            didScrollToStart = true
+            scrollToAnchor(source)
+        } else if !didScrollToStart {
+            didScrollToStart = true
+            scrollToStart()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -220,6 +231,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 applyAction: #selector(applyClicked), saveCloseAction: #selector(saveCloseClicked),
                 quitAction: #selector(quitClicked), checkAction: #selector(checkClicked))
             controls = c
+            c.syncNotificationControls()
             installAutoStart(into: stack)
             installGuide(into: stack)
 
@@ -228,6 +240,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                     let list = SourceOrderListView()
                     for s in form.sourceOrder {
                         let row = sourceRow(s, menu: c.menuButton(s), detail: c.detailButton(s))
+                        sourceRows[s] = row
                         if s == .codex {
                             let top = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: row.arrangedSubviews)
                             row.orientation = .vertical
@@ -292,6 +305,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func applyClicked() { finish(after: .apply) }
     @objc private func saveCloseClicked() { finish(after: .saveAndClose) }
+    @objc func notificationControlsChanged(_ sender: Any?) { controls?.syncNotificationControls() }
     @objc private func quitClicked() {
         if SettingsFormLayout.quitAction(isInstallingUpdate: installingUpdate) == .quitWithoutSaving { onQuit() }
     }
@@ -401,6 +415,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case 2: refreshPreset = .manual
         default: refreshPreset = .auto
         }
+        let leadOptions = ConfigStore.depleteLeadMinutesOptions
+        let leadIndex = min(max(c.depleteLeadPopup.indexOfSelectedItem, 0), leadOptions.count - 1)
         let form = ConfigStore.Form(
             places: places,
             keychainService: dsSvc, claudeKeychainService: clSvc, claudeMode: selectedClaudeMode(),
@@ -409,7 +425,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             cacheFetch: clampedFetch, warn: warn, danger: danger,
             autoUpdate: c.autoUpdate.state == .on, notificationsEnabled: c.notifications.state == .on,
             sourceOrder: sourceOrderList?.currentOrder ?? SettingsFormLayout.defaultSourceOrder,
-            refreshPreset: refreshPreset)
+            refreshPreset: refreshPreset,
+            notificationsDeplete: c.notificationsDeplete.state == .on,
+            notificationsDepleteLeadMinutes: leadOptions[leadIndex],
+            notificationsResetRecovery: c.notificationsResetRecovery.state == .on,
+            notificationsAuthExpired: c.notificationsAuthExpired.state == .on)
         do {
             let root = try ConfigStore.load(from: configPath)
             form.write(into: root)
@@ -707,9 +727,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let allUnconfigured = !OnboardingGuide.Source.allCases.contains { guideStatus(for: $0) == .configured }
         let autoShow = onboardingStore.shouldAutoShow(allSourcesUnconfigured: allUnconfigured)
-        if let focus = initialGuideSource { beginGuide(session: onboardingStore.manualSession(focus: focus)) }
-        else if autoShow { beginGuide(session: onboardingStore.resumeSession()) }
-        else { reopen.isHidden = false }
+        let playGuide = SettingsFormLayout.shouldPlayOnboardingGuide(
+            isFinished: onboardingStore.isFinished,
+            allSourcesUnconfigured: allUnconfigured,
+            autoShow: autoShow)
+        if let focus = initialGuideSource, playGuide {
+            beginGuide(session: onboardingStore.manualSession(focus: focus))
+        } else if playGuide {
+            beginGuide(session: onboardingStore.resumeSession())
+        } else {
+            if let focus = initialGuideSource { pendingAnchorSource = focus }
+            reopen.isHidden = false
+        }
+    }
+
+    private func handleMenuFocus(_ source: OnboardingGuide.Source) {
+        if guideSession != nil {
+            presentGuide(focus: source)
+        } else {
+            scrollToAnchor(source)
+        }
     }
 
     private func presentGuide(focus: OnboardingGuide.Source?) {
@@ -921,6 +958,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case .commandcodeHelp: return wrappingLabel(SettingsFormLayout.commandcodeHelp, size: 12, color: .secondaryLabelColor)
         case .credentialHelp: return wrappingLabel(SettingsFormLayout.credentialHelp, size: 12, color: .secondaryLabelColor)
         case .notifications: return c.notifications
+        case .notificationsDeplete:
+            let row = makeStack(.horizontal, spacing: 6, alignment: .centerY,
+                                views: [c.notificationsDeplete, c.depleteLeadLabel, c.depleteLeadPopup])
+            row.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationChildrenIndent), bottom: 0, right: 0)
+            return row
+        case .notificationsResetRecovery:
+            let help = makeStack(.vertical, spacing: 2, alignment: .leading, views: [c.resetRecoveryHelp])
+            help.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationSubHelpIndent), bottom: 0, right: 0)
+            let row = makeStack(.vertical, spacing: 4, alignment: .leading, views: [c.notificationsResetRecovery, help])
+            row.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationChildrenIndent), bottom: 0, right: 0)
+            return row
+        case .notificationsAuthExpired:
+            let row = makeStack(.horizontal, spacing: 6, alignment: .centerY, views: [c.notificationsAuthExpired])
+            row.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationChildrenIndent), bottom: 0, right: 0)
+            return row
         case .notificationHelp: return wrappingLabel(SettingsFormLayout.notificationHelp, size: 12, color: .secondaryLabelColor)
         case .warn: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.warn)
         case .danger: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.danger)
@@ -988,6 +1044,88 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
     }
+
+    private func anchorTargetView(for source: OnboardingGuide.Source) -> NSView? {
+        guard let sid = SettingsFormLayout.SourceID(rawValue: source.rawValue) else { return nil }
+        switch SettingsFormLayout.settingsAnchorRow(for: sid) {
+        case .source(let id):
+            return sourceRows[id]
+        case .credential(let kind):
+            return credentialRows[kind]
+        default:
+            return nil
+        }
+    }
+
+    private func scrollToAnchor(_ source: OnboardingGuide.Source) {
+        guard let scroll = formScroll,
+              let doc = scroll.documentView,
+              let target = anchorTargetView(for: source) else { return }
+        formStack?.layoutSubtreeIfNeeded()
+        resizeDocument()
+        doc.layoutSubtreeIfNeeded()
+        let rect = target.convert(target.bounds, to: doc)
+        let clip = scroll.contentView
+        let originY = SettingsFormLayout.anchorScrollOrigin(
+            targetY: Double(rect.minY), targetHeight: Double(rect.height),
+            viewportHeight: Double(clip.bounds.height), contentHeight: Double(doc.frame.height))
+        let point = NSPoint(x: 0, y: CGFloat(originY))
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            clip.scroll(to: point)
+            scroll.reflectScrolledClipView(clip)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = SettingsFormLayout.anchorScrollDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                clip.animator().setBoundsOrigin(point)
+                scroll.reflectScrolledClipView(clip)
+            }
+        }
+        playAnchorHighlight(on: target)
+    }
+
+    private func clearAnchorHighlight() {
+        guard let view = highlightedAnchorView else { return }
+        view.layer?.removeAnimation(forKey: "wane.anchor.highlight")
+        view.layer?.backgroundColor = nil
+        view.layer?.borderWidth = 0
+        highlightedAnchorView = nil
+    }
+
+    private func playAnchorHighlight(on view: NSView) {
+        clearAnchorHighlight()
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        highlightedAnchorView = view
+        layer.cornerRadius = CGFloat(SettingsFormLayout.anchorHighlightCornerRadius)
+        let accent = NSColor.controlAccentColor
+        let soft = accent.withAlphaComponent(0.14).cgColor
+        let faint = accent.withAlphaComponent(0.05).cgColor
+        layer.backgroundColor = nil
+        layer.borderColor = accent.withAlphaComponent(0.85).cgColor
+        layer.borderWidth = 1.5
+        let duration = SettingsFormLayout.anchorHighlightDuration
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            layer.backgroundColor = soft
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak view] in
+                guard let self, let view, self.highlightedAnchorView === view else { return }
+                self.clearAnchorHighlight()
+            }
+            return
+        }
+        let pulse = CAKeyframeAnimation(keyPath: "backgroundColor")
+        pulse.values = [soft, soft, faint]
+        pulse.keyTimes = [0, 0.75, 1]
+        pulse.duration = duration
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        pulse.fillMode = .forwards
+        pulse.isRemovedOnCompletion = false
+        layer.add(pulse, forKey: "wane.anchor.highlight")
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak view] in
+            guard let self, let view, self.highlightedAnchorView === view else { return }
+            self.clearAnchorHighlight()
+        }
+    }
 }
 
 // MARK: - 轻量控件与辅助视图
@@ -1008,8 +1146,10 @@ private final class GuideCardView: NSStackView {
 private final class SettingsControls {
     let sourceButtons: [SettingsFormLayout.SourceID: (menu: NSButton, detail: NSButton)]
     let service, claudeService, commandcodeService, lowBalance, barWidth, warn, danger, cacheFetch, updateStatus, status: NSTextField
-    let showBars, autoUpdate, notifications, checkButton, applyButton, saveCloseButton, quitButton: NSButton
+    let showBars, autoUpdate, notifications, notificationsDeplete, notificationsResetRecovery, notificationsAuthExpired, checkButton, applyButton, saveCloseButton, quitButton: NSButton
     let refreshPresetPopup: NSPopUpButton
+    let depleteLeadPopup: NSPopUpButton
+    let depleteLeadLabel, resetRecoveryHelp: NSTextField
 
     init(form: ConfigStore.Form, target: AnyObject, applyAction: Selector, saveCloseAction: Selector, quitAction: Selector, checkAction: Selector) {
         var btns: [SettingsFormLayout.SourceID: (NSButton, NSButton)] = [:]
@@ -1041,7 +1181,27 @@ private final class SettingsControls {
         }
         self.refreshPresetPopup = refreshPresetPopup
         autoUpdate = checkbox("允许立即安装新版本", on: form.autoUpdate)
-        notifications = checkbox("超过阈值时发出系统通知", on: form.notificationsEnabled)
+        notifications = checkbox(SettingsFormLayout.notificationsEnabledTitle, on: form.notificationsEnabled)
+        notificationsDeplete = checkbox(SettingsFormLayout.notificationsDepleteTitle, on: form.notificationsDeplete)
+        notificationsResetRecovery = checkbox(SettingsFormLayout.notificationsResetRecoveryTitle, on: form.notificationsResetRecovery)
+        notificationsAuthExpired = checkbox(SettingsFormLayout.notificationsAuthExpiredTitle, on: form.notificationsAuthExpired)
+        depleteLeadPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        depleteLeadPopup.controlSize = .small
+        depleteLeadPopup.font = .systemFont(ofSize: 12)
+        depleteLeadPopup.addItems(withTitles: SettingsFormLayout.notificationsDepleteLeadTitles)
+        depleteLeadPopup.setAccessibilityLabel("即将耗尽提前提醒时间")
+        let leadIndex = ConfigStore.depleteLeadMinutesOptions.firstIndex(of: form.notificationsDepleteLeadMinutes) ?? 1
+        depleteLeadPopup.selectItem(at: leadIndex)
+        depleteLeadLabel = NSTextField(labelWithString: SettingsFormLayout.notificationsDepleteLeadPrefix)
+        depleteLeadLabel.font = .systemFont(ofSize: 12)
+        depleteLeadLabel.textColor = .secondaryLabelColor
+        resetRecoveryHelp = NSTextField(labelWithString: SettingsFormLayout.notificationsResetRecoveryHelp)
+        resetRecoveryHelp.font = .systemFont(ofSize: 12)
+        resetRecoveryHelp.textColor = .secondaryLabelColor
+        notifications.target = target
+        notifications.action = #selector(SettingsWindowController.notificationControlsChanged(_:))
+        notificationsDeplete.target = target
+        notificationsDeplete.action = #selector(SettingsWindowController.notificationControlsChanged(_:))
         checkButton = NSButton(title: "检查更新", target: target, action: checkAction); checkButton.bezelStyle = .rounded
         updateStatus = wrappingLabel("检查更新后会显示结果。", size: 12, color: .secondaryLabelColor)
         applyButton = NSButton(title: SettingsFormLayout.applyTitle, target: target, action: applyAction); applyButton.bezelStyle = .rounded
@@ -1056,6 +1216,17 @@ private final class SettingsControls {
 
     func menuButton(_ s: SettingsFormLayout.SourceID) -> NSButton { sourceButtons[s]!.menu }
     func detailButton(_ s: SettingsFormLayout.SourceID) -> NSButton { sourceButtons[s]!.detail }
+
+    func syncNotificationControls() {
+        let masterOn = notifications.state == .on
+        let depleteOn = masterOn && notificationsDeplete.state == .on
+        notificationsDeplete.isEnabled = masterOn
+        notificationsResetRecovery.isEnabled = masterOn
+        notificationsAuthExpired.isEnabled = masterOn
+        depleteLeadPopup.isEnabled = depleteOn
+        depleteLeadLabel.textColor = depleteOn ? .secondaryLabelColor : .disabledControlTextColor
+        resetRecoveryHelp.textColor = masterOn ? .secondaryLabelColor : .disabledControlTextColor
+    }
 }
 
 private func makeStack(_ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat, alignment: NSLayoutConstraint.Attribute = .leading, views: [NSView] = []) -> NSStackView {
