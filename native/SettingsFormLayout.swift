@@ -338,6 +338,12 @@ enum SettingsFormLayout {
         case saveAndClose
     }
 
+    /// 设置窗打开时只有全部数据源未配置且未完成引导的纯新用户才自动弹出引导；
+    /// 已完成/跳过引导、已有任意已配置数据源或非自动引导场景，都直接定位到对应配置行。
+    static func shouldPlayOnboardingGuide(isFinished: Bool, allSourcesUnconfigured: Bool, autoShow: Bool) -> Bool {
+        !isFinished && allSourcesUnconfigured && autoShow
+    }
+
     /// 只有「保存并关闭」并且写入成功时才关窗口。校验失败或「应用」都不关。
     static func shouldCloseWindow(after action: SaveAction, succeeded: Bool) -> Bool {
         action == .saveAndClose && succeeded

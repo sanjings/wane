@@ -1044,9 +1044,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     // MARK: 数据刷新
 
     @objc func refresh() { refresh(manual: false) }
+    private func manualCooldownBlocked(now: Double) -> Bool {
+        if payload?.hasActiveSources == false { return false }
+        return FooterFormatter.isCoolingDown(now: now, manualCooldownUntil: manualCooldownUntil)
+    }
+
     @objc private func manualRefresh() {
         let now = Date().timeIntervalSince1970
-        if FooterFormatter.isCoolingDown(now: now, manualCooldownUntil: manualCooldownUntil) { return }
+        if manualCooldownBlocked(now: now) { return }
         refresh(manual: true)
     }
 
@@ -1088,9 +1093,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         cooldownTimer = nil
         let remaining = manualCooldownUntil - Date().timeIntervalSince1970
         guard remaining > 0 else { return }
-        let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: max(0.05, remaining + 0.05), repeats: false) { [weak self] _ in
             guard let self else { return }
             self.cooldownTimer = nil
+            let until = max(self.manualCooldownUntil, self.payload?.manualCooldownUntil ?? 0)
+            if Date().timeIntervalSince1970 < until {
+                self.scheduleCooldownTimer()
+                return
+            }
             self.rebuildOpenMenu()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -1119,7 +1129,7 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private func refresh(manual: Bool, recover: Bool = false) {
         if manual {
             let now = Date().timeIntervalSince1970
-            if FooterFormatter.isCoolingDown(now: now, manualCooldownUntil: manualCooldownUntil) { return }
+            if manualCooldownBlocked(now: now) { return }
         }
         if !gate.allowed {
             if manual && gate.asleep { gate.asleep = false }
@@ -1140,11 +1150,6 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         permit = FileManager.default.createFile(atPath: url.path, contents: nil) ? url : nil
         let path = permit?.path ?? ""
-        if manual {
-            let now = Date().timeIntervalSince1970
-            manualCooldownUntil = max(manualCooldownUntil, now + FooterFormatter.manualCooldownSeconds)
-            scheduleCooldownTimer()
-        }
         isFetching = true
         refreshAttempt += 1
         let attempt = refreshAttempt
@@ -1963,6 +1968,7 @@ fileprivate extension QuotaBarApp {
         scheduleCooldownTimer()
         rebuildOpenMenu()
     }
+    var selfTestManualCooldownUntilValue: TimeInterval { manualCooldownUntil }
 
     func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String,
                                   extraVerify: [(String, String)] = []) {
@@ -2163,6 +2169,88 @@ do {
     try require(!FileManager.default.fileExists(atPath: cooldownLog),
                  "cooldown manual refresh touched worker (IPC/network)")
     footerApp.selfTestShutdown()
+
+    // 18d. 仅 Claude「重新读取」不进入 10 秒冷却，也不受残留冷却拦截。
+    let claudeNow = Date().timeIntervalSince1970
+    let claudeJSON = """
+    {"stale":false,"columns":[],"menu":[{"kind":"item","refresh":true,"footerRole":"refresh","segments":[{"text":"旧页脚"}]}],"alerts":[],"notificationsEnabled":false,"hasActiveSources":false,"activeUpdatedAt":null,"claudeUpdatedAt":\(Int(claudeNow - 60)),"refreshPreset":"auto","manualCooldownUntil":0}
+    """
+    guard let claudePayload = QuotaBarApp.selfTestDecodePayload(claudeJSON) else {
+        throw WorkerSelfTestFailure(message: "claude-only payload decode failed")
+    }
+    let claudeApp = QuotaBarApp()
+    claudeApp.selfTestSetup()
+    let claudeMenu = claudeApp.selfTestOpenMenu(with: claudePayload)
+    let claudeLog = dir.appendingPathComponent("claude-manual.log").path
+    let claudeResultTs = Int(Date().timeIntervalSince1970)
+    let claudeScript = try writeScript("claude-manual-worker.sh", """
+    #!/bin/sh
+    while read line; do
+      echo "$line" >> "\(claudeLog)"
+      case "$line" in
+        *'"cmd":"refresh"'*) printf '%s\\n' '{"stale":false,"columns":[],"menu":[{"kind":"item","refresh":true,"footerRole":"refresh","segments":[{"text":"新页脚"}]}],"alerts":[],"notificationsEnabled":false,"hasActiveSources":false,"activeUpdatedAt":null,"claudeUpdatedAt":\(claudeResultTs),"refreshPreset":"auto","manualCooldownUntil":0}' ;;
+        *) printf '%s\\n' '{"ok":true}' ;;
+      esac
+    done
+    """)
+    func claudeRefreshCount() -> Int {
+        ((try? String(contentsOfFile: claudeLog, encoding: .utf8)) ?? "")
+            .split(separator: "\n").filter { $0.contains("\"cmd\":\"refresh\"") }.count
+    }
+    func pumpClaudeRefresh() -> Bool {
+        let deadline = Date().addingTimeInterval(2)
+        while claudeApp.selfTestIsFetching && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return !claudeApp.selfTestIsFetching
+    }
+    claudeApp.selfTestForceGateAllowed()
+    claudeApp.selfTestSetRefreshRunner(workerScript: claudeScript)
+    claudeApp.selfTestManualRefresh()
+    try require(pumpClaudeRefresh(), "claude-only manual refresh did not finish")
+    try require(claudeRefreshCount() == 1, "claude-only manual refresh did not reach worker")
+    try require(claudeApp.selfTestManualCooldownUntilValue <= Date().timeIntervalSince1970,
+                 "claude-only manual refresh entered 10s cooldown")
+    let claudeFooterText = QuotaBarApp.selfTestMenuTexts(claudeMenu)
+    try require(claudeFooterText.contains("重新读取") && !claudeFooterText.contains("稍后再试"),
+                 "claude-only refresh should keep 重新读取 footer: \(claudeFooterText)")
+    let claudeFooterItem = claudeMenu.items.first { item in
+        (item.attributedTitle?.string ?? item.title).contains("重新读取")
+    }
+    try require(claudeFooterItem?.isEnabled == true && claudeFooterItem?.action != nil,
+                 "claude-only 重新读取 should stay actionable")
+    claudeApp.selfTestManualRefresh()
+    try require(pumpClaudeRefresh(), "second claude-only manual refresh did not finish")
+    try require(claudeRefreshCount() == 2, "claude-only second click was blocked by cooldown")
+    claudeApp.selfTestSetManualCooldownUntil(Date().timeIntervalSince1970 + 5)
+    claudeApp.selfTestManualRefresh()
+    try require(pumpClaudeRefresh(), "claude-only refresh under residual cooldown did not finish")
+    try require(claudeRefreshCount() == 3, "claude-only should skip lingering cooldown block")
+    claudeApp.selfTestShutdown()
+
+    // 18e. 冷却到期后计时器自动恢复页脚可点。
+    let cooldownRecoverApp = QuotaBarApp()
+    cooldownRecoverApp.selfTestSetup()
+    let recoverMenu = cooldownRecoverApp.selfTestOpenMenu(with: footerPayload)
+    cooldownRecoverApp.selfTestSetManualCooldownUntil(Date().timeIntervalSince1970 + 0.2)
+    let shortCooldownText = QuotaBarApp.selfTestMenuTexts(recoverMenu)
+    try require(shortCooldownText.contains("稍后再试"),
+                 "short cooldown state not rendered: \(shortCooldownText)")
+    let recoverDeadline = Date().addingTimeInterval(1.5)
+    while Date() < recoverDeadline {
+        let text = QuotaBarApp.selfTestMenuTexts(recoverMenu)
+        if !text.contains("稍后再试") && text.contains(" · 手动刷新") { break }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    let recoveredText = QuotaBarApp.selfTestMenuTexts(recoverMenu)
+    try require(!recoveredText.contains("稍后再试") && recoveredText.contains(" · 手动刷新"),
+                 "cooldown timer did not auto recover footer: \(recoveredText)")
+    let recoveredFooterItem = recoverMenu.items.first { item in
+        (item.attributedTitle?.string ?? item.title).contains("手动刷新")
+    }
+    try require(recoveredFooterItem?.isEnabled == true && recoveredFooterItem?.action != nil,
+                 "recovered footer should be actionable")
+    cooldownRecoverApp.selfTestShutdown()
 
     let eofLog = dir.appendingPathComponent("eof-calls.log").path
     let eofScript = try writeScript("eof.sh", """

@@ -727,22 +727,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let allUnconfigured = !OnboardingGuide.Source.allCases.contains { guideStatus(for: $0) == .configured }
         let autoShow = onboardingStore.shouldAutoShow(allSourcesUnconfigured: allUnconfigured)
-        if let focus = initialGuideSource {
-            if onboardingStore.isFinished {
-                pendingAnchorSource = focus
-                reopen.isHidden = false
-            } else {
-                beginGuide(session: onboardingStore.manualSession(focus: focus))
-            }
-        } else if autoShow { beginGuide(session: onboardingStore.resumeSession()) }
-        else { reopen.isHidden = false }
+        let playGuide = SettingsFormLayout.shouldPlayOnboardingGuide(
+            isFinished: onboardingStore.isFinished,
+            allSourcesUnconfigured: allUnconfigured,
+            autoShow: autoShow)
+        if let focus = initialGuideSource, playGuide {
+            beginGuide(session: onboardingStore.manualSession(focus: focus))
+        } else if playGuide {
+            beginGuide(session: onboardingStore.resumeSession())
+        } else {
+            if let focus = initialGuideSource { pendingAnchorSource = focus }
+            reopen.isHidden = false
+        }
     }
 
     private func handleMenuFocus(_ source: OnboardingGuide.Source) {
-        if onboardingStore.isFinished {
-            scrollToAnchor(source)
-        } else {
+        if guideSession != nil {
             presentGuide(focus: source)
+        } else {
+            scrollToAnchor(source)
         }
     }
 

@@ -190,7 +190,7 @@ extension ConfigStore {
         try #"{"claude":{"enabled":true,"mode":"statusline","extra":"keep-me"}}"#.write(
             to: slConfigURL, atomically: true, encoding: .utf8)
         let slLoaded = try load(from: slConfigURL.path)
-        var slForm = Form.read(from: slLoaded)
+        let slForm = Form.read(from: slLoaded)
         if slForm.claudeMode != .statusline {
             throw SettingsConfigTestFailure(description: "应读取 claude.mode = statusline")
         }

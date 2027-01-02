@@ -503,27 +503,31 @@ def _check_commit2_recovery_rows():
         assert actions == ["configure-deepseek-key"], payload["menu"]
         assert not any(m.get("title") == "去设置…" for m in payload["menu"])
 
-    # Cursor token：>=7 天收起为常驻「更换 token」；<7 天琥珀 warn；过期 danger
+    # Cursor token：正常有效期（>=7 天）或无 exp 时不常驻该行；<7 天琥珀 warn；过期 danger
     base_cursor = {"ts": int(real_now) - 10, "credId": "cid",
                    "modelsPct": 12.0, "otherPct": 34.0,
                    "cycleEnd": int((real_now + 86400) * 1000),
                    "grok": {"pct": 56.0, "resetsAt": later}}
-    def token_row(token_exp):
+    def token_rows(token_exp):
         data = dict(base_cursor, tokenExp=token_exp)
         payload = report.build_payload(cfg_cursor, data, None, False, None, None, False,
                                        None, None, False)
-        rows = [m for m in payload["menu"] if m.get("action") == "configure-cursor-token"]
-        assert len(rows) == 1, payload["menu"]
-        return rows[0], payload
-    row, payload = token_row(int(real_now + 10 * 86400))
-    assert row["segments"] == [{"text": "\t更换 token"}], row
+        return [m for m in payload["menu"] if m.get("action") == "configure-cursor-token"], payload
+    rows, payload = token_rows(int(real_now + 10 * 86400))
+    assert rows == [], payload["menu"]
     assert "Token 有效至" not in json.dumps(payload, ensure_ascii=False)
     assert not any("Token " in entry_text(m) for m in payload["menu"])
-    row, _ = token_row(int(real_now + 3 * 86400 + 3600))
+    rows, payload = token_rows(None)
+    assert rows == [], payload["menu"]
+    rows, _ = token_rows(int(real_now + 3 * 86400 + 3600))
+    assert len(rows) == 1, payload["menu"]
+    row = rows[0]
     joined = "".join(seg.get("text", "") for seg in row["segments"])
     assert "Token 3 天后过期" in joined and " · 更换 token" in joined, row
     assert row["segments"][0].get("tone") == "warn"
-    row, _ = token_row(int(real_now - 3600))
+    rows, _ = token_rows(int(real_now - 3600))
+    assert len(rows) == 1, payload["menu"]
+    row = rows[0]
     joined = "".join(seg.get("text", "") for seg in row["segments"])
     assert "Token 已过期" in joined and " · 更换 token" in joined, row
     assert row["segments"][0].get("tone") == "danger"

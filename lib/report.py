@@ -3728,7 +3728,6 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                 last_expired_idx = len(blk) - 1
             token_src = cursor if isinstance(cursor, dict) else raw_inputs.get("cursor")
             exp = token_src.get("tokenExp") if isinstance(token_src, dict) else None
-            segs = []
             if exp:
                 left, txt = exp - time.time(), fmt_clock(exp)
                 if left <= 0:
@@ -3736,10 +3735,9 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                 elif left < 7 * 86400:
                     segs = [{"text": "\tToken %d 天后过期  %s" % (left // 86400, txt), "tone": "warn"}, {"text": " · 更换 token"}]
                 else:
-                    segs = [{"text": "\t更换 token"}]
-            else:
-                segs = [{"text": "\t更换 token"}]
-            blk.append({"kind": "item", "action": "configure-cursor-token", "style": "note", "size": 12, "tabs": [LABEL_TAB], "segments": segs})
+                    segs = []
+                if segs:
+                    blk.append({"kind": "item", "action": "configure-cursor-token", "style": "note", "size": 12, "tabs": [LABEL_TAB], "segments": segs})
             insert_reset_hint(blk, "cursor", last_expired_idx)
         elif cursor_err:
             blk.extend([sep] + empty_rows("Cursor 不可用", cursor_err, "配置 Cursor token", action="configure-cursor-token"))
@@ -4235,15 +4233,29 @@ def _refresh(manual, ctx, recover_codex, allowed):
                 _record_agy_success(state, d)
             elif d is None and results[k][1]:
                 state.pop("agy", None)
+        elif k in ("cursor", "commandcode") and d is not None and not d.get("error"):
+            # 失败降级不得覆盖原快照（避免丢失过期窗口的原始 resetsAt）；仅成功或部分失败带来新 ts 时写回。
+            old_snapshot = state.get(k) if isinstance(state.get(k), dict) else None
+            old_ts = _finite_number(old_snapshot.get("ts")) if old_snapshot is not None else None
+            new_ts = _finite_number(d.get("ts"))
+            success = results[k][1] is None and not results[k][2]
+            partial_new_ts = (
+                results[k][1] is not None and results[k][2]
+                and new_ts is not None and (old_ts is None or new_ts > old_ts)
+            )
+            if success or partial_new_ts:
+                state[k] = d
         elif d is not None and not d.get("error"):
             state[k] = d
         elif d is None and results[k][1] and k in ("cursor", "commandcode", "claude", "agy"):
             state.pop(k, None)
 
     err_entries = [
-        (k, data_map[k], results[k][1], results[k][2], fresh_map[k] and not manual_net, cred_snapshot[k])
+        (k, data_map[k], results[k][1], results[k][2],
+         fresh_map[k] and not manual_net and not fetched_ok[k], cred_snapshot[k])
         for k in net_keys
-    ] + [("agy", data_map["agy"], results["agy"][1], results["agy"][2], fresh_map["agy"] and not manual_net)]
+    ] + [("agy", data_map["agy"], results["agy"][1], results["agy"][2],
+          fresh_map["agy"] and not manual_net and not fetched_ok["agy"])]
     update_last_errors(last_errors, err_entries, skip_network=skip_net)
     if last_errors:
         state["lastErrors"] = last_errors

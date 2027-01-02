@@ -55,6 +55,7 @@ extension SettingsFormLayout {
         try expectCopy()
         try expectAnchors()
         try expectCloseBehavior()
+        try expectOnboardingGuideDecision()
         try expectQuitAndActionRow()
         try expectHeightFitsLaptop()
         try expectProperties()
@@ -283,6 +284,24 @@ extension SettingsFormLayout {
         }
         if !shouldCloseWindow(after: .saveAndClose, succeeded: true) {
             throw SettingsFormLayoutTestFailure(description: "「保存并关闭」只在写入成功后关闭")
+        }
+    }
+
+    private static func expectOnboardingGuideDecision() throws {
+        // 升级老用户：未完成引导但已有可配置数据源 → 锚点定位，不重播引导。
+        if shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: false, autoShow: true)
+            || shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: false, autoShow: false) {
+            throw SettingsFormLayoutTestFailure(description: "升级老用户点击「去设置…」不应自动弹出引导")
+        }
+        // 纯新用户：全部数据源未配置且未完成引导 → 自动弹出引导。
+        if !shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: true, autoShow: true) {
+            throw SettingsFormLayoutTestFailure(description: "纯新用户应自动弹出引导")
+        }
+        // 已完成/跳过引导、或非自动引导场景 → 不自动弹出。
+        if shouldPlayOnboardingGuide(isFinished: true, allSourcesUnconfigured: true, autoShow: false)
+            || shouldPlayOnboardingGuide(isFinished: true, allSourcesUnconfigured: false, autoShow: true)
+            || shouldPlayOnboardingGuide(isFinished: false, allSourcesUnconfigured: true, autoShow: false) {
+            throw SettingsFormLayoutTestFailure(description: "已完成引导或非自动引导场景不应重播引导")
         }
     }
 
