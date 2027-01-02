@@ -359,6 +359,7 @@ private struct MenuEntry: Decodable {
     let href: String?; let action: String?; let service: String?; let source: String?; let refresh: Bool?
     let tabs: [Double]?; let tabsRight: [Double]?; let segments: [SegmentEntry]?
     let tone: String?; let style: String?; let progress: Double?; let meter: Double?
+    let footerRole: String?
 }
 
 private struct CredentialEntry: Decodable { let status: String; let service: String }
@@ -371,9 +372,18 @@ private struct Payload: Decodable {
     let alerts: [QuotaAlert]
     let notificationsEnabled: Bool
     let credentials: [String: CredentialEntry]?
+    let notifyWindows: [NotifyWindow]
+    let notifyResetRecovery: Bool
+    let manualCooldownUntil: Double
+    let activeUpdatedAt: Double?
+    let claudeUpdatedAt: Double?
+    let refreshPreset: String
+    let hasActiveSources: Bool
 
     private enum CodingKeys: String, CodingKey {
         case codexStatus, stale, columns, menu, alerts, notificationsEnabled, credentials
+        case notifyWindows, notifyResetRecovery, manualCooldownUntil, activeUpdatedAt, claudeUpdatedAt
+        case refreshPreset, hasActiveSources
     }
 
     init(from decoder: Decoder) throws {
@@ -385,6 +395,13 @@ private struct Payload: Decodable {
         alerts = (try? c.decode([QuotaAlert].self, forKey: .alerts)) ?? []
         notificationsEnabled = (try? c.decode(Bool.self, forKey: .notificationsEnabled)) ?? true
         credentials = try? c.decodeIfPresent([String: CredentialEntry].self, forKey: .credentials)
+        notifyWindows = (try? c.decode([NotifyWindow].self, forKey: .notifyWindows)) ?? []
+        notifyResetRecovery = (try? c.decode(Bool.self, forKey: .notifyResetRecovery)) ?? true
+        manualCooldownUntil = (try? c.decode(Double.self, forKey: .manualCooldownUntil)) ?? 0
+        activeUpdatedAt = try? c.decodeIfPresent(Double.self, forKey: .activeUpdatedAt)
+        claudeUpdatedAt = try? c.decodeIfPresent(Double.self, forKey: .claudeUpdatedAt)
+        refreshPreset = (try? c.decode(String.self, forKey: .refreshPreset)) ?? "auto"
+        hasActiveSources = (try? c.decode(Bool.self, forKey: .hasActiveSources)) ?? false
     }
 }
 
@@ -636,6 +653,133 @@ private var isDarkAppearance: Bool {
     NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
 }
 
+struct FooterSegment: Equatable {
+    let text: String
+    let tone: String?
+}
+
+struct FooterLine: Equatable {
+    let segments: [FooterSegment]
+    let actionable: Bool
+
+    var text: String { segments.map(\.text).joined() }
+}
+
+enum FooterFormatter {
+    static let leadingInset: Double = 16.5
+    static let trailingInset: Double = 31.5
+    static let panelWidth: Double = 340
+    static let maxTextWidth: Double = panelWidth - leadingInset - trailingInset
+    static let manualCooldownSeconds: Double = 10
+
+    struct Input: Equatable {
+        let hasActiveSources: Bool
+        let activeUpdatedAt: Double?
+        let claudeUpdatedAt: Double?
+        let refreshPreset: String
+        let isFetching: Bool
+        let now: Double
+        let manualCooldownUntil: Double
+    }
+
+    static func isCoolingDown(now: Double, manualCooldownUntil: Double) -> Bool {
+        now < manualCooldownUntil
+    }
+
+    static func formattedTime(_ epoch: Double, now: Double) -> String {
+        let date = Date(timeIntervalSince1970: epoch)
+        let nowDate = Date(timeIntervalSince1970: now)
+        let sameDay = Calendar.current.isDate(date, inSameDayAs: nowDate)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar.current
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = sameDay ? "HH:mm" : "MM/dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func isSameDay(_ epoch: Double, now: Double) -> Bool {
+        Calendar.current.isDate(Date(timeIntervalSince1970: epoch),
+                                 inSameDayAs: Date(timeIntervalSince1970: now))
+    }
+
+    static func line(_ input: Input) -> FooterLine {
+        let preset = input.refreshPreset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let primary = input.hasActiveSources ? input.activeUpdatedAt : input.claudeUpdatedAt
+        let claudeOnly = !input.hasActiveSources && input.claudeUpdatedAt != nil
+        if input.isFetching {
+            if let ts = primary, ts > 0 {
+                let time = formattedTime(ts, now: input.now)
+                let crossDay = !isSameDay(ts, now: input.now)
+                let text: String
+                if input.hasActiveSources {
+                    if preset == "manual" {
+                        text = crossDay
+                            ? "仅手动 · \(time) · 正在刷新…"
+                            : "仅手动 · 上次更新 \(time) · 正在刷新…"
+                    } else {
+                        text = "上次更新 \(time) · 正在刷新…"
+                    }
+                } else {
+                    text = "Claude 同步于 \(time) · 正在刷新…"
+                }
+                return FooterLine(segments: [FooterSegment(text: text, tone: "secondary")], actionable: false)
+            }
+            let text = preset == "manual" ? "仅手动 · 正在刷新…" : "正在刷新…"
+            return FooterLine(segments: [FooterSegment(text: text, tone: "secondary")], actionable: false)
+        }
+        if isCoolingDown(now: input.now, manualCooldownUntil: input.manualCooldownUntil) {
+            let stamp = (primary ?? input.now)
+            let time = formattedTime(stamp, now: input.now)
+            return FooterLine(
+                segments: [FooterSegment(text: "已是最新（\(time)） · 稍后再试", tone: "secondary")],
+                actionable: false)
+        }
+        guard let ts = primary, ts > 0 else {
+            return FooterLine(
+                segments: [
+                    FooterSegment(text: "暂无数据", tone: "secondary"),
+                    FooterSegment(text: " · 手动刷新", tone: nil),
+                ],
+                actionable: true)
+        }
+        let time = formattedTime(ts, now: input.now)
+        let crossDay = !isSameDay(ts, now: input.now)
+        if input.hasActiveSources {
+            let prefix: String
+            if preset == "manual" {
+                prefix = crossDay ? "仅手动 · \(time)" : "仅手动 · 上次更新 \(time)"
+            } else {
+                prefix = "上次更新 \(time)"
+            }
+            return FooterLine(
+                segments: [
+                    FooterSegment(text: prefix, tone: "secondary"),
+                    FooterSegment(text: " · 手动刷新", tone: nil),
+                ],
+                actionable: true)
+        }
+        if claudeOnly {
+            return FooterLine(
+                segments: [
+                    FooterSegment(text: "Claude 同步于 \(time)", tone: "secondary"),
+                    FooterSegment(text: " · 重新读取", tone: nil),
+                ],
+                actionable: true)
+        }
+        return FooterLine(
+            segments: [
+                FooterSegment(text: "暂无数据", tone: "secondary"),
+                FooterSegment(text: " · 手动刷新", tone: nil),
+            ],
+            actionable: true)
+    }
+
+    static func text(_ input: Input) -> String {
+        line(input).text
+    }
+}
+
 private func parseHex(_ hex: String?) -> NSColor? {
     guard let hex, hex.hasPrefix("#"), hex.count == 7 else { return nil }
     var v: UInt64 = 0
@@ -744,6 +888,12 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     private var payload: Payload?
     private var agyCheckResult: OnboardingGuide.AgyCheckResult?
     private var isFetching = false
+    private var refreshIndicatorPending = false
+    private var refreshIndicatorWorkItem: DispatchWorkItem?
+    private var refreshIndicatorVisible = false
+    private var refreshAttempt = 0
+    private var manualCooldownUntil: TimeInterval = 0
+    private var cooldownTimer: Timer?
     private lazy var refreshRunner = RefreshRunner(worker: worker, scriptPath: scriptPath)
     private var gate = SessionGate()
     private let pathMonitor = NWPathMonitor()
@@ -817,6 +967,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     private func revoke() {
+        if isFetching || refreshIndicatorPending || refreshIndicatorVisible {
+            finishFetchingUI(rebuild: true)
+        }
         revokeRefreshPermit()
         for session in verifySessions { session.cancel() }
     }
@@ -891,15 +1044,90 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     // MARK: 数据刷新
 
     @objc func refresh() { refresh(manual: false) }
-    @objc private func manualRefresh() { refresh(manual: true) }
+    @objc private func manualRefresh() {
+        let now = Date().timeIntervalSince1970
+        if FooterFormatter.isCoolingDown(now: now, manualCooldownUntil: manualCooldownUntil) { return }
+        refresh(manual: true)
+    }
+
+    private func cancelRefreshIndicatorWorkItem() {
+        refreshIndicatorWorkItem?.cancel()
+        refreshIndicatorWorkItem = nil
+        refreshIndicatorPending = false
+    }
+
+    private func finishFetchingUI(rebuild: Bool) {
+        isFetching = false
+        cancelRefreshIndicatorWorkItem()
+        refreshIndicatorVisible = false
+        if rebuild { rebuildOpenMenu() }
+    }
+
+    private func beginRefreshIndicator(manual: Bool) {
+        cancelRefreshIndicatorWorkItem()
+        if manual {
+            refreshIndicatorVisible = true
+            rebuildOpenMenu()
+            return
+        }
+        refreshIndicatorPending = true
+        let attempt = refreshAttempt
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isFetching, self.refreshAttempt == attempt, self.refreshIndicatorPending else { return }
+            self.refreshIndicatorPending = false
+            self.refreshIndicatorWorkItem = nil
+            self.refreshIndicatorVisible = true
+            self.rebuildOpenMenu()
+        }
+        refreshIndicatorWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func scheduleCooldownTimer() {
+        cooldownTimer?.invalidate()
+        cooldownTimer = nil
+        let remaining = manualCooldownUntil - Date().timeIntervalSince1970
+        guard remaining > 0 else { return }
+        let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.cooldownTimer = nil
+            self.rebuildOpenMenu()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cooldownTimer = timer
+    }
+
+    private func adoptManualCooldown(_ until: Double) {
+        let now = Date().timeIntervalSince1970
+        if until > now && until > manualCooldownUntil {
+            manualCooldownUntil = until
+            scheduleCooldownTimer()
+        }
+    }
+
+    fileprivate func footerLine(for payload: Payload) -> FooterLine {
+        FooterFormatter.line(FooterFormatter.Input(
+            hasActiveSources: payload.hasActiveSources,
+            activeUpdatedAt: payload.activeUpdatedAt,
+            claudeUpdatedAt: payload.claudeUpdatedAt,
+            refreshPreset: payload.refreshPreset,
+            isFetching: refreshIndicatorVisible,
+            now: Date().timeIntervalSince1970,
+            manualCooldownUntil: max(manualCooldownUntil, payload.manualCooldownUntil)))
+    }
 
     private func refresh(manual: Bool, recover: Bool = false) {
+        if manual {
+            let now = Date().timeIntervalSince1970
+            if FooterFormatter.isCoolingDown(now: now, manualCooldownUntil: manualCooldownUntil) { return }
+        }
         if !gate.allowed {
             if manual && gate.asleep { gate.asleep = false }
             refreshGateState()
         }
         guard gate.allowed else {
             SettingsWindowController.updateCodex(payload?.codexStatus)
+            finishFetchingUI(rebuild: true)
             // 离线/暂停期间不发网络请求，但仍按当前时间与身份重新裁剪本地缓存，
             // 让菜单栏和已展开菜单按窗口到期隐藏旧值。
             loadCachedPayload()
@@ -912,21 +1140,33 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         permit = FileManager.default.createFile(atPath: url.path, contents: nil) ? url : nil
         let path = permit?.path ?? ""
+        if manual {
+            let now = Date().timeIntervalSince1970
+            manualCooldownUntil = max(manualCooldownUntil, now + FooterFormatter.manualCooldownSeconds)
+            scheduleCooldownTimer()
+        }
         isFetching = true
+        refreshAttempt += 1
+        let attempt = refreshAttempt
+        beginRefreshIndicator(manual: manual)
+        let requestPermit = url
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let result = self.refreshRunner.run(manual: manual, path: path, recover: recover)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if self.refreshAttempt != attempt {
+                    if self.permit != requestPermit {
+                        try? FileManager.default.removeItem(at: requestPermit)
+                    }
+                    return
+                }
                 self.revokeRefreshPermit()
                 self.isFetching = false
+                self.cancelRefreshIndicatorWorkItem()
+                self.refreshIndicatorVisible = false
                 if !self.pendingRefreshState.check {
                     SettingsWindowController.updateCodex(result?.codexStatus ?? self.payload?.codexStatus)
-                }
-                defer {
-                    if let next = self.pendingRefreshState.take() {
-                        self.refresh(manual: next.manual, recover: next.recover)
-                    }
                 }
                 if let result {
                     self.payload = result
@@ -934,7 +1174,10 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 } else {
                     self.payload = nil
                     self.setContent(.error("额度 !"))
-                    self.rebuildOpenMenu()
+                }
+                self.rebuildOpenMenu()
+                if let next = self.pendingRefreshState.take() {
+                    self.refresh(manual: next.manual, recover: next.recover)
                 }
             }
         }
@@ -1175,11 +1418,14 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
     }
 
     private func apply(_ payload: Payload) {
+        adoptManualCooldown(payload.manualCooldownUntil)
         setContent(.columns(payload.columns.map { QuotaColumn(label: $0.label, value: $0.value) }))
         QuotaNotifier.deliver(
             alerts: payload.alerts,
             enabled: payload.notificationsEnabled,
             scriptPath: scriptPath,
+            windows: payload.notifyWindows,
+            resetRecovery: payload.notifyResetRecovery,
             planner: { [weak self] data in self?.worker.tryRequest(data, timeout: 8) })
         rebuildOpenMenu()
     }
@@ -1243,7 +1489,8 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
         for entry in payload.menu {
             if entry.kind == "sep" { menu.addItem(.separator()); continue }
             let item = NSMenuItem()
-            let actionable = entry.href != nil || entry.refresh == true || entry.action != nil
+            let footer = entry.footerRole == "refresh" ? target.footerLine(for: payload) : nil
+            let actionable = footer?.actionable ?? (entry.href != nil || entry.refresh == true || entry.action != nil)
             var pStyle: NSMutableParagraphStyle?
             if entry.tabs != nil || entry.tabsRight != nil {
                 let s = NSMutableParagraphStyle()
@@ -1252,8 +1499,13 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
                 pStyle = s
             }
             let text = NSMutableAttributedString()
-            let pieces: [(String, SegmentEntry?, String?, String?)] = entry.segments?.map { ($0.text, $0, $0.tone, $0.color) }
-                ?? entry.title.map { [($0, nil, entry.tone, entry.color)] } ?? []
+            let pieces: [(String, SegmentEntry?, String?, String?)]
+            if let footer {
+                pieces = footer.segments.map { ($0.text, nil, $0.tone, nil) }
+            } else {
+                pieces = entry.segments?.map { ($0.text, $0, $0.tone, $0.color) }
+                    ?? entry.title.map { [($0, nil, entry.tone, entry.color)] } ?? []
+            }
             for (str, seg, tone, hex) in pieces {
                 var attrs: [NSAttributedString.Key: Any] = [.font: menuFont(entry: entry, segment: seg)]
                 if let pStyle { attrs[.paragraphStyle] = pStyle }
@@ -1281,7 +1533,9 @@ final class QuotaBarApp: NSObject, NSApplicationDelegate {
             if let href = entry.href, let url = URL(string: href) {
                 item.target = target; item.action = #selector(openLink(_:)); item.representedObject = url
             } else if entry.refresh == true {
-                item.target = target; item.action = #selector(manualRefresh)
+                if actionable {
+                    item.target = target; item.action = #selector(manualRefresh)
+                }
             } else if let action = entry.action {
                 item.target = target
                 switch action {
@@ -1689,6 +1943,26 @@ fileprivate extension QuotaBarApp {
     func selfTestRefreshGateState() { refreshGateState() }
     var selfTestGateAllowed: Bool { gate.allowed }
     var selfTestGateAsleep: Bool { get { gate.asleep } set { gate.asleep = newValue } }
+    var selfTestIsFetching: Bool { isFetching }
+    var selfTestRefreshIndicatorVisible: Bool { refreshIndicatorVisible }
+    func selfTestForceGateAllowed() {
+        gate.onConsole = true; gate.locked = false; gate.asleep = false; gate.online = true
+    }
+    func selfTestSetRefreshRunner(workerScript: String) {
+        refreshRunner = RefreshRunner(
+            worker: ReportWorker(scriptPath: workerScript), scriptPath: workerScript,
+            requestTimeout: 1, cacheTimeout: 1)
+    }
+    func selfTestManualRefresh() { manualRefresh() }
+    func selfTestSetRefreshIndicatorVisible(_ visible: Bool) {
+        refreshIndicatorVisible = visible
+        rebuildOpenMenu()
+    }
+    func selfTestSetManualCooldownUntil(_ until: TimeInterval) {
+        manualCooldownUntil = until
+        scheduleCooldownTimer()
+        rebuildOpenMenu()
+    }
 
     func selfTestStartExitCleanup(script: String, missingWorker: String, permitURL: URL, pidFile: String,
                                   extraVerify: [(String, String)] = []) {
@@ -1787,6 +2061,108 @@ do {
     try require(gate.allowed)
     try require(MenuDetailLayout.meterOrigin(percentRight: nil) + MenuDetailLayout.defaultMeterPoints
         + MenuRowMetrics.leadingInset + MenuRowMetrics.trailingInset == 340)
+
+    // 18b. v0.5.3 底部刷新行 5 类单行态与 340pt / 31.5pt 宽度预算。
+    func localEpoch(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Double {
+        var components = DateComponents()
+        components.year = year; components.month = month; components.day = day
+        components.hour = hour; components.minute = minute
+        components.timeZone = TimeZone.current
+        return Calendar.current.date(from: components)?.timeIntervalSince1970 ?? 0
+    }
+    let todayNow = localEpoch(2027, 1, 2, 12, 0)
+    let todayTime = localEpoch(2027, 1, 2, 9, 41)
+    let yesterdayTime = localEpoch(2027, 1, 1, 23, 40)
+    func footerInput(
+        active: Double?, hasActive: Bool = true, claude: Double? = nil,
+        preset: String = "auto", fetching: Bool = false, cooldown: Double = 0
+    ) -> FooterFormatter.Input {
+        FooterFormatter.Input(
+            hasActiveSources: hasActive, activeUpdatedAt: active, claudeUpdatedAt: claude,
+            refreshPreset: preset, isFetching: fetching, now: todayNow, manualCooldownUntil: cooldown)
+    }
+    let footerCases: [(String, FooterLine, String, Bool)] = [
+        ("normal", FooterFormatter.line(footerInput(active: todayTime)),
+         "上次更新 09:41 · 手动刷新", true),
+        ("crossday", FooterFormatter.line(footerInput(active: yesterdayTime)),
+         "上次更新 01/01 23:40 · 手动刷新", true),
+        ("manual", FooterFormatter.line(footerInput(active: todayTime, preset: "manual")),
+         "仅手动 · 上次更新 09:41 · 手动刷新", true),
+        ("manual-crossday", FooterFormatter.line(footerInput(active: yesterdayTime, preset: "manual")),
+         "仅手动 · 01/01 23:40 · 手动刷新", true),
+        ("first-launch-refreshing", FooterFormatter.line(footerInput(active: nil, fetching: true)),
+         "正在刷新…", false),
+        ("manual-refreshing", FooterFormatter.line(footerInput(active: todayTime, preset: "manual", fetching: true)),
+         "仅手动 · 上次更新 09:41 · 正在刷新…", false),
+        ("cooldown", FooterFormatter.line(footerInput(active: todayTime, cooldown: todayNow + 5)),
+         "已是最新（09:41） · 稍后再试", false),
+        ("claude-only", FooterFormatter.line(footerInput(active: nil, hasActive: false, claude: todayTime)),
+         "Claude 同步于 09:41 · 重新读取", true),
+    ]
+    let footerFont = NSFont.systemFont(ofSize: 13)
+    for (name, line, expected, actionable) in footerCases {
+        try require(line.text == expected, "footer \(name): \(line.text) != \(expected)")
+        try require(line.actionable == actionable, "footer actionable wrong: \(name)")
+        let textWidth = ceil((line.text as NSString).size(withAttributes: [.font: footerFont]).width)
+        try require(textWidth <= FooterFormatter.maxTextWidth,
+                     "footer \(name) enters 31.5pt right inset: \(textWidth)")
+        try require(textWidth + FooterFormatter.leadingInset + FooterFormatter.trailingInset <= 340,
+                     "footer \(name) wider than 340pt")
+        try require(!line.text.contains("\n"), "footer \(name) is not single-line")
+    }
+
+    // 18c. 展开菜单页脚随刷新/冷却状态原地重建，且 10 秒冷却期手动刷新零 worker 调用。
+    let footerTimestamp = Date().timeIntervalSince1970 - 60
+    let footerJSON = """
+    {"stale":false,"columns":[],"menu":[{"kind":"item","refresh":true,"footerRole":"refresh","segments":[{"text":"旧页脚"}]}],"alerts":[],"notificationsEnabled":false,"hasActiveSources":true,"activeUpdatedAt":\(footerTimestamp),"claudeUpdatedAt":null,"refreshPreset":"auto","manualCooldownUntil":0}
+    """
+    guard let footerPayload = QuotaBarApp.selfTestDecodePayload(footerJSON) else {
+        throw WorkerSelfTestFailure(message: "footer payload decode failed")
+    }
+    let footerApp = QuotaBarApp()
+    footerApp.selfTestSetup()
+    let footerMenu = footerApp.selfTestOpenMenu(with: footerPayload)
+    let normalFooter = QuotaBarApp.selfTestMenuTexts(footerMenu)
+    try require(!normalFooter.contains("旧页脚") && normalFooter.contains(" · 手动刷新"),
+                 "footer was not re-rendered: \(normalFooter)")
+    let footerItem = footerMenu.items.first { item in
+        (item.attributedTitle?.string ?? item.title).contains("手动刷新")
+    }
+    try require(footerItem?.isEnabled == true && footerItem?.action != nil, "normal footer should be actionable")
+    footerApp.selfTestSetRefreshIndicatorVisible(true)
+    let refreshingFooter = QuotaBarApp.selfTestMenuTexts(footerMenu)
+    try require(refreshingFooter.contains("正在刷新…"), "open menu did not show refreshing state: \(refreshingFooter)")
+    let refreshingItem = footerMenu.items.first { item in
+        (item.attributedTitle?.string ?? item.title).contains("正在刷新…")
+    }
+    try require(refreshingItem?.isEnabled == false && refreshingItem?.action == nil,
+                 "refreshing footer should be disabled")
+    footerApp.selfTestSetRefreshIndicatorVisible(false)
+    footerApp.selfTestSetManualCooldownUntil(Date().timeIntervalSince1970 + 5)
+    let cooldownFooter = QuotaBarApp.selfTestMenuTexts(footerMenu)
+    try require(cooldownFooter.contains("已是最新（") && cooldownFooter.contains(" · 稍后再试"),
+                 "open menu did not show cooldown state: \(cooldownFooter)")
+    let cooldownItem = footerMenu.items.first { item in
+        (item.attributedTitle?.string ?? item.title).contains("稍后再试")
+    }
+    try require(cooldownItem?.isEnabled == false && cooldownItem?.action == nil,
+                 "cooldown footer should be disabled")
+    let cooldownLog = dir.appendingPathComponent("cooldown-worker.log").path
+    let cooldownScript = try writeScript("cooldown-worker.sh", """
+    #!/bin/sh
+    read line
+    echo "$line" >> "\(cooldownLog)"
+    printf '%s\\n' '{"stale":false,"columns":[],"menu":[],"alerts":[],"notificationsEnabled":false}'
+    """)
+    footerApp.selfTestForceGateAllowed()
+    footerApp.selfTestSetRefreshRunner(workerScript: cooldownScript)
+    footerApp.selfTestManualRefresh()
+    Thread.sleep(forTimeInterval: 0.2)
+    try require(!footerApp.selfTestIsFetching && !footerApp.selfTestRefreshIndicatorVisible,
+                 "cooldown manual refresh started fetching")
+    try require(!FileManager.default.fileExists(atPath: cooldownLog),
+                 "cooldown manual refresh touched worker (IPC/network)")
+    footerApp.selfTestShutdown()
 
     let eofLog = dir.appendingPathComponent("eof-calls.log").path
     let eofScript = try writeScript("eof.sh", """

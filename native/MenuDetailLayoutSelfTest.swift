@@ -3,6 +3,7 @@
 //   native/MenuDetailLayout.swift native/MenuDetailLayoutSelfTest.swift \
 //   && /tmp/menu-detail-layout-test
 
+import AppKit
 import Foundation
 
 private struct MenuDetailLayoutTestFailure: Error, CustomStringConvertible {
@@ -162,6 +163,31 @@ struct MenuDetailLayoutSelfTestMain {
                            "\(tone) \(dark ? "深色" : "亮色") 填充对底轨对比度不足：\(fillRatio)")
             }
         }
+
+        // v0.5.3 底部刷新行 5 类单行态 + 两个边界变体：340pt 面板，右留白 31.5pt，单行不换行。
+        let footerVariants: [(String, String)] = [
+            ("常态（当日）", "上次更新 09:41 · 手动刷新"),
+            ("跨自然日", "上次更新 01/01 23:40 · 手动刷新"),
+            ("仅手动（当日）", "仅手动 · 上次更新 09:41 · 手动刷新"),
+            ("仅手动（跨天压缩）", "仅手动 · 01/01 23:55 · 手动刷新"),
+            ("刷新中", "上次更新 09:41 · 正在刷新…"),
+            ("10 秒冷却", "已是最新（09:41） · 稍后再试"),
+            ("仅启用 Claude", "Claude 同步于 09:41 · 重新读取"),
+            ("首次启动无历史数据时显示 正在刷新…", "正在刷新…"),
+            ("仅手动模式下处于刷新中", "仅手动 · 上次更新 09:41 · 正在刷新…"),
+        ]
+        let footerFont = NSFont.systemFont(ofSize: 13)
+        for (name, text) in footerVariants {
+            try expect(!text.contains("\n"), "页脚必须保持单行：\(name)")
+            let textWidth = ceil((text as NSString).size(withAttributes: [.font: footerFont]).width)
+            try expect(textWidth <= MenuDetailLayout.panelWidth - MenuDetailLayout.leadingInset - MenuDetailLayout.trailingInset,
+                       "页脚宽度侵入 31.5pt 右留白：\(name) = \(textWidth)")
+            try expect(textWidth + MenuDetailLayout.leadingInset + MenuDetailLayout.trailingInset <= MenuDetailLayout.panelWidth,
+                       "页脚行宽超过 340pt：\(name)")
+        }
+        try expect(MenuDetailLayout.panelWidth == 340
+                   && MenuDetailLayout.leadingInset + MenuDetailLayout.trailingInset == 48,
+                   "340pt 面板或 16.5/31.5 左右留白基准被改了")
 
         // 属性测试：fillWidth 严格落在 [0, w]，正用量至少保留圆头且不溢出。
         var rng: UInt64 = 0x2026_1226

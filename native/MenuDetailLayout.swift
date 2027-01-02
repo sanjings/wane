@@ -25,6 +25,9 @@ enum MenuDetailLayout {
     static let meterGap: Double = 12
     static let defaultMeterPoints: Double = 112
     static let barHeight: Double = 6
+    static let panelWidth: Double = 340
+    static let leadingInset: Double = 16.5
+    static let trailingInset: Double = 31.5
 
     static func meterOrigin(percentRight: Double?) -> Double {
         (percentRight ?? self.percentRight) + meterGap
