@@ -101,6 +101,7 @@ def run_all():
 
     # --- P10: Menu payload, Agy parsing, Worker NDJSON protocol ---
     _check_menu_agy_and_worker()
+    _check_reset_schedule_and_expired_hints()
     import test_codex
     test_codex.run()
     import test_refresh_phase1
@@ -274,6 +275,168 @@ def _check_commandcode_properties():
     assert report.commandcode_trend_suppressed({"exceeded": True, "pct": 70.0}) is True
     assert report.commandcode_trend_suppressed({"exceeded": True, "pct": 100.0}) is False
     assert report.commandcode_trend_suppressed({"exceeded": False, "pct": 70.0}) is False
+
+
+def _check_reset_schedule_and_expired_hints():
+    now = 1_800_000_000.0
+    agy_due = {"ts": now - 100, "buckets": [
+        {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 40.0, "resetsAt": now - 120},
+        {"id": "3p-5h", "label": "Claude 5h", "usedPct": 50.0, "resetsAt": now - 80},
+    ]}
+    # manual preset and claude never trigger/align
+    for preset in ("manual",):
+        res = report.evaluate_reset_schedule("agy", agy_due, now, 300, {}, preset, 60, now - 100)
+        assert not res["reset_due"] and not res["align_defer"]
+    claude_raw = {"ts": now - 100, "session": {"pct": 10.0, "resetsAt": now - 80}}
+    res = report.evaluate_reset_schedule("claude", claude_raw, now, 300, {}, "auto", 60, now - 100)
+    assert not res["reset_due"] and not res["align_defer"]
+
+    # 30 <= now - r <= 86400, r > prev + 300, monotonic max target
+    res = report.evaluate_reset_schedule("agy", agy_due, now, 300, {}, "auto", 60, now - 100)
+    assert res["reset_due"] and res["target"] == now - 80
+    assert res["reset_refreshed_at"] == now - 80
+    # stored max resetsAt prevents the sibling bucket ping-pong and dead loops
+    assert not report.evaluate_reset_schedule(
+        "agy", agy_due, now, 300, {"resetRefreshedAt": now - 80}, "auto", 60, now - 100)["reset_due"]
+    new_cycle = {"ts": now - 100, "buckets": [
+        {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 40.0, "resetsAt": now - 80},
+    ]}
+    assert report.evaluate_reset_schedule(
+        "agy", new_cycle, now, 300, {"resetRefreshedAt": now - 1000}, "auto", 60, now - 100)["reset_due"]
+    # within 30s after reset / older than 24h are not due
+    recent = {"ts": now - 100, "buckets": [{"id": "gemini-5h", "usedPct": 10.0, "resetsAt": now - 29}]}
+    assert not report.evaluate_reset_schedule("agy", recent, now, 300, {}, "auto", 60, now - 100)["reset_due"]
+    stale_old = {"ts": now - 100, "buckets": [{"id": "gemini-5h", "usedPct": 10.0, "resetsAt": now - 86401}]}
+    assert not report.evaluate_reset_schedule("agy", stale_old, now, 300, {}, "auto", 60, now - 100)["reset_due"]
+    # r <= prev + 300 does not re-trigger
+    assert not report.evaluate_reset_schedule(
+        "agy", agy_due, now, 300, {"resetRefreshedAt": now - 380}, "auto", 60, now - 100)["reset_due"]
+    assert report.evaluate_reset_schedule(
+        "agy", agy_due, now, 300, {"resetRefreshedAt": now - 390}, "auto", 60, now - 100)["reset_due"]
+    # hard interval floors: 60s for agy/cursor/commandcode, 300s for codex
+    assert not report.evaluate_reset_schedule("agy", agy_due, now, 300, {}, "auto", 0, now - 59)["reset_due"]
+    assert report.evaluate_reset_schedule("agy", agy_due, now, 300, {}, "auto", 0, now - 60)["reset_due"]
+    codex_due = {"source": "app-server-v1", "ts": now - 400,
+                 "primaryPct": 50.0, "primaryResetsAt": now - 80}
+    assert not report.evaluate_reset_schedule("codex", codex_due, now, 300, {}, "auto", 60, now - 299)["reset_due"]
+    assert report.evaluate_reset_schedule("codex", codex_due, now, 300, {}, "auto", 60, now - 300)["reset_due"]
+    # clock rollback prev > now + 86400 clears and allows a fresh decision
+    res = report.evaluate_reset_schedule(
+        "agy", agy_due, now, 300, {"resetRefreshedAt": now + 86401}, "auto", 60, now - 100)
+    assert res["clear_refreshed"] and res["reset_due"]
+
+    # 90s alignment: TTL due + active cache + near reset -> defer; not due otherwise
+    cursor_near = {"ts": now - 120, "credId": "cid", "modelsPct": 10.0, "otherPct": 20.0,
+                   "cycleEnd": int((now + 40) * 1000), "grok": {"pct": 5.0, "resetsAt": now + 3600}}
+    res = report.evaluate_reset_schedule("cursor", cursor_near, now, 120, {}, "auto", 60, now - 120)
+    assert res["align_defer"] and not res["reset_due"]
+    assert not report.evaluate_reset_schedule("cursor", cursor_near, now, 600, {}, "auto", 60, now - 120)["align_defer"]
+    cursor_far = dict(cursor_near, cycleEnd=int((now + 120) * 1000))
+    assert not report.evaluate_reset_schedule("cursor", cursor_far, now, 120, {}, "auto", 60, now - 120)["align_defer"]
+    assert not report.evaluate_reset_schedule("cursor", cursor_near, now, 120, {}, "manual", 60, now - 120)["align_defer"]
+
+    # Expired hint rows (12pt secondary, one line per source, no forged 0%)
+    def make_cfg(preset="auto", **sources):
+        raw = {
+            "refreshPreset": preset,
+            "cursor": {"enabled": False},
+            "deepseek": {"enabled": False},
+            "codex": {"enabled": False, "menu": True, "detail": True},
+            "claude": {"enabled": False, "menu": True, "detail": True, "mode": "statusline"},
+            "agy": {"enabled": False, "menu": True, "detail": True},
+            "commandcode": {"enabled": False, "menu": True, "detail": True},
+        }
+        for key, enabled in sources.items():
+            raw[key]["enabled"] = enabled
+        return report.normalize_config(raw)
+
+    def entry_text(entry):
+        if entry.get("segments"):
+            return "".join(seg.get("text", "") for seg in entry["segments"])
+        return entry.get("title") or ""
+
+    def hint_entries(payload, text):
+        return [m for m in payload["menu"] if entry_text(m) == "\t" + text]
+
+    real_now = time.time()
+    past = int(real_now - 100)
+    future = int(real_now + 3600)
+    codex_raw = {"source": "app-server-v1", "ts": int(real_now) - 200,
+                 "primaryPct": 40.0, "primaryResetsAt": past,
+                 "secondaryPct": 22.0, "secondaryResetsAt": future}
+    cfg_codex = make_cfg(codex=True)
+    payload = report.build_payload(cfg_codex, None, None, False, None, None, False, codex_raw, None, False)
+    hints = hint_entries(payload, "已重置，稍后自动更新")
+    assert len(hints) == 1, payload["menu"]
+    hint = hints[0]
+    assert hint.get("style") == "note" and hint.get("size") == 12 and hint.get("tone") == "secondary"
+    assert hint.get("tabs") == [report.LABEL_TAB]
+    texts = [entry_text(m) for m in payload["menu"]]
+    assert texts.index("\t5小时额度  --") < texts.index("\t已重置，稍后自动更新") < next(
+        i for i, t in enumerate(texts) if "22.0%" in t)
+    assert not any("40.0%" in t for t in texts)
+    assert {c["label"]: c["value"] for c in payload["columns"]}["ChatGPT"] == "--\u200a/\u200a22%"
+
+    # manual preset -> manual hint
+    cfg_manual = make_cfg("manual", codex=True)
+    payload_m = report.build_payload(cfg_manual, None, None, False, None, None, False, codex_raw, None, False)
+    assert len(hint_entries(payload_m, "已重置，待手动刷新")) == 1
+    assert not hint_entries(payload_m, "已重置，稍后自动更新")
+
+    # claude hint overrides preset wording
+    claude_raw = {"ts": int(real_now) - 200,
+                  "session": {"pct": 40.0, "resetsAt": past},
+                  "week": {"pct": 30.0, "resetsAt": future}, "models": []}
+    cfg_claude = make_cfg("manual", claude=True)
+    payload_c = report.build_payload(cfg_claude, None, None, False, None, None, False,
+                                     None, None, False, claude_raw, None, False)
+    assert len(hint_entries(payload_c, "已重置，待 Claude Code 下次对话同步")) == 1
+    assert not hint_entries(payload_c, "已重置，待手动刷新")
+    assert not any("40.0%" in entry_text(m) for m in payload_c["menu"])
+
+    # circuit/backoff blocks auto wording
+    for guard in (
+        {"circuit": {"status": 401, "credId": "cid", "error": "登录已过期", "ts": real_now}},
+        {"backoff": {"count": 1, "until": real_now + 600, "error": "HTTP 429", "ts": real_now}},
+    ):
+        payload_b = report.build_payload(cfg_codex, None, None, False, None, None, False, codex_raw, None, False,
+                                         guardrails={"codex": guard})
+        assert not any("已重置" in entry_text(m) for m in payload_b["menu"])
+
+    # all-window-expired sources keep -- and one combined hint
+    agy_raw = {"ts": int(real_now) - 200, "buckets": [
+        {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 25.0, "resetsAt": past},
+        {"id": "gemini-weekly", "label": "Gemini 7d", "usedPct": 45.0, "resetsAt": past},
+    ]}
+    payload_a = report.build_payload(make_cfg(agy=True), None, None, False, None, None, False,
+                                     None, None, False, agy=agy_raw)
+    assert {c["label"]: c["value"] for c in payload_a["columns"]}["Antigravity"] == "--"
+    assert len(hint_entries(payload_a, "已重置，稍后自动更新")) == 1
+    a_texts = [entry_text(m) for m in payload_a["menu"]]
+    assert "\tGemini 5h  --" in a_texts and "\tGemini 7d  --" in a_texts
+
+    cc_raw = {"ts": int(real_now) - 200,
+              "fiveHour": {"pct": 10.0, "used": 10, "cap": 100, "resetsAt": past},
+              "weekly": {"pct": 20.0, "used": 20, "cap": 100, "resetsAt": past},
+              "monthly": None, "error": None}
+    payload_cc = report.build_payload(make_cfg(commandcode=True), None, None, False, None, None, False,
+                                      None, None, False, commandcode=cc_raw)
+    assert {c["label"]: c["value"] for c in payload_cc["columns"]}["CommandCode"] == "--"
+    assert len(hint_entries(payload_cc, "已重置，稍后自动更新")) == 1
+    cc_texts = [entry_text(m) for m in payload_cc["menu"]]
+    assert "\t5小时额度  --" in cc_texts and "\t周额度  --" in cc_texts
+    assert not any("10.0%" in t or "20.0%" in t for t in cc_texts)
+
+    cursor_raw = {"ts": int(real_now) - 200, "credId": "cid",
+                  "modelsPct": 12.0, "otherPct": 34.0, "cycleEnd": past * 1000,
+                  "grok": {"pct": 56.0, "resetsAt": past}, "tokenExp": future}
+    payload_cur = report.build_payload(make_cfg(cursor=True), cursor_raw, None, False, None, None, False,
+                                       None, None, False)
+    assert {c["label"]: c["value"] for c in payload_cur["columns"]}["Cursor"] == "--"
+    assert len(hint_entries(payload_cur, "已重置，稍后自动更新")) == 1
+    cur_texts = [entry_text(m) for m in payload_cur["menu"]]
+    assert "\tCursor Models  --" in cur_texts and "\tOthers Models  --" in cur_texts and "\tGrok Bot  --" in cur_texts
+    assert not any("12.0%" in t or "34.0%" in t or "56.0%" in t for t in cur_texts)
 
 
 def _check_history_and_trends():

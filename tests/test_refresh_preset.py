@@ -225,6 +225,66 @@ class RefreshPresetRecoverCodexTest(phase1.Phase1Base):
             self.assertEqual(delta[key], 0, key)
 
 
+class RefreshPresetResetBehaviorTest(phase1.Phase1Base):
+    def _only(self, key, preset="auto"):
+        cfg = {
+            "cursor": {"enabled": False},
+            "codex": {"enabled": False},
+            "claude": {"enabled": False, "mode": "statusline"},
+            "deepseek": {"enabled": False},
+            "agy": {"enabled": False},
+            "commandcode": {"enabled": False},
+            "refreshPreset": preset,
+        }
+        cfg[key] = {"enabled": True, "menu": True, "detail": True}
+        return cfg
+
+    def _expired_agy_payload(self):
+        past = phase1.BASE_NOW - 50
+        return json.dumps({
+            "status": "SUCCESS",
+            "command": {"data": {"groups": [{"buckets": [
+                {"id": "gemini-5h", "remaining_fraction": 0.75, "reset_time": phase1._iso(past)},
+                {"id": "gemini-weekly", "remaining_fraction": 0.55,
+                 "reset_time": phase1._iso(phase1.BASE_NOW + 86400)},
+            ]}]}},
+        })
+
+    def test_manual_preset_never_triggers_reset_refresh_and_shows_manual_hint(self):
+        self.reset_state(self._only("agy", "manual"))
+        self.agy_json = self._expired_agy_payload()
+        self.set_now(0)
+        self.refresh(manual=True)
+        before = self.snapshot_counts()
+        self.assertIn("agy", report.load_state())
+        for offset in (130, 400):
+            self.set_now(offset)
+            out = self.refresh()
+            self.assertEqual(self.snapshot_counts(), before, offset)
+            state = report.load_state()
+            self.assertNotIn("resetRefreshedAt",
+                             state.get("guardrails", {}).get("agy", {}), offset)
+            text = json.dumps(out, ensure_ascii=False)
+            self.assertIn("已重置，待手动刷新", text, offset)
+            self.assertNotIn("稍后自动更新", text, offset)
+            self.assertNotIn("25.0%", text, offset)
+
+    def test_eco_preset_still_runs_targeted_reset_refill(self):
+        self.reset_state(self._only("agy", "eco"))
+        past = phase1.BASE_NOW - 50
+        self.agy_json = self._expired_agy_payload()
+        self.set_now(0)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        # eco 的 TTL 为 600s，60s 时仍新鲜，但跨重置点补刷按 60s 下限定向触发一次
+        self.set_now(60)
+        before = self.snapshot_counts()
+        self.refresh()
+        self.assertEqual(self.agy_calls["usage"], before["agy_usage"] + 1)
+        self.assertEqual(report.load_state()["guardrails"]["agy"]["resetRefreshedAt"], int(past))
+
+
 def run():
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=1).run(suite)
