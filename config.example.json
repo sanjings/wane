@@ -50,7 +50,11 @@
     "danger": 80.0
   },
   "notifications": {
-    "enabled": true
+    "enabled": true,
+    "deplete": true,
+    "depleteLeadMinutes": 30,
+    "resetRecovery": true,
+    "authExpired": true
   },
   "refreshPreset": "auto"
 }
