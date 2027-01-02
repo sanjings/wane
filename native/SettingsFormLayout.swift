@@ -105,7 +105,16 @@ enum SettingsFormLayout {
         isInstallingUpdate ? .ignore : .quitWithoutSaving
     }
 
-    static let notificationHelp = "达到预警、危险，或余额低于阈值时各提醒一次。同一重置周期不重复。关掉后不再发送。"
+    static let notificationsEnabledTitle = "开启额度预警通知"
+    static let notificationsDepleteTitle = "即将耗尽提醒"
+    static let notificationsDepleteLeadPrefix = "提前"
+    static let notificationsDepleteLeadTitles = ["15 分钟", "30 分钟", "60 分钟"]
+    static let notificationsResetRecoveryTitle = "满额重置恢复提醒"
+    static let notificationsResetRecoveryHelp = "仅在额度用尽后迎来窗口重置时提醒一次"
+    static let notificationsAuthExpiredTitle = "登录过期提醒"
+    static let notificationChildrenIndent: Double = 20
+    static let notificationSubHelpIndent: Double = 12
+    static let notificationHelp = "达到预警、危险、即将耗尽、满额重置恢复或登录过期时各提醒一次。同一重置周期不重复。关掉后不再发送。"
     static let credentialHelp = "密钥仅写入本机钥匙串，不保存在配置文件中；更换后会立即校验并刷新，无需点击「应用」。"
     static let commandcodeHelp = "API Key 获取路径：commandcode.ai → Studio → API Keys。只存本机钥匙串，不读取命令行登录文件。"
     static let updateHelp = "默认只在菜单提示，点一下打开 Release 页面。勾选并保存后，确认过才会安装，配置和缓存会保留。"
@@ -274,6 +283,9 @@ enum SettingsFormLayout {
         case commandcodeHelp
         case credentialHelp
         case notifications
+        case notificationsDeplete
+        case notificationsResetRecovery
+        case notificationsAuthExpired
         case notificationHelp
         case warn
         case danger
@@ -306,7 +318,11 @@ enum SettingsFormLayout {
             advanced: false,
             rows: [.credential(.cursor), .credential(.deepseek),
                    .credential(.commandcode), .commandcodeHelp, .credentialHelp]),
-        Section(title: "通知", advanced: false, rows: [.notifications, .notificationHelp]),
+        Section(
+            title: "通知",
+            advanced: false,
+            rows: [.notifications, .notificationsDeplete, .notificationsResetRecovery,
+                   .notificationsAuthExpired, .notificationHelp]),
         Section(title: "阈值", advanced: false, rows: [.warn, .danger, .lowBalance]),
         Section(title: "更新", advanced: false, rows: [.autoUpdate, .updateHelp, .checkUpdate, .updateStatus]),
         Section(title: "显示", advanced: false, rows: [.refreshPreset, .showBars, .barWidth]),
@@ -384,8 +400,9 @@ enum SettingsFormLayout {
         case .cacheFetch: return "网络缓存（秒）"
         case .refreshPreset: return "刷新频率"
         case .configPath: return "配置文件"
-        case .source, .credential, .commandcodeHelp, .credentialHelp, .notifications, .notificationHelp, .showBars,
-             .autoUpdate, .updateHelp, .checkUpdate, .updateStatus, .advancedHint:
+        case .source, .credential, .commandcodeHelp, .credentialHelp, .notifications, .notificationHelp,
+             .notificationsDeplete, .notificationsResetRecovery, .notificationsAuthExpired,
+             .showBars, .autoUpdate, .updateHelp, .checkUpdate, .updateStatus, .advancedHint:
             return ""
         }
     }

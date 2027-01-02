@@ -146,9 +146,20 @@ extension SettingsFormLayout {
         if advancedRows.first != .advancedHint || advancedRows.last != .configPath {
             throw SettingsFormLayoutTestFailure(description: "高级区应以短说明开头，配置路径放在最后")
         }
-        if notificationSection?.rows.contains(.notificationHelp) != true
+        if notificationSection?.rows != [.notifications, .notificationsDeplete,
+                                         .notificationsResetRecovery, .notificationsAuthExpired,
+                                         .notificationHelp]
             || updateSection?.rows.contains(.updateHelp) != true {
-            throw SettingsFormLayoutTestFailure(description: "通知和更新的短说明应跟在对应开关后面")
+            throw SettingsFormLayoutTestFailure(description: "通知子项顺序或更新的短说明位置不对")
+        }
+        if notificationsEnabledTitle != "开启额度预警通知"
+            || notificationsDepleteTitle != "即将耗尽提醒"
+            || notificationsDepleteLeadTitles != ["15 分钟", "30 分钟", "60 分钟"]
+            || notificationsResetRecoveryTitle != "满额重置恢复提醒"
+            || notificationsResetRecoveryHelp != "仅在额度用尽后迎来窗口重置时提醒一次"
+            || notificationsAuthExpiredTitle != "登录过期提醒"
+            || notificationChildrenIndent != 20 || notificationSubHelpIndent != 12 {
+            throw SettingsFormLayoutTestFailure(description: "通知子控件文案或缩进基准不对")
         }
         guard let credSection = sections.first(where: { $0.title == "凭据与充值" }) else {
             throw SettingsFormLayoutTestFailure(description: "缺少「凭据与充值」分区")
@@ -198,7 +209,7 @@ extension SettingsFormLayout {
     }
 
     private static func expectCopy() throws {
-        let expectedNotification = "达到预警、危险，或余额低于阈值时各提醒一次。同一重置周期不重复。关掉后不再发送。"
+        let expectedNotification = "达到预警、危险、即将耗尽、满额重置恢复或登录过期时各提醒一次。同一重置周期不重复。关掉后不再发送。"
         let expectedCredential = "密钥仅写入本机钥匙串，不保存在配置文件中；更换后会立即校验并刷新，无需点击「应用」。"
         let expectedCommandcode = "API Key 获取路径：commandcode.ai → Studio → API Keys。只存本机钥匙串，不读取命令行登录文件。"
         let expectedUpdate = "默认只在菜单提示，点一下打开 Release 页面。勾选并保存后，确认过才会安装，配置和缓存会保留。"

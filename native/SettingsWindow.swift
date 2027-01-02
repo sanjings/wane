@@ -231,6 +231,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 applyAction: #selector(applyClicked), saveCloseAction: #selector(saveCloseClicked),
                 quitAction: #selector(quitClicked), checkAction: #selector(checkClicked))
             controls = c
+            c.syncNotificationControls()
             installAutoStart(into: stack)
             installGuide(into: stack)
 
@@ -304,6 +305,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func applyClicked() { finish(after: .apply) }
     @objc private func saveCloseClicked() { finish(after: .saveAndClose) }
+    @objc func notificationControlsChanged(_ sender: Any?) { controls?.syncNotificationControls() }
     @objc private func quitClicked() {
         if SettingsFormLayout.quitAction(isInstallingUpdate: installingUpdate) == .quitWithoutSaving { onQuit() }
     }
@@ -413,6 +415,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case 2: refreshPreset = .manual
         default: refreshPreset = .auto
         }
+        let leadOptions = ConfigStore.depleteLeadMinutesOptions
+        let leadIndex = min(max(c.depleteLeadPopup.indexOfSelectedItem, 0), leadOptions.count - 1)
         let form = ConfigStore.Form(
             places: places,
             keychainService: dsSvc, claudeKeychainService: clSvc, claudeMode: selectedClaudeMode(),
@@ -421,7 +425,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             cacheFetch: clampedFetch, warn: warn, danger: danger,
             autoUpdate: c.autoUpdate.state == .on, notificationsEnabled: c.notifications.state == .on,
             sourceOrder: sourceOrderList?.currentOrder ?? SettingsFormLayout.defaultSourceOrder,
-            refreshPreset: refreshPreset)
+            refreshPreset: refreshPreset,
+            notificationsDeplete: c.notificationsDeplete.state == .on,
+            notificationsDepleteLeadMinutes: leadOptions[leadIndex],
+            notificationsResetRecovery: c.notificationsResetRecovery.state == .on,
+            notificationsAuthExpired: c.notificationsAuthExpired.state == .on)
         do {
             let root = try ConfigStore.load(from: configPath)
             form.write(into: root)
@@ -947,6 +955,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case .commandcodeHelp: return wrappingLabel(SettingsFormLayout.commandcodeHelp, size: 12, color: .secondaryLabelColor)
         case .credentialHelp: return wrappingLabel(SettingsFormLayout.credentialHelp, size: 12, color: .secondaryLabelColor)
         case .notifications: return c.notifications
+        case .notificationsDeplete:
+            let row = makeStack(.horizontal, spacing: 6, alignment: .centerY,
+                                views: [c.notificationsDeplete, c.depleteLeadLabel, c.depleteLeadPopup])
+            row.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationChildrenIndent), bottom: 0, right: 0)
+            return row
+        case .notificationsResetRecovery:
+            let help = makeStack(.vertical, spacing: 2, alignment: .leading, views: [c.resetRecoveryHelp])
+            help.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationSubHelpIndent), bottom: 0, right: 0)
+            let row = makeStack(.vertical, spacing: 4, alignment: .leading, views: [c.notificationsResetRecovery, help])
+            row.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationChildrenIndent), bottom: 0, right: 0)
+            return row
+        case .notificationsAuthExpired:
+            let row = makeStack(.horizontal, spacing: 6, alignment: .centerY, views: [c.notificationsAuthExpired])
+            row.edgeInsets = NSEdgeInsets(
+                top: 0, left: CGFloat(SettingsFormLayout.notificationChildrenIndent), bottom: 0, right: 0)
+            return row
         case .notificationHelp: return wrappingLabel(SettingsFormLayout.notificationHelp, size: 12, color: .secondaryLabelColor)
         case .warn: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.warn)
         case .danger: return labeledRow(SettingsFormLayout.fieldLabel(for: row), c.danger)
@@ -1116,8 +1143,10 @@ private final class GuideCardView: NSStackView {
 private final class SettingsControls {
     let sourceButtons: [SettingsFormLayout.SourceID: (menu: NSButton, detail: NSButton)]
     let service, claudeService, commandcodeService, lowBalance, barWidth, warn, danger, cacheFetch, updateStatus, status: NSTextField
-    let showBars, autoUpdate, notifications, checkButton, applyButton, saveCloseButton, quitButton: NSButton
+    let showBars, autoUpdate, notifications, notificationsDeplete, notificationsResetRecovery, notificationsAuthExpired, checkButton, applyButton, saveCloseButton, quitButton: NSButton
     let refreshPresetPopup: NSPopUpButton
+    let depleteLeadPopup: NSPopUpButton
+    let depleteLeadLabel, resetRecoveryHelp: NSTextField
 
     init(form: ConfigStore.Form, target: AnyObject, applyAction: Selector, saveCloseAction: Selector, quitAction: Selector, checkAction: Selector) {
         var btns: [SettingsFormLayout.SourceID: (NSButton, NSButton)] = [:]
@@ -1149,7 +1178,27 @@ private final class SettingsControls {
         }
         self.refreshPresetPopup = refreshPresetPopup
         autoUpdate = checkbox("允许立即安装新版本", on: form.autoUpdate)
-        notifications = checkbox("超过阈值时发出系统通知", on: form.notificationsEnabled)
+        notifications = checkbox(SettingsFormLayout.notificationsEnabledTitle, on: form.notificationsEnabled)
+        notificationsDeplete = checkbox(SettingsFormLayout.notificationsDepleteTitle, on: form.notificationsDeplete)
+        notificationsResetRecovery = checkbox(SettingsFormLayout.notificationsResetRecoveryTitle, on: form.notificationsResetRecovery)
+        notificationsAuthExpired = checkbox(SettingsFormLayout.notificationsAuthExpiredTitle, on: form.notificationsAuthExpired)
+        depleteLeadPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        depleteLeadPopup.controlSize = .small
+        depleteLeadPopup.font = .systemFont(ofSize: 12)
+        depleteLeadPopup.addItems(withTitles: SettingsFormLayout.notificationsDepleteLeadTitles)
+        depleteLeadPopup.setAccessibilityLabel("即将耗尽提前提醒时间")
+        let leadIndex = ConfigStore.depleteLeadMinutesOptions.firstIndex(of: form.notificationsDepleteLeadMinutes) ?? 1
+        depleteLeadPopup.selectItem(at: leadIndex)
+        depleteLeadLabel = NSTextField(labelWithString: SettingsFormLayout.notificationsDepleteLeadPrefix)
+        depleteLeadLabel.font = .systemFont(ofSize: 12)
+        depleteLeadLabel.textColor = .secondaryLabelColor
+        resetRecoveryHelp = NSTextField(labelWithString: SettingsFormLayout.notificationsResetRecoveryHelp)
+        resetRecoveryHelp.font = .systemFont(ofSize: 12)
+        resetRecoveryHelp.textColor = .secondaryLabelColor
+        notifications.target = target
+        notifications.action = #selector(SettingsWindowController.notificationControlsChanged(_:))
+        notificationsDeplete.target = target
+        notificationsDeplete.action = #selector(SettingsWindowController.notificationControlsChanged(_:))
         checkButton = NSButton(title: "检查更新", target: target, action: checkAction); checkButton.bezelStyle = .rounded
         updateStatus = wrappingLabel("检查更新后会显示结果。", size: 12, color: .secondaryLabelColor)
         applyButton = NSButton(title: SettingsFormLayout.applyTitle, target: target, action: applyAction); applyButton.bezelStyle = .rounded
@@ -1164,6 +1213,17 @@ private final class SettingsControls {
 
     func menuButton(_ s: SettingsFormLayout.SourceID) -> NSButton { sourceButtons[s]!.menu }
     func detailButton(_ s: SettingsFormLayout.SourceID) -> NSButton { sourceButtons[s]!.detail }
+
+    func syncNotificationControls() {
+        let masterOn = notifications.state == .on
+        let depleteOn = masterOn && notificationsDeplete.state == .on
+        notificationsDeplete.isEnabled = masterOn
+        notificationsResetRecovery.isEnabled = masterOn
+        notificationsAuthExpired.isEnabled = masterOn
+        depleteLeadPopup.isEnabled = depleteOn
+        depleteLeadLabel.textColor = depleteOn ? .secondaryLabelColor : .disabledControlTextColor
+        resetRecoveryHelp.textColor = masterOn ? .secondaryLabelColor : .disabledControlTextColor
+    }
 }
 
 private func makeStack(_ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat, alignment: NSLayoutConstraint.Attribute = .leading, views: [NSView] = []) -> NSStackView {

@@ -70,8 +70,42 @@ extension ConfigStore {
             || defaults.commandcodeMenu || defaults.commandcodeDetail
             || defaults.commandcodeKeychainService != "commandcode-api-key"
             || defaults.autoUpdate || !defaults.notificationsEnabled
+            || !defaults.notificationsDeplete || defaults.notificationsDepleteLeadMinutes != 30
+            || !defaults.notificationsResetRecovery || !defaults.notificationsAuthExpired
             || defaults.refreshPreset != .auto {
             throw SettingsConfigTestFailure(description: "缺省配置不正确")
+        }
+
+        if ConfigStore.normalizeDepleteLeadMinutes(NSNumber(value: 15)) != 15
+            || ConfigStore.normalizeDepleteLeadMinutes(NSNumber(value: 60)) != 60
+            || ConfigStore.normalizeDepleteLeadMinutes(NSNumber(value: 45)) != 30
+            || ConfigStore.normalizeDepleteLeadMinutes(NSNumber(value: true)) != 30
+            || ConfigStore.normalizeDepleteLeadMinutes(nil) != 30 {
+            throw SettingsConfigTestFailure(description: "即将耗尽提前分钟归一化不正确")
+        }
+        let notifConfigURL = root.appendingPathComponent("notifications.json")
+        try #"{"notifications":{"enabled":true,"deplete":false,"depleteLeadMinutes":45,"resetRecovery":false,"authExpired":false,"extra":"keep"}}"#.write(
+            to: notifConfigURL, atomically: true, encoding: .utf8)
+        let notifLoaded = try load(from: notifConfigURL.path)
+        var notifForm = Form.read(from: notifLoaded)
+        if notifForm.notificationsEnabled != true || notifForm.notificationsDeplete != false
+            || notifForm.notificationsDepleteLeadMinutes != 30
+            || notifForm.notificationsResetRecovery != false
+            || notifForm.notificationsAuthExpired != false {
+            throw SettingsConfigTestFailure(description: "通知配置读取不正确或非法提前分钟未归一")
+        }
+        notifForm.notificationsDepleteLeadMinutes = 60
+        notifForm.notificationsAuthExpired = true
+        notifForm.write(into: notifLoaded)
+        try save(notifLoaded, to: notifConfigURL.path)
+        let notifSaved = try load(from: notifConfigURL.path)
+        let notifSection = notifSaved["notifications"] as? NSDictionary
+        if (notifSection?["deplete"] as? NSNumber)?.boolValue != false
+            || (notifSection?["depleteLeadMinutes"] as? NSNumber)?.intValue != 60
+            || (notifSection?["resetRecovery"] as? NSNumber)?.boolValue != false
+            || (notifSection?["authExpired"] as? NSNumber)?.boolValue != true
+            || notifSection?["extra"] as? String != "keep" {
+            throw SettingsConfigTestFailure(description: "通知配置写回或未知字段保留不正确")
         }
 
         // refreshPreset 三档解析、顶层优先与 display 兼容读取
@@ -369,6 +403,10 @@ extension ConfigStore {
         assert cfg["future"]["on"] is True
         assert cfg["update"]["auto"] is True
         assert cfg["notifications"]["enabled"] is False
+        assert cfg["notifications"]["deplete"] is True
+        assert cfg["notifications"]["depleteLeadMinutes"] == 30
+        assert cfg["notifications"]["resetRecovery"] is True
+        assert cfg["notifications"]["authExpired"] is True
         """
         let process = Process()
         let pyBin = ProcessInfo.processInfo.environment["WANE_PYTHON"] ?? "/usr/bin/python3"

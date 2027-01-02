@@ -137,6 +137,12 @@ def run_all():
     # --- P8: CLI contract (direct sys.executable, fast) ---
     _check_cli_contract()
 
+    # --- P9: v0.5.3 notification lifecycle ---
+    _check_notification_settings()
+    _check_deplete_and_companion()
+    _check_recovery_windows()
+    _check_auth_expired_alerts()
+
     sys.stdout.write("notify self-test ok (exhaustive=%d states)\n" % states_checked)
     return 0
 
@@ -236,6 +242,222 @@ def _check_cli_contract():
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
     assert out["ok"] is True and len(out["deliver"]) == 1
+
+
+def _check_notification_settings():
+    defaults = report.normalize_config({})["notifications"]
+    assert defaults == {
+        "enabled": True, "deplete": True, "depleteLeadMinutes": 30,
+        "resetRecovery": True, "authExpired": True,
+    }, defaults
+    raw = {"notifications": {
+        "enabled": False, "deplete": True, "depleteLeadMinutes": 60,
+        "resetRecovery": False, "authExpired": True,
+    }}
+    settings = report.normalize_config(raw)["notifications"]
+    assert settings["enabled"] is False and settings["depleteLeadMinutes"] == 60
+    assert settings["resetRecovery"] is False and settings["authExpired"] is True
+    for bad in (None, "bad", True, False, 0, 10, 45, 99, 15.5, float("nan")):
+        normalized = report.normalize_config({"notifications": {"depleteLeadMinutes": bad}})
+        assert normalized["notifications"]["depleteLeadMinutes"] == 30, (bad, normalized)
+    for good in (15, 30, 60, 15.0, 60.0):
+        normalized = report.normalize_config({"notifications": {"depleteLeadMinutes": good}})
+        assert normalized["notifications"]["depleteLeadMinutes"] == int(good)
+    for key in ("enabled", "deplete", "resetRecovery", "authExpired"):
+        normalized = report.normalize_config({"notifications": {key: "no"}})
+        assert normalized["notifications"][key] is True
+    cfg = {"notifications": {"depleteLeadMinutes": 45}}
+    assert notify.notification_settings(cfg)["depleteLeadMinutes"] == 30
+    assert notify.notification_settings(cfg)["enabled"] is True
+
+
+def _check_deplete_and_companion():
+    now = 4_000_000_000.0
+    cfg = report.normalize_config({"thresholds": {"warn": 50, "danger": 80}})
+    future = now + 3600
+    data = {"primaryPct": 60.0, "primaryResetsAt": future, "secondaryPct": 10.0, "secondaryResetsAt": future}
+    trends = {"codex": {"primary": {
+        "kind": "percent", "status": "deplete", "secondsToExhaust": 1200.0,
+        "remainingSeconds": 5.0, "latest": 60.0,
+    }}}
+    alerts = notify.collect_alerts(cfg, None, None, data, report.level, trends=trends)
+    keys = {a["key"]: a for a in alerts}
+    assert set(keys) == {"codex.primary", "codex.primary.deplete"}, keys
+    deplete = keys["codex.primary.deplete"]
+    assert deplete["level"] == "deplete" and deplete["threshold"] == 30.0
+    assert deplete["cycle"] == str(int(future))
+    assert deplete["id"] == "codex.primary.deplete|deplete|30|%d" % int(future)
+
+    # remainingSeconds is irrelevant; only secondsToExhaust gates the lead window.
+    far_trends = {"codex": {"primary": {
+        "kind": "percent", "status": "deplete", "secondsToExhaust": 3000.0,
+        "remainingSeconds": 600.0, "latest": 60.0,
+    }}}
+    assert not any(a["key"] == "codex.primary.deplete"
+                   for a in notify.collect_alerts(cfg, None, None, data, report.level, trends=far_trends))
+    # Lead minutes from config; invalid values normalize to 30.
+    tight = report.normalize_config({"notifications": {"depleteLeadMinutes": 15}})
+    assert not any(a["key"] == "codex.primary.deplete"
+                   for a in notify.collect_alerts(tight, None, None, data, report.level, trends=trends))
+    wider = report.normalize_config({"notifications": {"depleteLeadMinutes": 60}})
+    assert any(a["key"] == "codex.primary.deplete"
+               for a in notify.collect_alerts(wider, None, None, data, report.level, trends=trends))
+    # Switch off / degraded data / already full never fire.
+    off = report.normalize_config({"notifications": {"deplete": False}})
+    assert not any(a["key"].endswith(".deplete")
+                   for a in notify.collect_alerts(off, None, None, data, report.level, trends=trends))
+    assert not any(a["key"].endswith(".deplete") for a in notify.collect_alerts(
+        cfg, None, None, {"error": "HTTP 429"}, report.level, trends=trends))
+    full_trends = {"codex": {"primary": {
+        "kind": "percent", "status": "deplete", "secondsToExhaust": 600.0, "latest": 100.0,
+    }}}
+    assert not any(a["key"].endswith(".deplete") for a in notify.collect_alerts(
+        cfg, None, None, data, report.level, trends=full_trends))
+
+    # Same round deplete + static 50/80 line: deliver only deplete, record companion, rollback on failure.
+    static_alert = keys["codex.primary"]
+    deplete_alert = keys["codex.primary.deplete"]
+    alerts = [static_alert, deplete_alert]
+    deliver, proposed = notify.plan_notifications(alerts, {"sent": {}}, True, 1000.0, 1800.0)
+    assert [a["key"] for a in deliver] == ["codex.primary.deplete"], deliver
+    assert deliver[0].get("companionKeys") == ["codex.primary"]
+    assert proposed["sent"]["codex.primary.deplete"]["fingerprint"] == deplete_alert["id"]
+    assert proposed["sent"]["codex.primary"]["fingerprint"] == static_alert["id"]
+    again, nxt = notify.plan_notifications(alerts, proposed, True, 1060.0, 1800.0)
+    assert again == [] and nxt["sent"] == proposed["sent"]
+    rolled = notify.commit_deliveries(
+        {"sent": {}}, proposed, [a["key"] for a in deliver], [], items=deliver)
+    assert rolled["sent"] == {}, rolled
+    kept = notify.commit_deliveries(
+        {"sent": {}}, proposed, [a["key"] for a in deliver], ["codex.primary.deplete"], items=deliver)
+    assert set(kept["sent"]) == {"codex.primary", "codex.primary.deplete"}
+    # Different cycle does not pair as same round.
+    other_cycle = dict(static_alert, cycle=str(int(future + 1000)))
+    deliver_x, proposed_x = notify.plan_notifications(
+        [other_cycle, deplete_alert], {"sent": {}}, True, 1000.0, 1800.0)
+    assert {a["key"] for a in deliver_x} == {"codex.primary", "codex.primary.deplete"}
+    assert all("companionKeys" not in a for a in deliver_x)
+
+
+def _check_recovery_windows():
+    base = {"key": "codex.primary", "source": "ChatGPT", "metric": "5小时额度",
+            "pct": 100.0, "exceeded": False, "cycle": "10000"}
+    deliver, ledger = notify.plan_notifications(
+        [], {"sent": {}}, True, 1000.0, 1800.0, windows=[base])
+    assert deliver == []
+    assert ledger["exhausted"]["codex.primary"] == {"cycle": "10000", "at": 1000.0}
+
+    # Same cycle drop (<100) is not a reset recovery.
+    same = dict(base, pct=60.0)
+    deliver, ledger2 = notify.plan_notifications(
+        [], ledger, True, 2000.0, 1800.0, windows=[same])
+    assert deliver == [] and "codex.primary" in ledger2["exhausted"]
+
+    # Strictly >300s new cycle triggers one recovery and removes exhausted on delivery.
+    new_cycle = dict(base, pct=20.0, cycle="10301")
+    deliver, ledger3 = notify.plan_notifications(
+        [], ledger2, True, 3000.0, 1800.0, windows=[new_cycle])
+    assert [a["key"] for a in deliver] == ["codex.primary.recovered"], deliver
+    recovered = deliver[0]
+    assert recovered["level"] == "recovered" and recovered["threshold"] == 0.0
+    assert recovered["id"] == "codex.primary.recovered|recovered|0|10301"
+    assert "codex.primary" not in ledger3["exhausted"]
+    assert "codex.primary.recovered" in ledger3["sent"]
+    # Failed delivery restores exhausted and drops the sent entry.
+    rolled = notify.commit_deliveries(
+        ledger2, ledger3, [recovered["key"]], [], items=deliver)
+    assert "codex.primary" in rolled["exhausted"]
+    assert "codex.primary.recovered" not in rolled["sent"]
+
+    # Exactly 300s delta is not enough.
+    exactly = dict(base, pct=20.0, cycle="10300")
+    deliver_eq, ledger_eq = notify.plan_notifications(
+        [], ledger, True, 3000.0, 1800.0, windows=[exactly])
+    assert deliver_eq == [] and "codex.primary" in ledger_eq["exhausted"]
+
+    # exceeded=true records exhausted even below 100%.
+    over = dict(base, pct=80.0, exceeded=True)
+    _, ledger_over = notify.plan_notifications(
+        [], {"sent": {}}, True, 1000.0, 1800.0, windows=[over])
+    assert ledger_over["exhausted"]["codex.primary"]["cycle"] == "10000"
+
+    # Idle window without resetsAt recovers once now passes the old cycle.
+    idle = dict(base, pct=0.0, cycle="")
+    deliver_idle, ledger_idle = notify.plan_notifications(
+        [], ledger, True, 10000.0, 1800.0, windows=[idle])
+    assert [a["key"] for a in deliver_idle] == ["codex.primary.recovered"]
+    assert "codex.primary" not in ledger_idle["exhausted"]
+    deliver_early, _ = notify.plan_notifications(
+        [], ledger, True, 9999.0, 1800.0, windows=[idle])
+    assert deliver_early == []
+
+    # >24h silent prune and clock rollback prune never fire a recovery.
+    deliver_old, ledger_old = notify.plan_notifications(
+        [], ledger, True, 1000.0 + 86401.0, 1800.0, windows=[new_cycle])
+    assert deliver_old == [] and ledger_old["exhausted"] == {}
+    deliver_back, ledger_back = notify.plan_notifications(
+        [], ledger, True, 500.0, 1800.0, windows=[new_cycle])
+    assert deliver_back == [] and ledger_back["exhausted"] == {}
+
+    # Reset-recovery switch off or master disabled clears exhausted silently.
+    for args in ((True, False), (False, True)):
+        enabled, reset_recovery = args
+        deliver_off, ledger_off = notify.plan_notifications(
+            [], ledger, enabled, 3000.0, 1800.0, windows=[new_cycle], reset_recovery=reset_recovery)
+        assert deliver_off == [] and ledger_off["exhausted"] == {}, args
+
+    # permission field survives round-trip.
+    with_perm = {"sent": {}, "exhausted": {}, "permission": {"deferred": True, "deniedExplained": False}}
+    _, out_perm = notify.plan_notifications([], with_perm, True, 1000.0, 1800.0, windows=[base])
+    assert out_perm["permission"] == with_perm["permission"]
+
+
+def _check_auth_expired_alerts():
+    cfg = report.normalize_config({
+        "codex": {"enabled": True},
+        "claude": {"enabled": False},
+        "cursor": {"enabled": True},
+        "deepseek": {"enabled": True},
+        "agy": {"enabled": True},
+        "commandcode": {"enabled": True},
+    })
+    codex_guard = {"codex": {"paused": "登录已过期", "hadSuccess": True, "pausedAt": 1234.0}}
+    alerts = notify.collect_auth_alerts(cfg, codex_guard, {}, None)
+    assert [a["key"] for a in alerts] == ["codex.auth"]
+    assert alerts[0]["threshold"] == 0.0 and alerts[0]["cycle"] == "1234"
+    assert notify.collect_auth_alerts(cfg, {"codex": {"paused": "登录已过期", "pausedAt": 1.0}}, {}, None) == []
+
+    agy_guard = {"agy": {"paused": "未登录", "pausedAt": 2000.0}}
+    alerts = notify.collect_auth_alerts(cfg, agy_guard, {}, 900.0)
+    assert [a["key"] for a in alerts] == ["agy.auth"] and alerts[0]["cycle"] == "2000"
+    assert notify.collect_auth_alerts(cfg, agy_guard, {}, None) == []
+
+    cursor_guard = {"cursor": {"circuit": {
+        "status": 401, "credId": "abcdef1234567890", "error": "HTTP 401", "ts": 1.0}}}
+    configured = {"cursor": {"status": "configured", "service": "cursor-access-token"}}
+    alerts = notify.collect_auth_alerts(cfg, cursor_guard, configured, None)
+    assert [a["key"] for a in alerts] == ["cursor.auth"]
+    assert alerts[0]["threshold"] == 401.0 and alerts[0]["cycle"] == "abcdef123456"
+    missing = {"cursor": {"status": "missing", "service": "cursor-access-token"}}
+    assert notify.collect_auth_alerts(cfg, cursor_guard, missing, None) == []
+    forbidden = {"cursor": {"circuit": {
+        "status": 403, "credId": "cid-403", "error": "HTTP 403", "ts": 1.0}}}
+    alerts = notify.collect_auth_alerts(cfg, forbidden, configured, None)
+    assert alerts[0]["threshold"] == 403.0 and alerts[0]["cycle"] == "cid-403"
+    for status in (429, 500, None):
+        bad = {"cursor": {"circuit": {"status": status, "credId": "cid", "error": "x"}}}
+        assert notify.collect_auth_alerts(cfg, bad, configured, None) == []
+
+    off = report.normalize_config({"notifications": {"authExpired": False},
+                                   "codex": {"enabled": True}})
+    assert notify.collect_auth_alerts(off, codex_guard, {}, None) == []
+
+    # collect_alerts wires auth alerts through the same call.
+    codex_data = {"primaryPct": 10.0, "primaryResetsAt": 4_000_000_000}
+    wired = notify.collect_alerts(
+        cfg, None, None, codex_data, report.level, guardrails=codex_guard,
+        credentials={}, agy_last_success_at=None)
+    assert any(a["key"] == "codex.auth" for a in wired), wired
 
 
 if __name__ == "__main__":

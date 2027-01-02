@@ -103,6 +103,7 @@ def run_all():
     _check_menu_agy_and_worker()
     _check_reset_schedule_and_expired_hints()
     _check_commit2_recovery_rows()
+    _check_commit3_notifications_payload()
     import test_codex
     test_codex.run()
     import test_refresh_phase1
@@ -627,7 +628,7 @@ def _check_menu_agy_and_worker():
     assert proc.returncode == 0, proc.stderr
     lines = [json.loads(line) for line in proc.stdout.strip().splitlines()]
     assert lines[0] == {"ok": True}
-    assert lines[1] == {"ok": True, "deliver": [], "ledger": {"sent": {}}}
+    assert lines[1] == {"ok": True, "deliver": [], "ledger": {"sent": {}, "exhausted": {}}}
 
     # WorkerContext Keychain cache thread safety & pre-pool fingerprint snapshot
     _check_worker_keychain_concurrency()
@@ -880,6 +881,184 @@ def _check_five_hour_window_unified():
     )
     cc_m_sec = section_lines(p_cc_m, "Command Code")
     assert "\t月度额度\t44.4%" in cc_m_sec and not any("--" in l for l in cc_m_sec), cc_m_sec
+
+
+def _check_commit3_notifications_payload():
+    now = time.time()
+    future = int(now + 3600)
+    today_ts = datetime.now().replace(hour=0, minute=5, second=0, microsecond=0).timestamp()
+    yesterday_ts = datetime.fromtimestamp(now).replace(hour=0, minute=5, second=0, microsecond=0).timestamp() - 3600
+
+    # build_trends must include menu-only sources (previously gated on detail).
+    with tempfile.TemporaryDirectory() as tmp:
+        reset = int(now + 7200)
+        report.append_history_samples(
+            "codex", {"primary": {"kind": "percent", "value": 60.0, "reset": reset}}, now - 600, history_dir=tmp)
+        report.append_history_samples(
+            "codex", {"primary": {"kind": "percent", "value": 70.0, "reset": reset}}, now, history_dir=tmp)
+        menu_only = report.normalize_config({
+            "codex": {"enabled": True, "menu": True, "detail": False},
+            "claude": {"enabled": False, "menu": False, "detail": False},
+            "agy": {"enabled": False, "menu": False, "detail": False},
+            "cursor": {"enabled": False, "menu": False, "detail": False},
+            "deepseek": {"enabled": False, "menu": False, "detail": False},
+            "commandcode": {"enabled": False, "menu": False, "detail": False},
+        })
+        data = {"source": "app-server-v1", "ts": now,
+                "primaryPct": 70.0, "primaryResetsAt": reset,
+                "secondaryPct": 10.0, "secondaryResetsAt": reset}
+        trends = report.build_trends(menu_only, {"codex": data}, now, history_dir=tmp)
+        assert "codex" in trends and trends["codex"]["primary"]["status"] == "deplete", trends
+
+    cfg = report.normalize_config({
+        "refreshPreset": "auto",
+        "codex": {"enabled": True, "menu": True, "detail": True},
+        "claude": {"enabled": True, "menu": True, "detail": True, "mode": "statusline"},
+        "agy": {"enabled": True, "menu": True, "detail": True},
+        "cursor": {"enabled": False, "menu": False, "detail": False},
+        "deepseek": {"enabled": True, "menu": True, "detail": True},
+        "commandcode": {"enabled": True, "menu": True, "detail": True},
+        "notifications": {"resetRecovery": False},
+    })
+    codex_data = {"source": "app-server-v1", "ts": today_ts,
+                  "primaryPct": 70.0, "primaryResetsAt": future,
+                  "secondaryPct": 100.0, "secondaryResetsAt": future}
+    claude_data = {"source": "statusline-v1", "ts": today_ts + 120,
+                   "session": {"pct": 30.0, "resetsAt": future},
+                   "week": {"pct": 100.0, "resetsAt": future},
+                   "models": [{"key": "claude.model.opus", "label": "Opus", "pct": 100.0, "resetsAt": future}],
+                   "extra": None, "error": None}
+    agy_data = {"ts": today_ts + 60, "buckets": [
+        {"id": "gemini-5h", "label": "Gemini 5h", "usedPct": 100.0, "resetsAt": future},
+    ]}
+    cc_data = {"ts": today_ts + 90,
+               "fiveHour": {"pct": 55.0, "used": 55, "cap": 100, "resetsAt": future, "exceeded": False},
+               "weekly": {"pct": 100.0, "used": 100, "cap": 100, "resetsAt": future, "exceeded": True},
+               "monthly": {"kind": "percent", "pct": 80.0, "resetsAt": future, "exceeded": False},
+               "error": None}
+    ds_data = {"ts": today_ts + 180, "total": "10", "currency": "CNY", "available": True, "granted": "0", "toppedUp": "10"}
+    payload = report.build_payload(
+        cfg, None, None, False, ds_data, None, False,
+        codex_data, None, False,
+        claude=claude_data, agy=agy_data, commandcode=cc_data,
+        guardrails={"cursor": {"manualTs": now - 4}},
+        state={"manualTs": now - 2},
+    )
+    assert payload["notifyResetRecovery"] is False
+    assert payload["hasActiveSources"] is True
+    assert payload["refreshPreset"] == "auto"
+    # Footer active timestamp ignores the newer Claude snapshot and uses active sources only.
+    active = max(codex_data["ts"], agy_data["ts"], cc_data["ts"], ds_data["ts"])
+    assert abs(payload["activeUpdatedAt"] - active) < 1e-6, payload["activeUpdatedAt"]
+    assert abs(payload["claudeUpdatedAt"] - claude_data["ts"]) < 1e-6
+    assert abs(payload["manualCooldownUntil"] - (now - 2 + report.MANUAL_THROTTLE_SECONDS)) < 0.1
+    windows = {w["key"]: w for w in payload["notifyWindows"]}
+    for expected in ("codex.primary", "codex.secondary", "claude.session", "claude.week",
+                     "claude.model.opus", "agy.gemini-5h", "commandcode.fiveHour", "commandcode.weekly"):
+        assert expected in windows, (expected, sorted(windows))
+    assert "deepseek.balance" not in windows
+    assert "commandcode.monthly" not in windows
+    assert windows["codex.primary"]["pct"] == 70.0 and windows["codex.primary"]["cycle"] == str(future)
+    assert windows["codex.secondary"]["pct"] == 100.0
+    assert windows["agy.gemini-5h"]["pct"] == 100.0 and windows["agy.gemini-5h"]["source"] == "Antigravity"
+    assert windows["commandcode.weekly"]["exceeded"] is True
+
+    footer_entry = next(m for m in payload["menu"] if m.get("footerRole") == "refresh")
+    footer_text = "".join(seg.get("text", "") for seg in footer_entry["segments"])
+    assert footer_text == "上次更新 %s · 手动刷新" % datetime.fromtimestamp(active).strftime("%H:%M"), footer_text
+    assert payload["footer"]["footerRole"] == "refresh"
+    assert footer_entry.get("refresh") is True
+
+    # Manual preset: same-day keeps 上次更新, cross-day omits it.
+    manual_cfg = report.normalize_config({
+        "refreshPreset": "manual",
+        "codex": {"enabled": True, "menu": True, "detail": True},
+        "claude": {"enabled": False, "menu": False, "detail": False, "mode": "statusline"},
+        "agy": {"enabled": False, "menu": False, "detail": False},
+        "cursor": {"enabled": False, "menu": False, "detail": False},
+        "deepseek": {"enabled": False, "menu": False, "detail": False},
+        "commandcode": {"enabled": False, "menu": False, "detail": False},
+    })
+    same_payload = report.build_payload(
+        manual_cfg, None, None, False, None, None, False,
+        dict(codex_data, ts=today_ts), None, False)
+    same_entry = next(m for m in same_payload["menu"] if m.get("footerRole") == "refresh")
+    same_text = "".join(seg.get("text", "") for seg in same_entry["segments"])
+    assert same_text == "仅手动 · 上次更新 %s · 手动刷新" % datetime.fromtimestamp(today_ts).strftime("%H:%M"), same_text
+    cross_payload = report.build_payload(
+        manual_cfg, None, None, False, None, None, False,
+        dict(codex_data, ts=yesterday_ts), None, False)
+    cross_entry = next(m for m in cross_payload["menu"] if m.get("footerRole") == "refresh")
+    cross_text = "".join(seg.get("text", "") for seg in cross_entry["segments"])
+    assert cross_text == "仅手动 · %s · 手动刷新" % datetime.fromtimestamp(yesterday_ts).strftime("%m/%d %H:%M"), cross_text
+    assert "上次更新" not in cross_text
+
+    # Claude-only mode uses claudeUpdatedAt and 重新读取.
+    claude_only = report.normalize_config({
+        "codex": {"enabled": False, "menu": False, "detail": False},
+        "claude": {"enabled": True, "menu": True, "detail": True, "mode": "statusline"},
+        "agy": {"enabled": False, "menu": False, "detail": False},
+        "cursor": {"enabled": False, "menu": False, "detail": False},
+        "deepseek": {"enabled": False, "menu": False, "detail": False},
+        "commandcode": {"enabled": False, "menu": False, "detail": False},
+    })
+    claude_payload = report.build_payload(
+        claude_only, None, None, False, None, None, False,
+        None, None, False, claude=claude_data)
+    assert claude_payload["hasActiveSources"] is False
+    assert claude_payload["activeUpdatedAt"] is None
+    assert abs(claude_payload["claudeUpdatedAt"] - claude_data["ts"]) < 1e-6
+    claude_entry = next(m for m in claude_payload["menu"] if m.get("footerRole") == "refresh")
+    claude_text = "".join(seg.get("text", "") for seg in claude_entry["segments"])
+    assert claude_text == "Claude 同步于 %s · 重新读取" % datetime.fromtimestamp(claude_data["ts"]).strftime("%H:%M"), claude_text
+
+    # Auth expiry alert integration + no false positive for unconfigured credential.
+    auth_cfg = report.normalize_config({
+        "codex": {"enabled": False},
+        "claude": {"enabled": False, "mode": "statusline"},
+        "agy": {"enabled": False},
+        "cursor": {"enabled": True, "menu": True, "detail": True},
+        "deepseek": {"enabled": False},
+        "commandcode": {"enabled": False},
+    })
+    guard = {"cursor": {"circuit": {"status": 401, "credId": "cred-1234567890", "error": "HTTP 401", "ts": now}}}
+    configured = {"cursor": {"status": "configured", "service": "cursor-access-token"}}
+    missing = {"cursor": {"status": "missing", "service": "cursor-access-token"}}
+    auth_payload = report.build_payload(
+        auth_cfg, None, None, False, None, None, False, None, None, False,
+        guardrails=guard, credentials=configured)
+    assert any(a["key"] == "cursor.auth" for a in auth_payload["alerts"]), auth_payload["alerts"]
+    missing_payload = report.build_payload(
+        auth_cfg, None, None, False, None, None, False, None, None, False,
+        guardrails=guard, credentials=missing)
+    assert not any(a["key"] == "cursor.auth" for a in missing_payload["alerts"])
+    codex_auth_cfg = report.normalize_config({
+        "codex": {"enabled": True, "menu": True, "detail": True},
+        "cursor": {"enabled": False}, "claude": {"enabled": False},
+        "agy": {"enabled": False}, "deepseek": {"enabled": False}, "commandcode": {"enabled": False},
+    })
+    codex_auth_payload = report.build_payload(
+        codex_auth_cfg, None, None, False, None, None, False, None, None, False,
+        guardrails={"codex": {"paused": "登录已过期", "hadSuccess": True, "pausedAt": now - 30}})
+    assert any(a["key"] == "codex.auth" for a in codex_auth_payload["alerts"])
+    no_success_payload = report.build_payload(
+        codex_auth_cfg, None, None, False, None, None, False, None, None, False,
+        guardrails={"codex": {"paused": "登录已过期", "pausedAt": now - 30}})
+    assert not any(a["key"] == "codex.auth" for a in no_success_payload["alerts"])
+    agy_auth_cfg = report.normalize_config({
+        "codex": {"enabled": False}, "cursor": {"enabled": False},
+        "claude": {"enabled": False}, "agy": {"enabled": True, "menu": True, "detail": True},
+        "deepseek": {"enabled": False}, "commandcode": {"enabled": False},
+    })
+    agy_payload = report.build_payload(
+        agy_auth_cfg, None, None, False, None, None, False, None, None, False,
+        guardrails={"agy": {"paused": "未登录", "pausedAt": now - 20}},
+        state={"agyLastSuccessAt": now - 500})
+    assert any(a["key"] == "agy.auth" for a in agy_payload["alerts"])
+    agy_no_success = report.build_payload(
+        agy_auth_cfg, None, None, False, None, None, False, None, None, False,
+        guardrails={"agy": {"paused": "未登录", "pausedAt": now - 20}}, state={})
+    assert not any(a["key"] == "agy.auth" for a in agy_no_success["alerts"])
 
 
 if __name__ == "__main__":

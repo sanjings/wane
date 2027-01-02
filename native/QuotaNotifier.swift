@@ -14,6 +14,16 @@ struct QuotaAlert: Codable, Equatable {
     let cycle: String
     let title: String
     let body: String
+    let companionKeys: [String]?
+}
+
+struct NotifyWindow: Codable, Equatable {
+    let key: String
+    let source: String
+    let metric: String
+    let pct: Double
+    let exceeded: Bool
+    let cycle: String
 }
 
 enum QuotaNotifier {
@@ -34,10 +44,14 @@ enum QuotaNotifier {
         alerts: [QuotaAlert],
         enabled: Bool,
         scriptPath: String,
+        windows: [NotifyWindow] = [],
+        resetRecovery: Bool = true,
         planner: ((Data) -> Data?)? = nil
     ) {
         queue.async {
-            deliverOnQueue(alerts: alerts, enabled: enabled, scriptPath: scriptPath, planner: planner)
+            deliverOnQueue(
+                alerts: alerts, enabled: enabled, scriptPath: scriptPath,
+                windows: windows, resetRecovery: resetRecovery, planner: planner)
         }
     }
 
@@ -45,6 +59,8 @@ enum QuotaNotifier {
         alerts: [QuotaAlert],
         enabled: Bool,
         scriptPath: String,
+        windows: [NotifyWindow],
+        resetRecovery: Bool,
         planner: ((Data) -> Data?)?
     ) {
         guard let url = ledgerURL(scriptPath: scriptPath) else { return }
@@ -54,28 +70,46 @@ enum QuotaNotifier {
             allowPrompt = false
             disk.permission.deferred = false
         }
-        if (alerts.isEmpty || !enabled) && disk.sent.isEmpty {
+        let effectiveWindows = (enabled && resetRecovery) ? windows : []
+        if (alerts.isEmpty || !enabled) && disk.sent.isEmpty && disk.exhausted.isEmpty && effectiveWindows.isEmpty {
             if disk != initial { save(disk, to: url) }
             return
         }
-        guard let plan = runPlan(scriptPath: scriptPath, alerts: alerts, sent: disk.sent, enabled: enabled, planner: planner) else {
+        guard let plan = runPlan(
+            scriptPath: scriptPath, alerts: alerts, sent: disk.sent, exhausted: disk.exhausted,
+            windows: effectiveWindows, resetRecovery: resetRecovery, enabled: enabled, planner: planner)
+        else {
             if disk != initial { save(disk, to: url) }
             return
         }
 
-        let deliverKeys = plan.deliver.map(\.key)
         var delivered = Set<String>()
         if !plan.deliver.isEmpty, authorize(&disk) {
             for alert in plan.deliver where post(alert) {
                 delivered.insert(alert.key)
             }
         }
-        var sent = plan.ledger.sent
-        for key in deliverKeys where !delivered.contains(key) {
-            if let old = disk.sent[key] { sent[key] = old } else { sent.removeValue(forKey: key) }
-        }
-        disk.sent = sent
+        disk = reconcile(disk: disk, plan: plan, delivered: delivered)
         if disk != initial { save(disk, to: url) }
+    }
+
+    static func reconcile(disk: LedgerDisk, plan: Plan, delivered: Set<String>) -> LedgerDisk {
+        var next = disk
+        var sent = plan.ledger.sent
+        var exhausted = plan.ledger.exhausted
+        for alert in plan.deliver where !delivered.contains(alert.key) {
+            if let old = disk.sent[alert.key] { sent[alert.key] = old } else { sent.removeValue(forKey: alert.key) }
+            for companion in alert.companionKeys ?? [] {
+                if let old = disk.sent[companion] { sent[companion] = old } else { sent.removeValue(forKey: companion) }
+            }
+            if alert.key.hasSuffix(".recovered") {
+                let base = String(alert.key.dropLast(".recovered".count))
+                if let old = disk.exhausted[base] { exhausted[base] = old } else { exhausted.removeValue(forKey: base) }
+            }
+        }
+        next.sent = sent
+        next.exhausted = exhausted
+        return next
     }
 
     private static func authorize(_ disk: inout LedgerDisk) -> Bool {
@@ -170,15 +204,20 @@ enum QuotaNotifier {
         scriptPath: String,
         alerts: [QuotaAlert],
         sent: [String: SentRecord],
+        exhausted: [String: ExhaustedRecord],
+        windows: [NotifyWindow],
+        resetRecovery: Bool,
         enabled: Bool,
         planner: ((Data) -> Data?)?
     ) -> Plan? {
         let req = PlanRequest(
             cmd: "plan-notifications",
             alerts: alerts,
-            ledger: .init(sent: sent),
+            ledger: .init(sent: sent, exhausted: exhausted),
             enabled: enabled,
-            now: Date().timeIntervalSince1970)
+            now: Date().timeIntervalSince1970,
+            windows: windows,
+            resetRecovery: resetRecovery)
         guard let data = try? JSONEncoder().encode(req) else { return nil }
         let reply: Data?
         if let planned = planner?(data) {
@@ -212,6 +251,21 @@ enum QuotaNotifier {
                 }
             }
         }
+        if let exhausted = obj["exhausted"] as? [String: Any] {
+            for (k, v) in exhausted {
+                guard let rec = v as? [String: Any] else { continue }
+                let cycle: String
+                if let text = rec["cycle"] as? String {
+                    cycle = text
+                } else if let number = rec["cycle"] as? NSNumber {
+                    cycle = number.stringValue
+                } else {
+                    cycle = ""
+                }
+                let at = (rec["at"] as? NSNumber)?.doubleValue ?? 0
+                disk.exhausted[k] = ExhaustedRecord(cycle: cycle, at: at)
+            }
+        }
         if let perm = obj["permission"] as? [String: Any] {
             disk.permission.deferred = (perm["deferred"] as? NSNumber)?.boolValue ?? false
             disk.permission.deniedExplained = (perm["deniedExplained"] as? NSNumber)?.boolValue ?? false
@@ -221,9 +275,11 @@ enum QuotaNotifier {
 
     private static func save(_ disk: LedgerDisk, to url: URL) {
         let sent = disk.sent.mapValues { ["fingerprint": $0.fingerprint, "at": $0.at] as [String: Any] }
+        let exhausted = disk.exhausted.mapValues { ["cycle": $0.cycle, "at": $0.at] as [String: Any] }
         let obj: [String: Any] = [
             "permission": ["deferred": disk.permission.deferred, "deniedExplained": disk.permission.deniedExplained],
             "sent": sent,
+            "exhausted": exhausted,
         ]
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -235,15 +291,30 @@ enum QuotaNotifier {
     }
 }
 
-private struct SentRecord: Codable, Equatable { var fingerprint: String; var at: Double }
-private struct PermissionState: Equatable { var deferred = false; var deniedExplained = false }
-private struct LedgerDisk: Equatable { var sent: [String: SentRecord] = [:]; var permission = PermissionState() }
-private struct PlanRequest: Encodable {
-    struct Box: Encodable { let sent: [String: SentRecord] }
-    let cmd: String; let alerts: [QuotaAlert]; let ledger: Box; let enabled: Bool; let now: Double
+struct SentRecord: Codable, Equatable { var fingerprint: String; var at: Double }
+struct ExhaustedRecord: Codable, Equatable { var cycle: String; var at: Double }
+struct PermissionState: Equatable { var deferred = false; var deniedExplained = false }
+struct LedgerDisk: Equatable {
+    var sent: [String: SentRecord] = [:]
+    var exhausted: [String: ExhaustedRecord] = [:]
+    var permission = PermissionState()
 }
-private struct Plan: Decodable {
-    struct Box: Decodable { let sent: [String: SentRecord] }
+struct PlanRequest: Encodable {
+    struct Box: Encodable { let sent: [String: SentRecord]; let exhausted: [String: ExhaustedRecord] }
+    let cmd: String; let alerts: [QuotaAlert]; let ledger: Box; let enabled: Bool; let now: Double
+    let windows: [NotifyWindow]; let resetRecovery: Bool
+}
+struct Plan: Decodable {
+    struct Box: Decodable {
+        let sent: [String: SentRecord]
+        let exhausted: [String: ExhaustedRecord]
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            sent = (try? c.decode([String: SentRecord].self, forKey: .sent)) ?? [:]
+            exhausted = (try? c.decode([String: ExhaustedRecord].self, forKey: .exhausted)) ?? [:]
+        }
+        enum CodingKeys: String, CodingKey { case sent, exhausted }
+    }
     let ok: Bool; let deliver: [QuotaAlert]; let ledger: Box
 }
 

@@ -94,8 +94,15 @@ DEFAULT_CONFIG = {
     "commandcode": {"enabled": False, "menu": False, "detail": False, "keychainService": COMMANDCODE_KEYCHAIN_SERVICE},
     "display": {"cacheSeconds": {}, "showBars": True, "barWidth": 8, "sourceOrder": list(SOURCE_ORDER_DEFAULT)},
     "thresholds": {"warn": 50.0, "danger": 80.0},
-    "notifications": {"enabled": True},
+    "notifications": {
+        "enabled": True,
+        "deplete": True,
+        "depleteLeadMinutes": 30,
+        "resetRecovery": True,
+        "authExpired": True,
+    },
 }
+VALID_DEPLETE_LEAD_MINUTES = (15, 30, 60)
 COLOR = {"ok": "#0969DA", "warn": "#FFA500", "danger": "#FF1111", "muted": "#888780", "title": "#444441"}
 LABEL_TAB = 15
 PERCENT_RIGHT = 168
@@ -354,6 +361,16 @@ def normalize_config(user_cfg):
     cfg["claude"] = cl
     cl["mode"] = CLAUDE_MODE_STATUSLINE
     cfg["refreshPreset"] = preset
+    notif = cfg["notifications"] if isinstance(cfg.get("notifications"), dict) else dict(DEFAULT_CONFIG["notifications"])
+    cfg["notifications"] = notif
+    for key in ("enabled", "deplete", "resetRecovery", "authExpired"):
+        if not isinstance(notif.get(key), bool):
+            notif[key] = DEFAULT_CONFIG["notifications"][key]
+    lead = _finite_number(notif.get("depleteLeadMinutes"))
+    if lead is None or lead != int(lead) or int(lead) not in VALID_DEPLETE_LEAD_MINUTES:
+        notif["depleteLeadMinutes"] = 30
+    else:
+        notif["depleteLeadMinutes"] = int(lead)
     return cfg
 
 
@@ -1678,6 +1695,8 @@ def resolve_codex(cfg, state, now, manual, recover, allowed, ctx):
         if _stopping or not allowed():
             return rollback_cancelled()
         error = str(exc)
+        if not (isinstance(guard.get("paused"), str) and guard.get("paused")):
+            guard["pausedAt"] = now
         guard["paused"] = error
         guard.pop("backoff", None)
         _clear_failure(state, "codex")
@@ -2403,8 +2422,8 @@ def build_trends(cfg, data_by_source, now, history_dir=None):
         if not isinstance(data, dict) or data.get("error"):
             continue
         try:
-            _, detail = source_places(cfg, source, default=(source not in ("agy", "commandcode")))
-            if not detail:
+            menu, detail = source_places(cfg, source, default=(source not in ("agy", "commandcode")))
+            if not (menu or detail):
                 continue
             metrics = collect_history_metrics(source, data, now)
             if not metrics:
@@ -2584,14 +2603,20 @@ def _read_paused(state, key):
     return paused if isinstance(paused, str) and paused else None
 
 
-def _set_paused(state, key, error):
-    _guardrails_entry(state, key, create=True)["paused"] = str(error)
+def _set_paused(state, key, error, now=None):
+    entry = _guardrails_entry(state, key, create=True)
+    was_paused = entry.get("paused") if isinstance(entry.get("paused"), str) and entry.get("paused") else None
+    entry["paused"] = str(error)
+    now_val = _finite_number(now)
+    if now_val is not None and (not was_paused or _finite_number(entry.get("pausedAt")) is None):
+        entry["pausedAt"] = now_val
 
 
 def _clear_paused(state, key):
     e = _guardrails_entry(state, key)
     if e is not None:
         e.pop("paused", None)
+        e.pop("pausedAt", None)
         _cleanup_guardrails(state, key)
 
 
@@ -2988,7 +3013,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
             if key == "agy":
                 _clear_backoff(state, key)
                 _clear_failure(state, key)
-                _set_paused(state, key, str(exc))
+                _set_paused(state, key, str(exc), now_val)
             elif current_cid:
                 _set_circuit(state, key, status, current_cid, str(exc), now_val)
             _clear_backoff(state, key)
@@ -2997,7 +3022,7 @@ def resolve_guarded(key, enabled, fetcher, cached, fresh, state, current_cid=Non
         if key == "agy":
             _clear_backoff(state, key)
             _clear_failure(state, key)
-            _set_paused(state, key, str(exc))
+            _set_paused(state, key, str(exc), now_val)
         else:
             _clear_failure(state, key)
         return None, str(exc), False, True
@@ -3221,12 +3246,143 @@ def _col_source_id(col):
     return {"ChatGPT": "codex", "Claude": "claude", "Antigravity": "agy", "Cursor": "cursor", "DeepSeek": "deepseek", "CommandCode": "commandcode", "Command Code": "commandcode"}.get(lbl)
 
 
+def build_notify_windows(cfg, data_by_source, stale_flags, now):
+    """构造满额重置恢复提醒可用的滚动窗口（排除 DeepSeek 余额与 Command Code 月度）。"""
+    import notify
+    windows = []
+    data = data_by_source if isinstance(data_by_source, dict) else {}
+    stale = stale_flags if isinstance(stale_flags, dict) else {}
+    now_val = _finite_number(now)
+    now_val = time.time() if now_val is None else now_val
+
+    def add(key, source, metric, pct_val, cycle_raw, exceeded=False):
+        pct_num = _finite_number(pct_val)
+        if pct_num is None:
+            return
+        cycle = "" if cycle_raw in (None, "") else notify.cycle_token(cycle_raw)
+        windows.append({
+            "key": key,
+            "source": source,
+            "metric": metric,
+            "pct": float(pct_num),
+            "exceeded": bool(exceeded),
+            "cycle": cycle,
+        })
+
+    codex = data.get("codex")
+    if not stale.get("codex") and isinstance(codex, dict) and not codex.get("error"):
+        for key, label, sk in (
+            ("codex.primary", "5小时额度", "primary"),
+            ("codex.secondary", "周额度", "secondary"),
+        ):
+            add(key, "ChatGPT", label, codex.get(sk + "Pct"), codex.get(sk + "ResetsAt"))
+
+    claude = data.get("claude")
+    if not stale.get("claude") and isinstance(claude, dict) and not claude.get("error"):
+        for key, label in (("session", "5小时额度"), ("week", "周额度"), ("extra", "额外用量")):
+            window = claude.get(key)
+            if isinstance(window, dict):
+                add("claude." + key, "Claude", label, window.get("pct"), window.get("resetsAt"),
+                    exceeded=window.get("exceeded") is True)
+        for model in claude.get("models") or []:
+            if not isinstance(model, dict):
+                continue
+            add(model.get("key") or "claude.model", "Claude", model.get("label") or "模型",
+                model.get("pct"), model.get("resetsAt"), exceeded=model.get("exceeded") is True)
+
+    agy = data.get("agy")
+    if not stale.get("agy") and isinstance(agy, dict) and not agy.get("error"):
+        for bucket in agy.get("buckets") or []:
+            if not isinstance(bucket, dict):
+                continue
+            bid = str(bucket.get("id") or "额度")
+            add("agy." + bid, "Antigravity", str(bucket.get("label") or bid),
+                bucket.get("usedPct"), bucket.get("resetsAt"), exceeded=bucket.get("exceeded") is True)
+
+    cursor = data.get("cursor")
+    if not stale.get("cursor") and isinstance(cursor, dict) and not cursor.get("error"):
+        has_main = (_finite_number(cursor.get("modelsPct")) is not None
+                    and _finite_number(cursor.get("otherPct")) is not None)
+        cycle_end = cursor.get("cycleEnd")
+        if has_main:
+            if _finite_number(cursor.get("totalPct")) is not None:
+                add("cursor.total", "Cursor", "合计", cursor.get("totalPct"), cycle_end)
+            add("cursor.models", "Cursor", "Cursor Models", cursor.get("modelsPct"), cycle_end)
+            add("cursor.other", "Cursor", "Others Models", cursor.get("otherPct"), cycle_end)
+        grok = cursor.get("grok")
+        if isinstance(grok, dict):
+            add("cursor.grok", "Cursor", "Grok Bot", grok.get("pct"), grok.get("resetsAt"),
+                exceeded=grok.get("exceeded") is True)
+
+    commandcode = data.get("commandcode")
+    if not stale.get("commandcode") and isinstance(commandcode, dict) and not commandcode.get("error"):
+        for key, label in COMMANDCODE_WINDOWS:
+            window = commandcode_active_window(commandcode.get(key), now_val)
+            if window is not None:
+                add("commandcode." + key, "Command Code", label, window["pct"],
+                    window.get("resetsAt"), exceeded=window.get("exceeded") is True)
+    return windows
+
+
+def _manual_cooldown_until(now, guardrails, state=None, extra_manual_ts=None):
+    stamps = []
+    now_val = _finite_number(now)
+
+    def take(value):
+        num = _finite_number(value)
+        if num is not None and (now_val is None or 0 <= now_val - num):
+            stamps.append(num)
+
+    if isinstance(state, dict):
+        take(state.get("manualTs"))
+    take(extra_manual_ts)
+    if isinstance(guardrails, dict):
+        for entry in guardrails.values():
+            if isinstance(entry, dict):
+                take(entry.get("manualTs"))
+    if not stamps:
+        return 0.0
+    return max(stamps) + float(MANUAL_THROTTLE_SECONDS)
+
+
+def _footer_time_label(ts, now, with_date=True):
+    stamp = _finite_number(ts)
+    if stamp is None or stamp <= 0:
+        return None
+    dt = datetime.fromtimestamp(stamp)
+    now_dt = datetime.fromtimestamp(now)
+    if with_date and dt.date() != now_dt.date():
+        return dt.strftime("%m/%d %H:%M")
+    return dt.strftime("%H:%M")
+
+
+def _footer_segments(ts, now, has_active, preset, claude_enabled=False):
+    label = _footer_time_label(ts, now)
+    if label is None:
+        return [{"text": "暂无数据", "tone": "secondary"}, {"text": " · 手动刷新"}]
+    if has_active:
+        if preset == "manual":
+            same_day = datetime.fromtimestamp(ts).date() == datetime.fromtimestamp(now).date()
+            prefix = ("仅手动 · 上次更新 %s" % label) if same_day else ("仅手动 · %s" % label)
+        else:
+            prefix = "上次更新 %s" % label
+        return [{"text": prefix, "tone": "secondary"}, {"text": " · 手动刷新"}]
+    if claude_enabled:
+        return [{"text": "Claude 同步于 %s" % label, "tone": "secondary"}, {"text": " · 重新读取"}]
+    return [{"text": "暂无数据", "tone": "secondary"}, {"text": " · 手动刷新"}]
+
+
 def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err, deepseek_stale,
                   codex, codex_err, codex_stale, claude=None, claude_err=None, claude_stale=False,
                   agy=None, agy_err=None, agy_stale=False, credentials=None, trends=None,
                   commandcode=None, commandcode_err=None, commandcode_stale=False,
-                  reset_raw=None, guardrails=None, claude_state=None):
+                  reset_raw=None, guardrails=None, claude_state=None,
+                  state=None, agy_last_success_at=None, cred_ids=None):
     now = time.time()
+    if guardrails is None and isinstance(state, dict) and isinstance(state.get("guardrails"), dict):
+        guardrails = state.get("guardrails")
+    if agy_last_success_at is None and isinstance(state, dict):
+        agy_last_success_at = state.get("agyLastSuccessAt")
     warn, danger = float(cfg["thresholds"]["warn"]), float(cfg["thresholds"]["danger"])
     low_bal = float(cfg["deepseek"]["lowBalanceThreshold"])
     width, show_bars = int(cfg["display"]["barWidth"]), bool(cfg["display"]["showBars"])
@@ -3670,32 +3826,64 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     if any(st and any(places[k]) for k, (_, st) in sources_map.items() if k != "codex"):
         menu.append(item("数据为缓存值（刷新失败）", tone="warn", style="note", size=12))
     shown = {k: (d if (places[k][0] or places[k][1]) else None) for k, (d, _) in sources_map.items()}
-    data_ts = latest_ts(*shown.values())
-    updated_text = ("上次更新 %s" % datetime.fromtimestamp(data_ts).strftime("%H:%M:%S")) if data_ts is not None else "暂无数据"
-    menu.append({"kind": "item", "refresh": True, "segments": [{"text": updated_text, "tone": "secondary"}, {"text": " · 手动刷新"}]})
+    active_keys = tuple(k for k in SOURCE_ORDER_DEFAULT if k != "claude")
+    has_active_sources = any(places[k][0] or places[k][1] for k in active_keys)
+    claude_enabled = places["claude"][0] or places["claude"][1]
+    active_updated_at = latest_ts(*(shown.get(k) for k in active_keys)) if has_active_sources else None
+    claude_updated_at = None
+    if claude_enabled:
+        for candidate in (raw_inputs.get("claude"), shown.get("claude")):
+            if isinstance(candidate, dict) and not candidate.get("error"):
+                ts_val = _finite_number(candidate.get("ts"))
+                if ts_val is not None and ts_val > 0:
+                    claude_updated_at = ts_val
+                    break
+    primary_ts = active_updated_at if has_active_sources else claude_updated_at
+    footer_segments = _footer_segments(primary_ts, now, has_active_sources, _preset_now, claude_enabled)
+    menu.append({
+        "kind": "item", "refresh": True, "footerRole": "refresh",
+        "segments": footer_segments,
+    })
+    notify_windows = build_notify_windows(cfg, shown, stale_flags, now)
+    manual_cooldown_until = _manual_cooldown_until(now, _guard_map, state=state)
 
-    notify_on, alert_list = True, []
+    if credentials is None:
+        credential_state = state if isinstance(state, dict) else ({"guardrails": _guard_map} if _guard_map else None)
+        credentials = build_credential_states(
+            cfg, cursor=cursor, cursor_err=cursor_err, deepseek=deepseek, deepseek_err=deepseek_err,
+            claude=claude, claude_err=claude_err, commandcode=commandcode, commandcode_err=commandcode_err,
+            cred_ids=cred_ids, state=credential_state,
+        )
+
+    notify_on, alert_list, notify_reset_recovery = True, [], True
     try:
         import notify
         notify_on = notify.notifications_enabled(cfg)
+        notify_reset_recovery = notify.notification_settings(cfg)["resetRecovery"]
         alert_cursor = None if cursor_stale or cursor_err else shown["cursor"]
         alert_deepseek = None if deepseek_stale or deepseek_err else shown["deepseek"]
         alert_claude = None if claude_stale or claude_err else shown["claude"]
         alert_agy = None if agy_stale or agy_err else shown["agy"]
         alert_commandcode = None if commandcode_stale or commandcode_err else shown["commandcode"]
         alert_codex = None if codex_stale or codex_err else shown["codex"]
-        alert_list = notify.collect_alerts(cfg, alert_cursor, alert_deepseek, alert_codex, level, alert_claude, alert_agy, alert_commandcode)
+        alert_list = notify.collect_alerts(
+            cfg, alert_cursor, alert_deepseek, alert_codex, level, alert_claude, alert_agy, alert_commandcode,
+            trends=trends,
+            guardrails=_guard_map,
+            credentials=credentials,
+            agy_last_success_at=agy_last_success_at,
+        )
     except Exception:
         alert_list = []
 
-    if credentials is None:
-        credentials = build_credential_states(
-            cfg, cursor=cursor, cursor_err=cursor_err, deepseek=deepseek, deepseek_err=deepseek_err,
-            claude=claude, claude_err=claude_err, commandcode=commandcode, commandcode_err=commandcode_err,
-        )
     return {
         "codexStatus": codex_status, "updatedAtEpoch": time.time(), "stale": stale, "columns": columns, "menu": menu,
         "sourceOrder": order, "notificationsEnabled": notify_on, "alerts": alert_list, "credentials": credentials,
+        "notifyWindows": notify_windows, "notifyResetRecovery": notify_reset_recovery,
+        "manualCooldownUntil": manual_cooldown_until,
+        "activeUpdatedAt": active_updated_at, "claudeUpdatedAt": claude_updated_at,
+        "refreshPreset": _preset_now, "hasActiveSources": has_active_sources,
+        "footer": {"footerRole": "refresh"},
     }
 
 
@@ -4117,6 +4305,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
         credentials=credentials, trends=trends,
         reset_raw=reset_raw, guardrails=state.get("guardrails") or {},
         claude_state=claude_status_info or None,
+        state=state,
     )
 
 
@@ -4272,6 +4461,7 @@ def cached_payload(ctx=None, now=None):
         credentials=credentials, trends=trends,
         reset_raw=reset_raw, guardrails=state.get("guardrails") or {},
         claude_state=claude_status_info or None,
+        state=state,
     )
 
 
