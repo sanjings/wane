@@ -102,6 +102,7 @@ def run_all():
     # --- P10: Menu payload, Agy parsing, Worker NDJSON protocol ---
     _check_menu_agy_and_worker()
     _check_reset_schedule_and_expired_hints()
+    _check_commit2_recovery_rows()
     import test_codex
     test_codex.run()
     import test_refresh_phase1
@@ -437,6 +438,136 @@ def _check_reset_schedule_and_expired_hints():
     cur_texts = [entry_text(m) for m in payload_cur["menu"]]
     assert "\tCursor Models  --" in cur_texts and "\tOthers Models  --" in cur_texts and "\tGrok Bot  --" in cur_texts
     assert not any("12.0%" in t or "34.0%" in t or "56.0%" in t for t in cur_texts)
+
+
+def _check_commit2_recovery_rows():
+    real_now = time.time()
+    future = int(real_now + 3600)
+    later = int(real_now + 86400)
+
+    def make_cfg(preset="auto", **sources):
+        raw = {
+            "refreshPreset": preset,
+            "cursor": {"enabled": False},
+            "deepseek": {"enabled": False},
+            "codex": {"enabled": False},
+            "claude": {"enabled": False, "mode": "statusline"},
+            "agy": {"enabled": False},
+            "commandcode": {"enabled": False},
+        }
+        for key, enabled in sources.items():
+            raw[key] = {"enabled": bool(enabled)}
+            if enabled:
+                raw[key].update({"menu": True, "detail": True})
+        raw["claude"]["mode"] = "statusline"
+        return report.normalize_config(raw)
+
+    def entry_text(entry):
+        if entry.get("segments"):
+            return "".join(seg.get("text", "") for seg in entry["segments"])
+        return entry.get("title") or ""
+
+    # ChatGPT 5 类人工恢复态补「去设置…」，3 类临时态不加
+    cfg_codex = make_cfg(codex=True)
+    for status in report.CODEX_MANUAL_RECOVERY_STATUSES:
+        payload = report.build_payload(cfg_codex, None, None, False, None, None, False,
+                                       None, status, False)
+        texts = [entry_text(m) for m in payload["menu"]]
+        assert status in texts, payload["menu"]
+        actions = [m for m in payload["menu"] if m.get("action") == "open-settings"]
+        assert len(actions) == 1 and actions[0].get("title") == "去设置…" and actions[0].get("source") == "codex"
+    codex_live = {"source": "app-server-v1", "ts": int(real_now) - 10,
+                  "primaryPct": 42.0, "primaryResetsAt": future,
+                  "secondaryPct": 18.0, "secondaryResetsAt": later}
+    for status in ("请求受限，稍后自动重试", "暂时离线", "刷新超时"):
+        payload = report.build_payload(cfg_codex, None, None, False, None, None, False,
+                                       codex_live, status, True)
+        assert not any(m.get("action") == "open-settings" for m in payload["menu"])
+        assert not any(entry_text(m) == "去设置…" for m in payload["menu"])
+
+    # Cursor / DeepSeek 未配置或 401 仅留 1 行主操作，不追加重复「去设置…」
+    cfg_cursor = make_cfg(cursor=True)
+    for err in ("未配置 Cursor token", "Cursor token 已失效（到期或在 Cursor 里重新登录过）",
+                "登录已过期", "HTTP 401"):
+        payload = report.build_payload(cfg_cursor, None, err, False, None, None, False,
+                                       None, None, False)
+        actions = [m.get("action") for m in payload["menu"] if m.get("action")]
+        assert actions == ["configure-cursor-token"], payload["menu"]
+        assert not any(m.get("title") == "去设置…" for m in payload["menu"])
+    cfg_ds = make_cfg(deepseek=True)
+    for err in ("未配置 DeepSeek 密钥", "登录已过期", "HTTP 401"):
+        payload = report.build_payload(cfg_ds, None, None, False, None, err, False,
+                                       None, None, False)
+        actions = [m.get("action") for m in payload["menu"] if m.get("action")]
+        assert actions == ["configure-deepseek-key"], payload["menu"]
+        assert not any(m.get("title") == "去设置…" for m in payload["menu"])
+
+    # Cursor token：>=7 天收起为常驻「更换 token」；<7 天琥珀 warn；过期 danger
+    base_cursor = {"ts": int(real_now) - 10, "credId": "cid",
+                   "modelsPct": 12.0, "otherPct": 34.0,
+                   "cycleEnd": int((real_now + 86400) * 1000),
+                   "grok": {"pct": 56.0, "resetsAt": later}}
+    def token_row(token_exp):
+        data = dict(base_cursor, tokenExp=token_exp)
+        payload = report.build_payload(cfg_cursor, data, None, False, None, None, False,
+                                       None, None, False)
+        rows = [m for m in payload["menu"] if m.get("action") == "configure-cursor-token"]
+        assert len(rows) == 1, payload["menu"]
+        return rows[0], payload
+    row, payload = token_row(int(real_now + 10 * 86400))
+    assert row["segments"] == [{"text": "\t更换 token"}], row
+    assert "Token 有效至" not in json.dumps(payload, ensure_ascii=False)
+    assert not any("Token " in entry_text(m) for m in payload["menu"])
+    row, _ = token_row(int(real_now + 3 * 86400 + 3600))
+    joined = "".join(seg.get("text", "") for seg in row["segments"])
+    assert "Token 3 天后过期" in joined and " · 更换 token" in joined, row
+    assert row["segments"][0].get("tone") == "warn"
+    row, _ = token_row(int(real_now - 3600))
+    joined = "".join(seg.get("text", "") for seg in row["segments"])
+    assert "Token 已过期" in joined and " · 更换 token" in joined, row
+    assert row["segments"][0].get("tone") == "danger"
+
+    # Claude 四态渲染
+    cfg_claude = make_cfg(claude=True)
+    payload = report.build_payload(cfg_claude, None, None, False, None, None, False,
+                                   None, None, False, None, None, False,
+                                   claude_state={"state": "disabled", "externalModified": False, "expiredWindows": []})
+    texts = [entry_text(m) for m in payload["menu"]]
+    assert "Claude · 未启用 statusLine" in texts, payload["menu"]
+    actions = [m for m in payload["menu"] if m.get("action") == "open-settings"]
+    assert len(actions) == 1 and actions[0].get("source") == "claude"
+    assert not any("5小时额度" in t for t in texts)
+
+    payload = report.build_payload(cfg_claude, None, None, False, None, None, False,
+                                   None, None, False, None, None, False,
+                                   claude_state={"state": "waiting_first_sync", "externalModified": False, "expiredWindows": []})
+    texts = [entry_text(m) for m in payload["menu"]]
+    assert "\t5小时额度  --" in texts and "\t周额度  --" in texts
+    assert "\t在 Claude Code 对话一次后自动同步" in texts
+    assert not any(m.get("action") == "open-settings" for m in payload["menu"])
+
+    claude_live = {"source": "statusline-v1", "ts": int(real_now) - 10,
+                   "session": None, "week": {"pct": 46.0, "resetsAt": later},
+                   "models": [], "extra": None, "error": None}
+    payload = report.build_payload(cfg_claude, None, None, False, None, None, False,
+                                   None, None, False, claude_live, None, False,
+                                   claude_state={"state": "active", "externalModified": False,
+                                                 "expiredWindows": ["session"]})
+    assert {c["label"]: c["value"] for c in payload["columns"]}["Claude"] == "--\u200a/\u200a46%"
+    texts = [entry_text(m) for m in payload["menu"]]
+    assert "\t5小时额度  --" in texts
+    assert texts.index("\t5小时额度  --") < texts.index("\t已重置，待 Claude Code 下次对话同步") < next(
+        i for i, t in enumerate(texts) if "46.0%" in t)
+    assert not any("28.0%" in t for t in texts)
+
+    payload = report.build_payload(cfg_claude, None, None, False, None, None, False,
+                                   None, None, False, None, None, False,
+                                   claude_state={"state": "expired", "externalModified": False,
+                                                 "expiredWindows": ["session"]})
+    texts = [entry_text(m) for m in payload["menu"]]
+    assert "\t5小时额度  --" in texts and "\t周额度  --" not in texts
+    assert texts.count("\t已重置，待 Claude Code 下次对话同步") == 1
+    assert {c["label"]: c["value"] for c in payload["columns"]}["Claude"] == "--"
 
 
 def _check_history_and_trends():

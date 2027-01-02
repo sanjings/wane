@@ -65,7 +65,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private var sourceOrderList: SourceOrderListView?
+    private var sourceRows: [SettingsFormLayout.SourceID: SourceSettingsRow] = [:]
     private var credentialRows: [SettingsFormLayout.CredentialKind: CredentialSettingsRow] = [:]
+    private var pendingAnchorSource: OnboardingGuide.Source?
+    private weak var highlightedAnchorView: NSView?
     private var activeServices: [SettingsFormLayout.CredentialKind: String] = [
         .deepseek: SettingsFormLayout.CredentialKind.deepseek.defaultService,
         .claude: SettingsFormLayout.CredentialKind.claude.defaultService,
@@ -118,7 +121,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             existing.applyAutoStart(existing.autoStartPresentation())
             existing.setInstallingUpdate(isInstallingUpdate())
-            if let source = initialGuideSource { existing.presentGuide(focus: source) }
+            if let source = initialGuideSource { existing.handleMenuFocus(source) }
             return
         }
         let ctrl = SettingsWindowController(
@@ -191,7 +194,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        if !didScrollToStart { didScrollToStart = true; scrollToStart() }
+        window?.layoutIfNeeded()
+        if let source = pendingAnchorSource {
+            pendingAnchorSource = nil
+            didScrollToStart = true
+            scrollToAnchor(source)
+        } else if !didScrollToStart {
+            didScrollToStart = true
+            scrollToStart()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -228,6 +239,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                     let list = SourceOrderListView()
                     for s in form.sourceOrder {
                         let row = sourceRow(s, menu: c.menuButton(s), detail: c.detailButton(s))
+                        sourceRows[s] = row
                         if s == .codex {
                             let top = makeStack(.horizontal, spacing: 8, alignment: .centerY, views: row.arrangedSubviews)
                             row.orientation = .vertical
@@ -707,9 +719,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let allUnconfigured = !OnboardingGuide.Source.allCases.contains { guideStatus(for: $0) == .configured }
         let autoShow = onboardingStore.shouldAutoShow(allSourcesUnconfigured: allUnconfigured)
-        if let focus = initialGuideSource { beginGuide(session: onboardingStore.manualSession(focus: focus)) }
-        else if autoShow { beginGuide(session: onboardingStore.resumeSession()) }
+        if let focus = initialGuideSource {
+            if onboardingStore.isFinished {
+                pendingAnchorSource = focus
+                reopen.isHidden = false
+            } else {
+                beginGuide(session: onboardingStore.manualSession(focus: focus))
+            }
+        } else if autoShow { beginGuide(session: onboardingStore.resumeSession()) }
         else { reopen.isHidden = false }
+    }
+
+    private func handleMenuFocus(_ source: OnboardingGuide.Source) {
+        if onboardingStore.isFinished {
+            scrollToAnchor(source)
+        } else {
+            presentGuide(focus: source)
+        }
     }
 
     private func presentGuide(focus: OnboardingGuide.Source?) {
@@ -987,6 +1013,88 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard let scroll = formScroll else { return }
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    private func anchorTargetView(for source: OnboardingGuide.Source) -> NSView? {
+        guard let sid = SettingsFormLayout.SourceID(rawValue: source.rawValue) else { return nil }
+        switch SettingsFormLayout.settingsAnchorRow(for: sid) {
+        case .source(let id):
+            return sourceRows[id]
+        case .credential(let kind):
+            return credentialRows[kind]
+        default:
+            return nil
+        }
+    }
+
+    private func scrollToAnchor(_ source: OnboardingGuide.Source) {
+        guard let scroll = formScroll,
+              let doc = scroll.documentView,
+              let target = anchorTargetView(for: source) else { return }
+        formStack?.layoutSubtreeIfNeeded()
+        resizeDocument()
+        doc.layoutSubtreeIfNeeded()
+        let rect = target.convert(target.bounds, to: doc)
+        let clip = scroll.contentView
+        let originY = SettingsFormLayout.anchorScrollOrigin(
+            targetY: Double(rect.minY), targetHeight: Double(rect.height),
+            viewportHeight: Double(clip.bounds.height), contentHeight: Double(doc.frame.height))
+        let point = NSPoint(x: 0, y: CGFloat(originY))
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            clip.scroll(to: point)
+            scroll.reflectScrolledClipView(clip)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = SettingsFormLayout.anchorScrollDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                clip.animator().setBoundsOrigin(point)
+                scroll.reflectScrolledClipView(clip)
+            }
+        }
+        playAnchorHighlight(on: target)
+    }
+
+    private func clearAnchorHighlight() {
+        guard let view = highlightedAnchorView else { return }
+        view.layer?.removeAnimation(forKey: "wane.anchor.highlight")
+        view.layer?.backgroundColor = nil
+        view.layer?.borderWidth = 0
+        highlightedAnchorView = nil
+    }
+
+    private func playAnchorHighlight(on view: NSView) {
+        clearAnchorHighlight()
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        highlightedAnchorView = view
+        layer.cornerRadius = CGFloat(SettingsFormLayout.anchorHighlightCornerRadius)
+        let accent = NSColor.controlAccentColor
+        let soft = accent.withAlphaComponent(0.14).cgColor
+        let faint = accent.withAlphaComponent(0.05).cgColor
+        layer.backgroundColor = nil
+        layer.borderColor = accent.withAlphaComponent(0.85).cgColor
+        layer.borderWidth = 1.5
+        let duration = SettingsFormLayout.anchorHighlightDuration
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            layer.backgroundColor = soft
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak view] in
+                guard let self, let view, self.highlightedAnchorView === view else { return }
+                self.clearAnchorHighlight()
+            }
+            return
+        }
+        let pulse = CAKeyframeAnimation(keyPath: "backgroundColor")
+        pulse.values = [soft, soft, faint]
+        pulse.keyTimes = [0, 0.75, 1]
+        pulse.duration = duration
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        pulse.fillMode = .forwards
+        pulse.isRemovedOnCompletion = false
+        layer.add(pulse, forKey: "wane.anchor.highlight")
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak view] in
+            guard let self, let view, self.highlightedAnchorView === view else { return }
+            self.clearAnchorHighlight()
+        }
     }
 }
 

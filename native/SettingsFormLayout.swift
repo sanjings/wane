@@ -22,6 +22,10 @@ enum SettingsFormLayout {
     static let referenceDockHeight: Double = 64
 
     static let advancedStartsCollapsed = true
+    static let anchorHighlightDuration: TimeInterval = 1.9
+    static let anchorHighlightCornerRadius: Double = 6
+    static let anchorScrollDuration: TimeInterval = 0.3
+    static let anchorTopMarginMin: Double = 20
 
     static let applyTitle = "应用"
     static let saveAndCloseTitle = "保存并关闭"
@@ -336,6 +340,36 @@ enum SettingsFormLayout {
     static func contentHeight(fitting: Double, visibleHeight: Double) -> Double {
         let natural = max(fitting, minimumContentHeight)
         return min(natural, maxContentHeight(visibleHeight: visibleHeight))
+    }
+
+    /// 菜单「去设置…」锚点：ChatGPT/Claude/Antigravity 定位数据源行，Cursor/DeepSeek/Command Code 定位凭据行。
+    static func settingsAnchorRow(for source: SourceID) -> Row {
+        switch source {
+        case .codex: return .source(.codex)
+        case .claude: return .source(.claude)
+        case .agy: return .source(.agy)
+        case .cursor: return .credential(.cursor)
+        case .deepseek: return .credential(.deepseek)
+        case .commandcode: return .credential(.commandcode)
+        }
+    }
+
+    static func settingsAnchorRow(forSourceRaw raw: String) -> Row? {
+        guard let source = SourceID(rawValue: raw) else { return nil }
+        return settingsAnchorRow(for: source)
+    }
+
+    /// 将目标行滚动到视口内并尽量居中，顶部至少留 20pt，底部不超过文档末尾。
+    static func anchorScrollOrigin(
+        targetY: Double,
+        targetHeight: Double,
+        viewportHeight: Double,
+        contentHeight: Double
+    ) -> Double {
+        let margin = max(anchorTopMarginMin, (viewportHeight - targetHeight) / 2)
+        let desired = targetY - margin
+        let maxY = max(0, contentHeight - viewportHeight)
+        return min(max(0, desired), maxY)
     }
 
     static func fieldLabel(for row: Row) -> String {

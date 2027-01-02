@@ -53,6 +53,7 @@ extension SettingsFormLayout {
         }
         try expectSections()
         try expectCopy()
+        try expectAnchors()
         try expectCloseBehavior()
         try expectQuitAndActionRow()
         try expectHeightFitsLaptop()
@@ -218,6 +219,48 @@ extension SettingsFormLayout {
         }
         if applyTitle != "应用" || saveAndCloseTitle != "保存并关闭" {
             throw SettingsFormLayoutTestFailure(description: "按钮标题应保持「应用」和「保存并关闭」")
+        }
+    }
+
+    private static func expectAnchors() throws {
+        let expected: [SourceID: Row] = [
+            .codex: .source(.codex),
+            .claude: .source(.claude),
+            .agy: .source(.agy),
+            .cursor: .credential(.cursor),
+            .deepseek: .credential(.deepseek),
+            .commandcode: .credential(.commandcode),
+        ]
+        let allRows = sections.flatMap(\.rows)
+        for source in SourceID.allCases {
+            let row = settingsAnchorRow(for: source)
+            if expected[source] != row {
+                throw SettingsFormLayoutTestFailure(description: "\(source.rawValue) 的「去设置…」锚点行不对：\(row)")
+            }
+            if allRows.filter({ $0 == row }).count != 1 {
+                throw SettingsFormLayoutTestFailure(description: "\(source.rawValue) 的锚点行必须在设置窗里唯一出现")
+            }
+            if settingsAnchorRow(forSourceRaw: source.rawValue) != row {
+                throw SettingsFormLayoutTestFailure(description: "按源 rawValue 映射锚点行失败：\(source.rawValue)")
+            }
+        }
+        if settingsAnchorRow(forSourceRaw: "unknown") != nil {
+            throw SettingsFormLayoutTestFailure(description: "未知来源不应映射到锚点行")
+        }
+        if anchorHighlightDuration != 1.9 || anchorScrollDuration <= 0 || anchorHighlightCornerRadius != 6 {
+            throw SettingsFormLayoutTestFailure(description: "锚点高亮/滚动参数应保持约 1.9s 与 6pt 圆角")
+        }
+        if anchorScrollOrigin(targetY: 300, targetHeight: 40, viewportHeight: 400, contentHeight: 1200) != 120 {
+            throw SettingsFormLayoutTestFailure(description: "目标行应居中滚动")
+        }
+        if anchorScrollOrigin(targetY: 50, targetHeight: 40, viewportHeight: 400, contentHeight: 1200) != 0 {
+            throw SettingsFormLayoutTestFailure(description: "顶部目标不应滚过文档起点")
+        }
+        if anchorScrollOrigin(targetY: 1100, targetHeight: 40, viewportHeight: 400, contentHeight: 1200) != 800 {
+            throw SettingsFormLayoutTestFailure(description: "底部目标不应滚过文档末尾")
+        }
+        if anchorScrollOrigin(targetY: 200, targetHeight: 20, viewportHeight: 100, contentHeight: 300) != 160 {
+            throw SettingsFormLayoutTestFailure(description: "视口小于目标边距时应保持 20pt 顶部留白")
         }
     }
 

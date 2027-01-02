@@ -183,10 +183,11 @@ class RefreshPresetStatusLineTest(phase1.Phase1Base):
         self.ctx.get_config = lambda: report.normalize_config(self.raw_cfg)
 
     def test_statusline_passive_source_still_loads_in_manual_preset(self):
-        with patch.object(report, "load_claude_statusline_data",
-                          return_value={"session": {"pct": 5.0, "resetsAt": None},
-                                       "week": {"pct": 10.0, "resetsAt": None},
-                                       "source": "statusline-v1"}) as mocked:
+        snapshot = {"session": {"pct": 5.0, "resetsAt": None},
+                    "week": {"pct": 10.0, "resetsAt": None},
+                    "source": "statusline-v1"}
+        info = {"state": "active", "snapshot": snapshot, "expiredWindows": [], "raw": None}
+        with patch.object(report, "load_claude_statusline_state", return_value=info) as mocked:
             self.set_now(0)
             self.refresh()
             self.assertGreaterEqual(mocked.call_count, 1)

@@ -582,6 +582,196 @@ class ClaudeStatusLineTest(unittest.TestCase):
             self.assertFalse(os.path.exists(self.paths["backup_path"]))
             self.assertFalse(os.path.exists(self.paths["wrapper_path"]))
 
+    def test_inspect_snapshot_state_four_states_and_read_only(self):
+        now = time.time()
+        info = csl.inspect_snapshot_state(self.paths, now=now)
+        self.assertEqual(info["state"], "disabled")
+        self.assertFalse(info["enabled"])
+        self.assertFalse(info["externalModified"])
+        self.assertIsNone(info["snapshot"])
+        self.assertEqual(info["expiredWindows"], [])
+
+        en = csl.enable_statusline(self.paths, python_bin=sys.executable)
+        self.assertTrue(en["ok"])
+        cred_path = os.path.join(self.home, ".claude", ".credentials.json")
+        os.makedirs(os.path.dirname(cred_path), exist_ok=True)
+        with open(cred_path, "w", encoding="utf-8") as fh:
+            fh.write('{"must":"not be read"}')
+
+        opened = []
+        real_open = open
+        def spy_open(file, *args, **kwargs):
+            opened.append(os.path.abspath(os.fspath(file)))
+            return real_open(file, *args, **kwargs)
+
+        def inspect_safe(now_val):
+            opened.clear()
+            with mock.patch("builtins.open", side_effect=spy_open), \
+                 mock.patch("subprocess.run", side_effect=AssertionError("subprocess used")), \
+                 mock.patch.object(csl.os, "open", side_effect=AssertionError("os.open used")), \
+                 mock.patch.object(csl.fcntl, "flock", side_effect=AssertionError("lock used")):
+                res = csl.inspect_snapshot_state(self.paths, now=now_val)
+            self.assertFalse([p for p in opened if p.endswith(".credentials.json")], opened)
+            return res
+
+        def tree_state():
+            out = {}
+            for root, _dirs, files in os.walk(self.tmp.name):
+                for name in files:
+                    path = os.path.join(root, name)
+                    st = os.stat(path)
+                    out[path] = (st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode))
+            return out
+
+        before = tree_state()
+        info = inspect_safe(now)
+        self.assertEqual(info["state"], "waiting_first_sync")
+        self.assertTrue(info["enabled"])
+        self.assertIsNone(info["snapshot"])
+        self.assertEqual(info["expiredWindows"], [])
+        self.assertEqual(tree_state(), before)
+        self.assertIsNone(csl.load_validated_snapshot(self.paths, now=now))
+
+        def write_snap(session, week, ts=None):
+            with open(self.paths["snapshot_path"], "w", encoding="utf-8") as fh:
+                json.dump({
+                    "source": csl.SNAPSHOT_SOURCE,
+                    "enabledEpoch": en["enabledEpoch"],
+                    "ts": now if ts is None else ts,
+                    "session": session, "week": week,
+                }, fh)
+
+        future = int(now) + 3600
+        later = future + 86400
+        write_snap({"pct": 28.0, "resetsAt": future}, {"pct": 46.0, "resetsAt": later})
+        before = tree_state()
+        info = inspect_safe(now)
+        self.assertEqual(info["state"], "active")
+        self.assertEqual(info["expiredWindows"], [])
+        self.assertEqual(info["snapshot"]["session"]["pct"], 28.0)
+        self.assertEqual(info["snapshot"]["week"]["pct"], 46.0)
+        self.assertEqual(tree_state(), before)
+        self.assertEqual(csl.load_validated_snapshot(self.paths, now=now), info["snapshot"])
+
+        write_snap({"pct": 28.0, "resetsAt": int(now) - 10}, {"pct": 46.0, "resetsAt": later})
+        before = tree_state()
+        info = inspect_safe(now)
+        self.assertEqual(info["state"], "active")
+        self.assertEqual(info["expiredWindows"], ["session"])
+        self.assertIsNone(info["snapshot"]["session"])
+        self.assertEqual(info["snapshot"]["week"]["pct"], 46.0)
+        self.assertEqual(info["raw"]["session"]["resetsAt"], int(now) - 10)
+        self.assertEqual(tree_state(), before)
+        snap = csl.load_validated_snapshot(self.paths, now=now)
+        self.assertIsNone(snap["session"])
+        self.assertEqual(snap["week"]["pct"], 46.0)
+
+        write_snap({"pct": 28.0, "resetsAt": int(now) - 10}, {"pct": 46.0, "resetsAt": int(now) - 5})
+        before = tree_state()
+        info = inspect_safe(now)
+        self.assertEqual(info["state"], "expired")
+        self.assertIsNone(info["snapshot"])
+        self.assertEqual(info["expiredWindows"], ["session", "week"])
+        self.assertIsNotNone(info["raw"])
+        self.assertEqual(tree_state(), before)
+        self.assertIsNone(csl.load_validated_snapshot(self.paths, now=now))
+
+        user_settings = {"statusLine": {"type": "command", "command": "/bin/echo custom"}}
+        with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+            json.dump(user_settings, fh)
+        before = tree_state()
+        info = inspect_safe(now)
+        self.assertEqual(info["state"], "disabled")
+        self.assertFalse(info["enabled"])
+        self.assertTrue(info["externalModified"])
+        self.assertIsNone(info["snapshot"])
+        self.assertEqual(info["expiredWindows"], [])
+        self.assertEqual(tree_state(), before)
+        with open(self.paths["settings_path"], "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), user_settings)
+        self.assertIsNone(csl.load_validated_snapshot(self.paths, now=now))
+
+    def test_report_claude_four_states_and_expired_sync_hint(self):
+        cfg = report.normalize_config({
+            "cursor": {"enabled": False},
+            "deepseek": {"enabled": False},
+            "codex": {"enabled": False},
+            "agy": {"enabled": False},
+            "commandcode": {"enabled": False},
+            "claude": {"enabled": True, "menu": True, "detail": True, "mode": "statusline"},
+        })
+
+        def entry_text(entry):
+            if entry.get("segments"):
+                return "".join(seg.get("text", "") for seg in entry["segments"])
+            return entry.get("title") or ""
+
+        with mock.patch.object(report, "CACHE_DIR", self.cache_dir), \
+             mock.patch.object(report, "STATE_PATH", os.path.join(self.cache_dir, "state.json")), \
+             mock.patch.object(report, "HISTORY_DIR", os.path.join(self.cache_dir, "history")), \
+             mock.patch.object(report, "load_config", return_value=cfg), \
+             mock.patch.dict(os.environ, {"WANE_STATUSLINE_HOME": self.home, "WANE_STATUSLINE_CACHE_DIR": self.cache_dir}):
+            payload = report.run_refresh(manual=True)
+            texts = [entry_text(m) for m in payload["menu"]]
+            self.assertIn("Claude · 未启用 statusLine", texts)
+            actions = [m for m in payload["menu"] if m.get("action") == "open-settings"]
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0].get("source"), "claude")
+            self.assertFalse(any("5小时额度" in t for t in texts))
+            self.assertFalse(any("已重置" in t for t in texts))
+
+            en = csl.enable_statusline(self.paths, python_bin=sys.executable)
+            self.assertTrue(en["ok"])
+            payload = report.run_refresh(manual=False)
+            texts = [entry_text(m) for m in payload["menu"]]
+            self.assertIn("\t5小时额度  --", texts)
+            self.assertIn("\t周额度  --", texts)
+            self.assertIn("\t在 Claude Code 对话一次后自动同步", texts)
+            self.assertFalse(any(m.get("action") == "open-settings" for m in payload["menu"]))
+
+            now = time.time()
+            future = int(now) + 3600
+            later = future + 86400
+            def write_snap(session, week):
+                with open(self.paths["snapshot_path"], "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "source": csl.SNAPSHOT_SOURCE, "enabledEpoch": en["enabledEpoch"],
+                        "ts": now, "session": session, "week": week,
+                    }, fh)
+            write_snap({"pct": 28.0, "resetsAt": future}, {"pct": 46.0, "resetsAt": later})
+            payload = report.run_refresh(manual=False)
+            col = next(c for c in payload["columns"] if c["label"] == "Claude")
+            self.assertEqual(col["value"], "28%\u200a/\u200a46%")
+            self.assertFalse(any("已重置" in entry_text(m) for m in payload["menu"]))
+
+            write_snap({"pct": 28.0, "resetsAt": int(now) - 10}, {"pct": 46.0, "resetsAt": later})
+            payload = report.run_refresh(manual=False)
+            col = next(c for c in payload["columns"] if c["label"] == "Claude")
+            self.assertEqual(col["value"], "--\u200a/\u200a46%")
+            texts = [entry_text(m) for m in payload["menu"]]
+            self.assertIn("\t5小时额度  --", texts)
+            self.assertIn("\t已重置，待 Claude Code 下次对话同步", texts)
+            self.assertFalse(any("28.0%" in t for t in texts))
+
+            write_snap({"pct": 28.0, "resetsAt": int(now) - 10}, {"pct": 46.0, "resetsAt": int(now) - 5})
+            payload = report.run_refresh(manual=False)
+            col = next(c for c in payload["columns"] if c["label"] == "Claude")
+            self.assertEqual(col["value"], "--")
+            texts = [entry_text(m) for m in payload["menu"]]
+            self.assertIn("\t5小时额度  --", texts)
+            self.assertIn("\t周额度  --", texts)
+            self.assertEqual(texts.count("\t已重置，待 Claude Code 下次对话同步"), 1)
+            self.assertFalse(any("46.0%" in t for t in texts))
+
+            with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:
+                json.dump({"statusLine": {"type": "command", "command": "/bin/echo custom"}}, fh)
+            payload = report.run_refresh(manual=False)
+            texts = [entry_text(m) for m in payload["menu"]]
+            self.assertIn("Claude · 未启用 statusLine", texts)
+            actions = [m for m in payload["menu"] if m.get("action") == "open-settings"]
+            self.assertEqual(len(actions), 1)
+            self.assertFalse(any("已重置" in t for t in texts))
+
     def test_enable_without_backup_never_saves_self_wrapper_as_original(self):
         os.makedirs(os.path.dirname(self.paths["settings_path"]), exist_ok=True)
         with open(self.paths["settings_path"], "w", encoding="utf-8") as fh:

@@ -840,45 +840,100 @@ def disable_statusline(paths=None):
     return _with_settings_lock(p["settings_lock_path"], _do)
 
 
-def load_validated_snapshot(paths=None, now=None):
-    """读取经跨重启校验的 statusLine 快照：
-    要求 backup.enabledEpoch == snapshot.enabledEpoch 且 settings.json 中 statusLine.command == backup.writtenCommand。
-    校验失败、文件缺失或无有效未过期窗口时返回 None。
+def _snapshot_window_state(window, now_val):
+    if not isinstance(window, dict):
+        return None, None
+    pct = _finite_number(window.get("pct"))
+    if pct is None or pct < 0:
+        return None, None
+    resets_at = parse_resets_at(window.get("resetsAt"))
+    normalized = {"pct": pct, "resetsAt": resets_at}
+    if resets_at is not None and resets_at <= now_val:
+        return "expired", normalized
+    return "live", normalized
+
+
+def inspect_snapshot_state(paths=None, now=None):
+    """纯只读检查 Claude statusLine 快照的四态：disabled / waiting_first_sync / active / expired。
+
+    不写盘、不加锁、不启动子进程，也不读取 ~/.claude/.credentials.json。
+    active 时 snapshot 只含仍有效窗口，expiredWindows 列出已过期窗口（含单窗过期）；
+    expired 表示快照中所有窗口都已过期，需要等 Claude Code 下次对话同步。
     """
     p = paths or resolve_paths()
+    now_val = time.time() if now is None else float(now)
     st = get_status(p)
+    out = {
+        "state": "disabled",
+        "enabled": False,
+        "externalModified": bool(st.get("externalModified")),
+        "enabledEpoch": None,
+        "snapshot": None,
+        "raw": None,
+        "expiredWindows": [],
+    }
     if not st.get("enabled") or not st.get("enabledEpoch"):
-        return None
+        return out
+    epoch = st["enabledEpoch"]
+    out["enabled"] = True
+    out["enabledEpoch"] = epoch
+    out["state"] = "waiting_first_sync"
     if not os.path.isfile(p["snapshot_path"]):
-        return None
+        return out
     try:
         with open(p["snapshot_path"], "r", encoding="utf-8") as fh:
             snap = json.load(fh)
     except Exception:
-        return None
+        return out
     if not isinstance(snap, dict):
-        return None
+        return out
     if snap.get("source") != SNAPSHOT_SOURCE:
-        return None
-    if snap.get("enabledEpoch") != st["enabledEpoch"]:
-        return None
+        return out
+    if snap.get("enabledEpoch") != epoch:
+        return out
 
-    now_val = time.time() if now is None else float(now)
-    session = _prune_window(snap.get("session"), now_val)
-    week = _prune_window(snap.get("week"), now_val)
-    if session is None and week is None:
-        return None
     ts = _finite_number(snap.get("ts"))
-    return {
-        "source": SNAPSHOT_SOURCE,
-        "enabledEpoch": st["enabledEpoch"],
-        "ts": ts if ts is not None else now_val,
-        "session": session,
-        "week": week,
-        "models": [],
-        "extra": None,
-        "error": None,
-    }
+    ts_val = ts if ts is not None else now_val
+    raw_windows = {}
+    live_windows = {}
+    expired = []
+    for name in ("session", "week"):
+        kind, win = _snapshot_window_state(snap.get(name), now_val)
+        if kind == "live":
+            live_windows[name] = win
+            raw_windows[name] = win
+        elif kind == "expired":
+            expired.append(name)
+            raw_windows[name] = win
+    raw = {"ts": ts_val}
+    if raw_windows:
+        raw.update(raw_windows)
+    if live_windows:
+        out["state"] = "active"
+        out["snapshot"] = {
+            "source": SNAPSHOT_SOURCE,
+            "enabledEpoch": epoch,
+            "ts": ts_val,
+            "session": live_windows.get("session"),
+            "week": live_windows.get("week"),
+            "models": [],
+            "extra": None,
+            "error": None,
+        }
+        out["expiredWindows"] = expired
+        out["raw"] = raw
+        return out
+    if expired:
+        out["state"] = "expired"
+        out["expiredWindows"] = expired
+        out["raw"] = raw
+    return out
+
+
+def load_validated_snapshot(paths=None, now=None):
+    """读取经跨重启校验的 statusLine 快照（inspect_snapshot_state 的薄包装）。"""
+    info = inspect_snapshot_state(paths=paths, now=now)
+    return info.get("snapshot") if info.get("state") == "active" else None
 
 
 def _parse_args(argv):

@@ -47,6 +47,11 @@ COMMANDCODE_PLAN_MONTHLY_CREDITS = {
     "individual-max": 150.0, "individual-ultra": 300.0, "teams-pro": 40.0,
 }
 COMMANDCODE_WINDOWS = (("fiveHour", "5小时额度"), ("weekly", "周额度"))
+CODEX_MANUAL_RECOVERY_STATUSES = (
+    "未安装 Codex", "未登录 Codex", "已安装，待登录", "登录已过期", "请重新登录 Codex",
+)
+CLAUDE_WAITING_FIRST_SYNC_HINT = "在 Claude Code 对话一次后自动同步"
+CLAUDE_RESET_WAITING_HINT = "已重置，待 Claude Code 下次对话同步"
 SOURCE_ORDER_DEFAULT = ("codex", "claude", "agy", "cursor", "deepseek", "commandcode")
 AGY_TIMEOUT = 30
 AGY_PROBE_TIMEOUT = 5
@@ -551,13 +556,18 @@ def claude_mode(cfg):
     return CLAUDE_MODE_STATUSLINE
 
 
-def load_claude_statusline_data(now=None):
+def load_claude_statusline_state(now=None):
     try:
         from . import claude_statusline
     except ImportError:
         import claude_statusline
     paths = claude_statusline.resolve_paths(cache_dir=CACHE_DIR)
-    return claude_statusline.load_validated_snapshot(paths=paths, now=now)
+    return claude_statusline.inspect_snapshot_state(paths=paths, now=now)
+
+
+def load_claude_statusline_data(now=None):
+    info = load_claude_statusline_state(now=now)
+    return info.get("snapshot") if info.get("state") == "active" else None
 
 
 def commandcode_service_name(cfg):
@@ -3215,7 +3225,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
                   codex, codex_err, codex_stale, claude=None, claude_err=None, claude_stale=False,
                   agy=None, agy_err=None, agy_stale=False, credentials=None, trends=None,
                   commandcode=None, commandcode_err=None, commandcode_stale=False,
-                  reset_raw=None, guardrails=None):
+                  reset_raw=None, guardrails=None, claude_state=None):
     now = time.time()
     warn, danger = float(cfg["thresholds"]["warn"]), float(cfg["thresholds"]["danger"])
     low_bal = float(cfg["deepseek"]["lowBalanceThreshold"])
@@ -3238,6 +3248,17 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     for _src in ("codex", "claude", "agy", "cursor", "commandcode"):
         _resets = _source_window_resets(_src, raw_inputs.get(_src))
         expired_maps[_src] = {k: r for k, r in _resets.items() if r <= now}
+    if isinstance(claude_state, dict):
+        _claude_state_name = claude_state.get("state")
+        _claude_expired = [w for w in (claude_state.get("expiredWindows") or []) if w in ("session", "week")]
+        if _claude_state_name == "active" and _claude_expired:
+            for w in _claude_expired:
+                expired_maps["claude"].setdefault(w, 0.0)
+        elif _claude_state_name == "expired":
+            for w in (_claude_expired or ["session", "week"]):
+                expired_maps["claude"].setdefault(w, 0.0)
+        elif _claude_state_name in ("disabled", "waiting_first_sync"):
+            expired_maps["claude"] = {}
     cc_windows = commandcode_active_windows(commandcode, now)
     cc_err = commandcode_err or (commandcode.get("error") if isinstance(commandcode, dict) else None)
     ds_low, ds_unavail = deepseek_balance_state(deepseek, low_bal)
@@ -3346,7 +3367,7 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         if not expired_maps.get(source):
             return None
         if source == "claude":
-            return "已重置，待 Claude Code 下次对话同步"
+            return CLAUDE_RESET_WAITING_HINT
         if _preset_now == "manual":
             return "已重置，待手动刷新"
         g = _guard_map.get(source) if isinstance(_guard_map, dict) else None
@@ -3411,12 +3432,15 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
         blk.extend([sep, section_title("ChatGPT")])
         exp_codex = expired_maps["codex"]
         show_codex_windows = bool(codex) or bool(exp_codex)
+        codex_manual_recovery = str(codex_err or "") in CODEX_MANUAL_RECOVERY_STATUSES
         if codex_err or not show_codex_windows:
             line = codex_status
             if codex:
                 stamp = datetime.fromtimestamp(codex["ts"])
                 line += " · 快照于 " + stamp.strftime("%H:%M" if stamp.date() == datetime.fromtimestamp(time.time()).date() else "%m/%d %H:%M")
             blk.append(note(line))
+            if codex_manual_recovery:
+                blk.append(item("去设置…", action="open-settings", source="codex"))
         last_expired_idx = None
         for key, label in (("primary", "5小时额度"), ("secondary", "周额度")):
             if codex and key + "Pct" in codex:
@@ -3432,19 +3456,43 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
     if places["claude"][1]:
         blk = blocks["claude"]
         if claude_mode(cfg) == CLAUDE_MODE_STATUSLINE:
-            blk.extend([sep, section_title("Claude")])
-            exp_claude = expired_maps["claude"]
-            last_expired_idx = None
-            for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
-                w = claude.get(k) if isinstance(claude, dict) and not claude.get("error") else None
-                pct = _window_pct(w)
-                if pct is not None:
-                    append_window(blk, "claude", k, lbl, pct, w.get("resetsAt") or 0)
-                else:
+            claude_state_name = claude_state.get("state") if isinstance(claude_state, dict) else None
+            if claude_state_name == "disabled":
+                blk.append(sep)
+                blk.append({"kind": "item", "style": "title", "segments": [
+                    {"text": "Claude", "tone": "title", "emphasis": "semibold"},
+                    {"text": " · 未启用 statusLine", "tone": "secondary"},
+                ]})
+                blk.append(item("去设置…", action="open-settings", source="claude"))
+            elif claude_state_name == "waiting_first_sync":
+                blk.extend([sep, section_title("Claude")])
+                blk.append(note("\t5小时额度  --"))
+                blk.append(note("\t周额度  --"))
+                blk.append(note("\t" + CLAUDE_WAITING_FIRST_SYNC_HINT))
+            elif claude_state_name == "expired":
+                blk.extend([sep, section_title("Claude")])
+                claude_expired = [w for w in (claude_state.get("expiredWindows") or []) if w in ("session", "week")]
+                ordered = [(k, lbl) for k, lbl in (("session", "5小时额度"), ("week", "周额度"))
+                           if k in claude_expired]
+                if not ordered:
+                    ordered = [("session", "5小时额度"), ("week", "周额度")]
+                for _, lbl in ordered:
                     blk.append(note("\t" + lbl + "  --"))
-                if k in exp_claude:
-                    last_expired_idx = len(blk) - 1
-            insert_reset_hint(blk, "claude", last_expired_idx)
+                blk.append(note("\t" + CLAUDE_RESET_WAITING_HINT))
+            else:
+                blk.extend([sep, section_title("Claude")])
+                exp_claude = expired_maps["claude"]
+                last_expired_idx = None
+                for k, lbl in (("session", "5小时额度"), ("week", "周额度")):
+                    w = claude.get(k) if isinstance(claude, dict) and not claude.get("error") else None
+                    pct = _window_pct(w)
+                    if pct is not None:
+                        append_window(blk, "claude", k, lbl, pct, w.get("resetsAt") or 0)
+                    else:
+                        blk.append(note("\t" + lbl + "  --"))
+                    if k in exp_claude:
+                        last_expired_idx = len(blk) - 1
+                insert_reset_hint(blk, "claude", last_expired_idx)
         # 旧 sessionKey 渠道已下线：仅 statusLine 被动路径
 
     if places["agy"][1]:
@@ -3528,25 +3576,24 @@ def build_payload(cfg, cursor, cursor_err, cursor_stale, deepseek, deepseek_err,
             if exp:
                 left, txt = exp - time.time(), fmt_clock(exp)
                 if left <= 0:
-                    st_txt, st_tone = "Token 已过期  %s" % txt, "danger"
+                    segs = [{"text": "\tToken 已过期  %s" % txt, "tone": "danger"}, {"text": " · 更换 token"}]
                 elif left < 7 * 86400:
-                    st_txt, st_tone = "Token %d 天后过期  %s" % (left // 86400, txt), "warn"
+                    segs = [{"text": "\tToken %d 天后过期  %s" % (left // 86400, txt), "tone": "warn"}, {"text": " · 更换 token"}]
                 else:
-                    st_txt, st_tone = "Token 有效至  %s" % txt, "secondary"
-                segs = [{"text": "\t" + st_txt, "tone": st_tone}, {"text": " · 更换 token"}]
+                    segs = [{"text": "\t更换 token"}]
             else:
                 segs = [{"text": "\t更换 token"}]
             blk.append({"kind": "item", "action": "configure-cursor-token", "style": "note", "size": 12, "tabs": [LABEL_TAB], "segments": segs})
             insert_reset_hint(blk, "cursor", last_expired_idx)
         elif cursor_err:
-            blk.extend([sep] + empty_rows("Cursor 不可用", cursor_err, "配置 Cursor token", action="configure-cursor-token", source="cursor"))
+            blk.extend([sep] + empty_rows("Cursor 不可用", cursor_err, "配置 Cursor token", action="configure-cursor-token"))
 
     if places["deepseek"][1]:
         blk = blocks["deepseek"]
         blk.append(sep)
         ds_err = deepseek_err or (deepseek or {}).get("error") or (None if deepseek else "读取失败")
         if ds_err:
-            blk.extend(empty_rows("DeepSeek 不可用", ds_err, "配置 DeepSeek 密钥", action="configure-deepseek-key", service=cfg["deepseek"]["keychainService"], source="deepseek"))
+            blk.extend(empty_rows("DeepSeek 不可用", ds_err, "配置 DeepSeek 密钥", action="configure-deepseek-key", service=cfg["deepseek"]["keychainService"]))
         else:
             sym = currency_symbol(deepseek.get("currency"))
             amt_tone = "danger" if ds_unavail else ("warn" if ds_low else "ok")
@@ -3872,11 +3919,15 @@ def _refresh(manual, ctx, recover_codex, allowed):
     cache_hits = {k: False for k in SOURCE_ORDER_DEFAULT}
     fetched_ok = {k: False for k in SOURCE_ORDER_DEFAULT}
     fetched_raw = {}
+    claude_status_info = {}
     sub_states = {k: {"guardrails": {k: dict((state.get("guardrails") or {}).get(k) or {})}} for k in guarded_keys}
 
     def run_one(k):
         if k == "claude" and claude_is_sl:
-            snap = load_claude_statusline_data(now=now)
+            info = load_claude_statusline_state(now=now)
+            claude_status_info.clear()
+            claude_status_info.update(info)
+            snap = info.get("snapshot") if info.get("state") == "active" else None
             fetched_ok["claude"] = bool(snap)
             return snap, None, False, False
         if k in net_keys or k == "agy":
@@ -4052,6 +4103,9 @@ def _refresh(manual, ctx, recover_codex, allowed):
             and getattr(ctx, "agy_ts", None) == raw_agy_state.get("ts")
             and not (state.get("guardrails") or {}).get("agy", {}).get("paused")):
         reset_raw["agy"] = raw_agy_state
+    raw_claude = claude_status_info.get("raw") if isinstance(claude_status_info, dict) else None
+    if isinstance(raw_claude, dict):
+        reset_raw["claude"] = raw_claude
     return build_payload(
         cfg,
         data_map["cursor"], results["cursor"][1], results["cursor"][2],
@@ -4062,6 +4116,7 @@ def _refresh(manual, ctx, recover_codex, allowed):
         commandcode=data_map["commandcode"], commandcode_err=results["commandcode"][1], commandcode_stale=results["commandcode"][2],
         credentials=credentials, trends=trends,
         reset_raw=reset_raw, guardrails=state.get("guardrails") or {},
+        claude_state=claude_status_info or None,
     )
 
 
@@ -4080,6 +4135,7 @@ def cached_payload(ctx=None, now=None):
     stale_map = {k: False for k in SOURCE_ORDER_DEFAULT}
     data_map = {k: None for k in SOURCE_ORDER_DEFAULT}
     reset_raw = {}
+    claude_status_info = {}
 
     def guard_for(key):
         g = state.get("guardrails") if isinstance(state.get("guardrails"), dict) else {}
@@ -4115,7 +4171,12 @@ def cached_payload(ctx=None, now=None):
         data_map["codex"] = codex_snapshot
 
     if enabled["claude"] and claude_is_sl:
-        data_map["claude"] = visible_source_data("claude", load_claude_statusline_data(now=now_val), now_val)
+        claude_status_info = load_claude_statusline_state(now=now_val)
+        info_snap = claude_status_info.get("snapshot") if claude_status_info.get("state") == "active" else None
+        data_map["claude"] = visible_source_data("claude", info_snap, now_val)
+        raw_claude = claude_status_info.get("raw")
+        if isinstance(raw_claude, dict):
+            reset_raw["claude"] = raw_claude
 
     for k in net_keys:
         if not enabled[k]:
@@ -4210,6 +4271,7 @@ def cached_payload(ctx=None, now=None):
         commandcode=data_map["commandcode"], commandcode_err=err_map["commandcode"], commandcode_stale=stale_map["commandcode"],
         credentials=credentials, trends=trends,
         reset_raw=reset_raw, guardrails=state.get("guardrails") or {},
+        claude_state=claude_status_info or None,
     )
 
 
